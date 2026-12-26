@@ -12,10 +12,45 @@
     <!-- 내용이 바뀔 때 화면 낭독기가 읽도록 빈 채로 미리 둔다. -->
     <section id="notice" role="alert"></section>
     <main>
-      <p id="progress" role="status"></p>
-      <!-- 제목으로 초점을 옮겨 읽게 하므로 role을 함께 쓰지 않는다. 두 번 읽힌다. -->
-      <section id="problem"></section>
-      <p id="disconnected" role="alert" hidden>프로그램에서 답이 없습니다. 앱을 닫고 다시 켜 주세요.</p>
+      <section id="folder-pane" aria-labelledby="folders-title" hidden>
+        <h2 id="folders-title">폴더</h2>
+        <button id="add-folder" type="button" aria-describedby="progress">폴더 추가</button>
+        <button id="start-scan" type="button" aria-describedby="progress">다시 훑기</button>
+        <ul id="folders"></ul>
+      </section>
+      <div id="content">
+        <p id="progress" role="status"></p>
+        <!-- 자주 바뀌므로 낭독기가 바뀔 때마다 읽지 않게 role을 쓰지 않는다. -->
+        <p id="count" hidden></p>
+        <button id="cancel-scan" type="button" hidden>취소</button>
+        <p id="done" role="status"></p>
+        <p id="failed" role="alert"></p>
+        <section id="report" aria-labelledby="report-title" hidden>
+          <h2 id="report-title">마지막으로 마친 훑기에서 알릴 점</h2>
+          <div id="unseen" hidden>
+            <p id="unseen-text"></p>
+            <button id="unseen-toggle" type="button" aria-expanded="false" aria-controls="unseen-list" aria-describedby="unseen-text">자세히</button>
+            <ul id="unseen-list" class="places" hidden></ul>
+            <button id="unseen-more" type="button" hidden></button>
+          </div>
+          <div id="unsure" hidden>
+            <p id="unsure-text"></p>
+            <button id="unsure-toggle" type="button" aria-expanded="false" aria-controls="unsure-list" aria-describedby="unsure-text">목록 보기</button>
+            <ul id="unsure-list" class="places" hidden></ul>
+            <button id="unsure-more" type="button" hidden></button>
+          </div>
+        </section>
+        <!-- 제목으로 초점을 옮겨 읽게 하므로 role을 함께 쓰지 않는다. 두 번 읽힌다. -->
+        <section id="problem"></section>
+        <p id="disconnected" role="alert" hidden>프로그램에서 답이 없습니다. 앱을 닫고 다시 켜 주세요.</p>
+      </div>
     </main>
+    <dialog id="remove-dialog" aria-labelledby="remove-title" aria-describedby="remove-path remove-detail">
+      <h2 id="remove-title">이 폴더를 목록에서 뺄까요?</h2>
+      <p><bdi id="remove-path"></bdi></p>
+      <p id="remove-detail"></p>
+      <button id="remove-cancel" type="button" autofocus>취소</button>
+      <button id="remove-confirm" type="button">빼기</button>
+    </dialog>
   </body>
 </html>

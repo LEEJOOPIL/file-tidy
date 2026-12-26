@@ -1,4 +1,4 @@
-//! 창을 띄우고, 뒤에서 태그와 메모가 든 DB를 열어 백업한다.
+//! 창을 띄우고, 뒤에서 태그와 메모가 든 DB를 열어 백업한다. 켤 때는 폴더를 훑지 않는다.
 //!
 //! 측정 스크립트는 창 제목을 보고 준비가 끝났는지 안다.
 
@@ -25,6 +25,11 @@ fn main() -> tauri::Result<()> {
         .manage(AppState::new())
         .invoke_handler(tauri::generate_handler![
             commands::status,
+            commands::scan_report,
+            commands::add_folder,
+            commands::remove_folder,
+            commands::start_scan,
+            commands::cancel_scan,
             commands::open_data_folder
         ])
         .setup(|app| {
