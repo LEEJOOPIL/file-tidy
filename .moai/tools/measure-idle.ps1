@@ -14,7 +14,7 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$MemoryTargetMb = 200
+$MemoryTargetMb = 1
 $StartupTargetSeconds = 2
 $CpuTargetPercent = 0.5 # percent of one core
 
