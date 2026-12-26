@@ -101,10 +101,15 @@ pub fn open(path: &Path) -> Result<Connection> {
 }
 
 /// 내용이 있는 파일인지 본다. 없는 파일과 0바이트 파일은 잃을 내용이 없다.
-/// 옆의 -wal은 보지 않는다.
+/// 크기를 읽지 못하면 내용이 없다고 보지 않고 오류를 낸다. 옆의 -wal은 보지 않는다.
 /// SQLite는 1바이트 파일을 빈 DB로 보고 덮어쓰므로 DB보다 작은 파일은 여기서 거른다.
 pub(crate) fn has_content(path: &Path) -> Result<bool> {
-    match fs::metadata(path).map_or(0, |m| m.len()) {
+    let size = match fs::metadata(path) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == ErrorKind::NotFound => 0,
+        Err(e) => return Err(e.into()),
+    };
+    match size {
         0 => Ok(false),
         1..MIN_DB_BYTES => Err(Error::NotADatabase),
         _ => Ok(true),

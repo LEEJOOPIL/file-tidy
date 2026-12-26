@@ -1,5 +1,7 @@
 use std::{fmt, io};
 
+use rusqlite::ErrorCode;
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug)]
@@ -36,9 +38,28 @@ pub enum Error {
     BackupIsDatabase,
     /// 내용이 손상된 DB나 사본. 손상된 내용으로 성한 쪽을 덮어쓰지 않았다.
     DamagedDatabase,
+    /// `backup::daily`가 비교할 사본이 손상되었다. 지금 쓰는 DB의 손상이 아니다.
+    DamagedBackup,
     NoBackup,
     /// 지금 DB에 태그나 메모가 있어, 덮어쓰지 않으려고 복구하지 않았다.
     HasAnnotations,
+}
+
+impl Error {
+    /// DB 파일이 손상되었다는 뜻인지. `DamagedBackup`은 들지 않는다.
+    ///
+    /// `db::open`과 `backup::daily`가 낸 오류에만 쓴다. `backup::replace`와 `backup::restore`의
+    /// 오류는 사본의 손상일 수도 있는데 어느 파일의 것인지 알려 주지 않는다.
+    pub fn is_damaged_db(&self) -> bool {
+        match self {
+            Error::DamagedDatabase | Error::NotADatabase => true,
+            Error::Sqlite(e) => matches!(
+                e.sqlite_error_code(),
+                Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+            ),
+            _ => false,
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -70,6 +91,7 @@ impl fmt::Display for Error {
                 write!(f, "지금 쓰는 DB를 백업 사본으로 쓸 수 없습니다")
             }
             Error::DamagedDatabase => write!(f, "DB가 손상되었습니다"),
+            Error::DamagedBackup => write!(f, "백업 사본이 손상되었습니다"),
             Error::NoBackup => write!(f, "백업 사본이 없습니다"),
             Error::HasAnnotations => {
                 write!(f, "지금 DB에 태그나 메모가 있어 복구하지 않았습니다")

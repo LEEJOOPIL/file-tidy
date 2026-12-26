@@ -23,36 +23,58 @@ pub enum Outcome {
         lost: usize,
         total: usize,
     },
+    /// `Kept`와 같지만 사본이 읽기 전용이거나 잠겨서, 답을 기다린다고 표시하지 못했다.
+    /// 다음 `daily`는 처음부터 다시 비교한다. 그 전에 태그나 메모를 쓰면 잃은 것이 줄어든
+    /// 것으로 보여 사본을 덮어쓸 수 있으므로, 화면은 답을 받을 때까지 편집을 막아야 한다.
+    KeptUnmarked {
+        lost: usize,
+        total: usize,
+    },
 }
 
 /// 오늘 만든 사본이 없으면 지금 DB의 내용으로 사본을 만들거나 바꾼다.
 /// 한 번 `Kept`를 내면 사용자가 답할 때까지 백업하지 않는다.
+/// 사본이 손상되어 비교할 수 없으면 그대로 두고 `DamagedBackup`을 낸다.
 /// 복사를 마치기 전에 실패하면 이전 사본이 그대로 남는다. 복사한 뒤 날짜를 쓰거나 저널
 /// 설정을 되돌리다 실패해도 오류를 내지만, 이때 사본은 이미 온전한 새 내용이다.
 pub fn daily(conn: &Connection, copy: &Path) -> Result<Outcome> {
-    let (mut to, has_data) = open_copy(conn, copy)?;
+    let (mut to, has_data) = open_copy(conn, copy).map_err(blame_copy)?;
     let today = today(conn)?;
     // 비교하고 검사한 내용이 그대로 복사되도록 한 시점의 DB를 읽는다.
     let from = conn.unchecked_transaction()?;
     if has_data {
-        if let Some(kept) = kept(&to)? {
+        if let Some(kept) = kept(&to).map_err(blame_copy)? {
             return Ok(kept);
         }
-        let saved = annotations(&to)?;
+        let saved = annotations(&to).map_err(blame_copy)?;
         let (lost, total) = (count_lost(&saved, &annotations(&from)?), saved.len());
         // 잃은 것은 되도록 빨리 알려야 하므로 오늘 만든 사본이어도 먼저 비교한다.
         if lost * 2 > total {
             // 읽기 전용이거나 잠긴 사본이라 표시하지 못해도 잃었다는 것은 알려야 한다.
             // 표시가 없으면 다음 실행에서 다시 비교한다.
-            let _ = mark_kept(&mut to, lost, total);
-            return Ok(Outcome::Kept { lost, total });
+            return Ok(match mark_kept(&mut to, lost, total) {
+                Ok(()) => Outcome::Kept { lost, total },
+                Err(_) => Outcome::KeptUnmarked { lost, total },
+            });
         }
-        if day(&to)?.as_ref() == Some(&today) {
+        if day(&to).map_err(blame_copy)?.as_ref() == Some(&today) {
             return Ok(Outcome::AlreadyMade);
         }
     }
     write(&from, &mut to, &today)?;
     Ok(Outcome::Made)
+}
+
+/// 사본을 열거나 읽다 만난 손상을 지금 쓰는 DB의 손상과 구별한다.
+fn blame_copy(e: Error) -> Error {
+    match e {
+        // 머리말이 깨진 사본은 DB 파일로 보이지 않는다.
+        Error::NotADatabase => Error::DamagedBackup,
+        Error::Sqlite(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseCorrupt) => {
+            Error::DamagedBackup
+        }
+        e => e,
+    }
 }
 
 /// 사본을 비교하지 않고 지금 DB의 내용으로 바꾼다. `Kept`를 본 사용자가 고른 경우에만 쓴다.

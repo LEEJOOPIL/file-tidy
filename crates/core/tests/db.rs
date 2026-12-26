@@ -8,7 +8,7 @@ use file_tidy_core::{
     Error,
     db::{self, SCHEMA_VERSION},
 };
-use rusqlite::{Connection, ErrorCode, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags, ffi};
 use tempfile::TempDir;
 
 // 임시 폴더의 DB 파일만 다룬다. 사용자 파일이 아니므로 허용한다.
@@ -560,6 +560,48 @@ fn empty_wal_without_db_content_becomes_a_new_db() {
         put(&wal_of(&path), b"");
         let conn = db::open(&path).unwrap();
         assert_eq!(pragma(&conn, "user_version"), SCHEMA_VERSION.to_string());
+    }
+}
+
+/// 본 파일의 크기를 읽지 못한 것은 손상이 아니다. 손상이라고 알리면 사용자가 안내에 따라
+/// 멀쩡한 DB를 옮기게 된다.
+#[cfg(unix)]
+#[test]
+fn unreadable_db_size_is_an_io_error() {
+    for wal in [Some(b"x"), None] {
+        let (dir, path) = temp_db();
+        // 자기 자신을 가리키는 링크는 크기를 읽을 수 없다.
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        if let Some(wal) = wal {
+            put(&wal_of(&path), wal);
+        }
+        let names = file_names(&dir);
+        let err = db::open(&path).expect_err("열리면 안 된다");
+        assert!(matches!(err, Error::Io(_)), "{wal:?}: {err:?}");
+        assert!(!err.is_damaged_db());
+        assert_eq!(file_names(&dir), names);
+        if let Some(wal) = wal {
+            assert_eq!(bytes(&wal_of(&path)), wal);
+        }
+    }
+}
+
+#[test]
+fn only_db_damage_counts_as_a_damaged_db() {
+    let sqlite = |code| Error::Sqlite(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None));
+    for (err, damaged) in [
+        (Error::DamagedDatabase, true),
+        (Error::NotADatabase, true),
+        (sqlite(ffi::SQLITE_CORRUPT), true),
+        (sqlite(ffi::SQLITE_CORRUPT_INDEX), true),
+        (sqlite(ffi::SQLITE_NOTADB), true),
+        (sqlite(ffi::SQLITE_BUSY), false),
+        (sqlite(ffi::SQLITE_IOERR), false),
+        (Error::DamagedBackup, false),
+        (Error::ForeignDatabase, false),
+        (Error::NoBackup, false),
+    ] {
+        assert_eq!(err.is_damaged_db(), damaged, "{err:?}");
     }
 }
 

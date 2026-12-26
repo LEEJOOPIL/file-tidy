@@ -2,9 +2,9 @@
 
 use std::collections::{BinaryHeap, HashSet};
 
-use rusqlite::{Connection, Statement};
+use rusqlite::{Connection, OptionalExtension, Row, Statement};
 
-use crate::{Result, text::search_key};
+use crate::{Error, Result, text::search_key};
 
 /// 찾은 파일 하나. 이름과 경로는 저장된 원래 철자다.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,18 +95,30 @@ pub fn search(conn: &Connection, query: &str, tags: &[String], limit: usize) -> 
         tx.prepare("SELECT id, name, path, size, modified_ms, missing FROM files WHERE id = ?1")?;
     let mut files = Vec::with_capacity(first.len());
     for (_, _, id) in first.into_sorted_vec() {
-        files.push(stmt.query_row([id], |r| {
-            Ok(FileRow {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                path: r.get(2)?,
-                size: r.get(3)?,
-                modified_ms: r.get(4)?,
-                missing: r.get(5)?,
-            })
-        })?);
+        files.push(stmt.query_row([id], file_row)?);
     }
     Ok(Found { total, files })
+}
+
+/// 번호로 파일 하나를 찾는다. 등록을 뺀 폴더의 파일은 없는 번호와 같이 `FileNotFound`다.
+/// 마지막으로 훑을 때 사라진 파일은 `missing`을 켜서 돌려준다.
+pub fn file(conn: &Connection, id: i64) -> Result<FileRow> {
+    let sql = "SELECT f.id, f.name, f.path, f.size, f.modified_ms, f.missing
+               FROM files f JOIN roots r ON r.id = f.root_id WHERE f.id = ?1 AND r.active = 1";
+    let row = conn.query_row(sql, [id], file_row).optional()?;
+    row.ok_or(Error::FileNotFound(id))
+}
+
+/// 열은 `FileRow`의 필드 순서와 같아야 한다.
+fn file_row(row: &Row<'_>) -> rusqlite::Result<FileRow> {
+    Ok(FileRow {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        path: row.get(2)?,
+        size: row.get(3)?,
+        modified_ms: row.get(4)?,
+        missing: row.get(5)?,
+    })
 }
 
 fn file_ids(stmt: &mut Statement<'_>, key: &str) -> Result<HashSet<i64>> {

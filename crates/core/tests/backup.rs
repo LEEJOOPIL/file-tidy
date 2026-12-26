@@ -341,9 +341,14 @@ fn foreign_file_is_not_overwritten() {
     ];
     for (name, content, expected) in cases {
         put(&f.copy(), &content);
-        for result in [
-            daily(&f.conn, &f.copy()).map(|_| ()),
-            replace(&f.conn, &f.copy()),
+        // 사본이 DB 파일로 보이지 않아도 지금 쓰는 DB의 손상과 헷갈리면 안 된다.
+        let from_daily = match expected {
+            "NotADatabase" => "DamagedBackup",
+            other => other,
+        };
+        for (result, expected) in [
+            (daily(&f.conn, &f.copy()).map(|_| ()), from_daily),
+            (replace(&f.conn, &f.copy()), expected),
         ] {
             let err = format!("{:?}", result.expect_err(name));
             assert!(err.starts_with(expected), "{name}: {err}");
@@ -387,6 +392,35 @@ fn unusable_target_is_an_error() {
     assert_eq!(f.content(), saved);
     // 실패한 뒤에도 같은 연결로 다시 백업할 수 있어야 한다.
     assert_eq!(f.daily(), Outcome::Made);
+}
+
+/// 권한이 없어 크기조차 읽지 못하는 사본을 없는 사본으로 보고 새로 만들면 안 된다.
+#[cfg(unix)]
+#[test]
+fn copy_with_unreadable_metadata_is_left_alone() {
+    use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+    let f = Fixture::with_old_copy();
+    let folder = f.dir.path().join("sub");
+    std::fs::create_dir(&folder).unwrap();
+    let copy = folder.join("copy.db");
+    let before = bytes(&f.copy());
+    put(&copy, &before);
+    // 복구가 거부되지 않도록 태그와 메모가 없는 DB를 쓴다.
+    let mut empty = Fixture::new();
+
+    set_permissions(&folder, Permissions::from_mode(0o000));
+    let results = [
+        daily(&f.conn, &copy).map(|_| ()),
+        replace(&f.conn, &copy),
+        restore(&mut empty.conn, &copy),
+    ];
+    // 되돌리지 않으면 임시 폴더를 지울 수 없다.
+    set_permissions(&folder, Permissions::from_mode(0o700));
+    for result in results {
+        assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
+    }
+    assert_eq!(bytes(&copy), before);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
 }
 
 #[test]
@@ -457,7 +491,52 @@ fn kept_copy_waits_for_an_answer() {
     replace(&new.conn, &old.copy()).unwrap();
     assert_eq!(old.copy_content(), new.content());
     let next = daily(&new.conn, &old.copy()).unwrap();
-    assert!(!matches!(next, Outcome::Kept { .. }), "{next:?}");
+    assert!(
+        matches!(next, Outcome::Made | Outcome::AlreadyMade),
+        "{next:?}"
+    );
+}
+
+/// 처음 센 수를 그대로 내야 한다. 다시 세면 잃은 것이 하나로 줄어 사본을 덮어쓴다.
+#[test]
+fn stored_counts_survive_when_some_remain() {
+    let (old, new) = (Fixture::new(), Fixture::new());
+    let mut files = Vec::new();
+    for name in ["a", "b", "c", "d"] {
+        set_memo(&old.conn, old.file(name), "", "원래 메모").unwrap();
+        files.push(new.file(name));
+    }
+    assert_eq!(old.daily(), Outcome::Made);
+    old.set_day("2000-01-01");
+    set_memo(&new.conn, files[0], "", "원래 메모").unwrap();
+    let kept = Outcome::Kept { lost: 3, total: 4 };
+    assert_eq!(daily(&new.conn, &old.copy()).unwrap(), kept);
+
+    let before = old.copy_state();
+    for file in &files[1..3] {
+        set_memo(&new.conn, *file, "", "새 메모").unwrap();
+        assert_eq!(daily(&new.conn, &old.copy()).unwrap(), kept);
+        assert_eq!(old.copy_state(), before);
+    }
+}
+
+/// 거부된 복구는 물음에 답한 것이 아니므로 표시가 남아야 한다.
+#[test]
+fn refused_restore_still_reports_kept() {
+    let old = Fixture::with_old_copy();
+    let mut new = Fixture::new();
+    let a = new.file("a");
+    new.tag(a, "새 태그");
+    let kept = Outcome::Kept { lost: 2, total: 2 };
+    assert_eq!(daily(&new.conn, &old.copy()).unwrap(), kept);
+    let before = bytes(&old.copy());
+
+    let result = restore(&mut new.conn, &old.copy());
+    assert!(matches!(result, Err(Error::HasAnnotations)), "{result:?}");
+    // 표시가 지워졌다면 다시 비교해서 잃은 것이 절반이라고 보고 사본을 덮어쓴다.
+    set_memo(&new.conn, a, "", "새 메모").unwrap();
+    assert_eq!(daily(&new.conn, &old.copy()).unwrap(), kept);
+    assert_eq!(bytes(&old.copy()), before);
 }
 
 #[test]
@@ -485,7 +564,10 @@ fn kept_copy_used_as_the_db_can_be_replaced() {
     assert_eq!(daily(&conn, &old.copy()).unwrap(), kept);
     replace(&conn, &old.copy()).unwrap();
     let next = daily(&conn, &old.copy()).unwrap();
-    assert!(!matches!(next, Outcome::Kept { .. }), "{next:?}");
+    assert!(
+        matches!(next, Outcome::Made | Outcome::AlreadyMade),
+        "{next:?}"
+    );
 }
 
 /// 사본에 쓸 수 없어도 잃었다고 알리고, 복구도 할 수 있어야 한다.
@@ -503,7 +585,8 @@ fn read_only_copy_is_still_reported_and_restored() {
     let outcome = daily(&new.conn, &old.copy());
     assert_eq!(bytes(&old.copy()), before);
     set_permissions(&old.copy(), writable.clone());
-    assert_eq!(outcome.unwrap(), kept);
+    let unmarked = Outcome::KeptUnmarked { lost: 2, total: 2 };
+    assert_eq!(outcome.unwrap(), unmarked);
 
     assert_eq!(daily(&new.conn, &old.copy()).unwrap(), kept);
     set_permissions(&old.copy(), read_only);
@@ -677,13 +760,36 @@ fn replace_overwrites_a_kept_copy() {
 /// 비교할 수 없는 사본을 말없이 덮어쓰지는 않지만, 사용자가 고르면 바꿀 수 있어야 한다.
 #[test]
 fn damaged_copy_is_only_overwritten_by_replace() {
+    // 태그와 메모를 읽다가, 또는 만든 날을 읽다가 손상을 만난다.
+    for table in ["files", "backup"] {
+        let f = Fixture::with_old_copy();
+        damage(&f.copy(), table);
+        let before = bytes(&f.copy());
+        let result = daily(&f.conn, &f.copy());
+        assert!(
+            matches!(result, Err(Error::DamagedBackup)),
+            "{table}: {result:?}"
+        );
+        assert_eq!(bytes(&f.copy()), before);
+        replace(&f.conn, &f.copy()).unwrap();
+        assert_eq!(f.copy_content(), f.content());
+    }
+}
+
+/// 비교하다 만난 손상이라도 지금 쓰는 DB의 것이면 사본의 손상으로 알리면 안 된다.
+#[test]
+fn damage_in_the_db_is_not_blamed_on_the_copy() {
     let f = Fixture::with_old_copy();
-    damage(&f.copy(), "files");
-    let before = bytes(&f.copy());
-    assert!(daily(&f.conn, &f.copy()).is_err());
-    assert_eq!(bytes(&f.copy()), before);
-    replace(&f.conn, &f.copy()).unwrap();
-    assert_eq!(f.copy_content(), f.content());
+    let (db, copy) = (f.db(), f.copy());
+    let before = bytes(&copy);
+    let Fixture { conn, dir: _dir } = f;
+    conn.close().unwrap();
+    damage(&db, "files");
+
+    let conn = db::open(&db).unwrap();
+    let err = daily(&conn, &copy).unwrap_err();
+    assert!(err.is_damaged_db(), "{err:?}");
+    assert_eq!(bytes(&copy), before);
 }
 
 /// 모든 표의 모든 값.
@@ -731,7 +837,10 @@ fn lost_db_is_restored_from_the_copy() {
 
     new.tag(id, "복구 뒤");
     let next = daily(&new.conn, &old.copy()).unwrap();
-    assert!(!matches!(next, Outcome::Kept { .. }), "{next:?}");
+    assert!(
+        matches!(next, Outcome::Made | Outcome::AlreadyMade),
+        "{next:?}"
+    );
 }
 
 #[test]
