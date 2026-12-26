@@ -1,0 +1,125 @@
+//! 메타데이터 DB. 사용자 결정에 따라 암호화하지 않는다.
+
+use std::{fmt::Write, fs, path::Path, time::Duration};
+
+use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior, config::DbConfig};
+
+use crate::{Error, Result};
+
+/// 이 프로그램이 다루는 스키마 버전(`PRAGMA user_version`).
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// 다른 프로그램의 DB와 구별하는 표시(`PRAGMA application_id`). 값은 "FTDY".
+const APPLICATION_ID: i64 = 0x4654_4459;
+
+/// SQLite의 가장 작은 페이지 크기. 이보다 작은 DB 파일은 없다.
+const MIN_DB_BYTES: u64 = 512;
+
+// 폴더를 빼도 태그와 메모가 남아야 하므로 ON DELETE CASCADE를 쓰지 않는다.
+// path·name은 원본 그대로, *_key는 `text::search_key` 결과다.
+const SCHEMA_V1: &str = "
+CREATE TABLE roots (
+    id     INTEGER PRIMARY KEY,
+    path   TEXT NOT NULL UNIQUE,
+    active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1))
+) STRICT;
+CREATE TABLE files (
+    id            INTEGER PRIMARY KEY,
+    root_id       INTEGER NOT NULL REFERENCES roots (id),
+    path          TEXT NOT NULL UNIQUE,
+    name          TEXT NOT NULL,
+    name_key      TEXT NOT NULL,
+    path_key      TEXT NOT NULL,
+    size          INTEGER NOT NULL,
+    modified_ms   INTEGER NOT NULL, -- 유닉스 시각(밀리초)
+    volume_serial INTEGER,
+    file_id       BLOB,             -- Windows 파일 ID는 128비트까지 있다
+    missing       INTEGER NOT NULL DEFAULT 0 CHECK (missing IN (0, 1)),
+    memo          TEXT NOT NULL DEFAULT ''
+) STRICT;
+CREATE TABLE tags (
+    id       INTEGER PRIMARY KEY,
+    name     TEXT NOT NULL,
+    name_key TEXT NOT NULL UNIQUE
+) STRICT;
+CREATE TABLE file_tags (
+    file_id INTEGER NOT NULL REFERENCES files (id),
+    tag_id  INTEGER NOT NULL REFERENCES tags (id),
+    PRIMARY KEY (file_id, tag_id)
+) STRICT, WITHOUT ROWID;
+";
+
+/// DB를 열고, 없으면 만든다. 더 새로운 버전이거나 이 프로그램의 DB가 아니면
+/// 파일을 바꾸지 않고 오류를 낸다.
+pub fn open(path: &Path) -> Result<Connection> {
+    // 보통 방식으로 열면 읽기만 해도 -wal/-shm이 생길 수 있어 immutable로 먼저 확인한다.
+    let len = fs::metadata(path).map_or(0, |m| m.len());
+    if len > 0 {
+        // SQLite는 1바이트 파일을 빈 DB로 보고 덮어쓰므로 크기로 먼저 거른다.
+        if len < MIN_DB_BYTES {
+            return Err(Error::NotADatabase);
+        }
+        check(&Connection::open_with_flags(
+            immutable_uri(path)?,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )?)?;
+    }
+
+    let mut conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+    )?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    // 새 버전 번호가 아직 -wal에만 있을 수 있어 다시 확인한다.
+    // 거부하고 닫을 때 -wal이 DB에 합쳐지지 않게 그동안 체크포인트를 끈다.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    check(&conn)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
+
+    conn.pragma_update(None, "foreign_keys", true)?;
+    conn.pragma_update(None, "journal_mode", "wal")?;
+    // 두 프로세스가 동시에 만들 수 있으므로 쓰기 잠금을 잡은 뒤 버전을 다시 본다.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if check(&tx)? == 0 {
+        tx.execute_batch(SCHEMA_V1)?;
+        tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    tx.commit()?;
+    Ok(conn)
+}
+
+/// 열어도 되는 DB인지 읽기만으로 확인하고 버전을 돌려준다. 0은 빈 DB다.
+fn check(conn: &Connection) -> Result<i64> {
+    let int = |sql| conn.query_row(sql, [], |r| r.get::<_, i64>(0));
+    let version = int("PRAGMA user_version").map_err(|e| match e.sqlite_error_code() {
+        Some(ErrorCode::NotADatabase) => Error::NotADatabase,
+        _ => Error::Sqlite(e),
+    })?;
+    if version > SCHEMA_VERSION {
+        return Err(Error::NewerVersion {
+            found: version,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    let ours = match version {
+        0 => int("SELECT count(*) FROM sqlite_master")? == 0,
+        _ => int("PRAGMA application_id")? == APPLICATION_ID,
+    };
+    if ours {
+        Ok(version)
+    } else {
+        Err(Error::ForeignDatabase)
+    }
+}
+
+/// 잠금, -wal, -shm 없이 읽는 SQLite URI. 구분자까지 모두 `%XX`로 바꿔
+/// Windows 경로와 `?`, `#`, `%`가 든 이름도 그대로 전달한다.
+fn immutable_uri(path: &Path) -> Result<String> {
+    let mut uri = String::from("file:");
+    for b in path.to_str().ok_or(Error::NonUnicodePath)?.bytes() {
+        write!(uri, "%{b:02X}").expect("String 쓰기는 실패하지 않는다");
+    }
+    uri.push_str("?immutable=1");
+    Ok(uri)
+}

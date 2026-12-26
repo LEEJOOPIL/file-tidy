@@ -1,0 +1,67 @@
+use std::{fmt, io};
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug)]
+pub enum Error {
+    Sqlite(rusqlite::Error),
+    Io(io::Error),
+    /// 더 새로운 프로그램이 만든 DB.
+    NewerVersion {
+        found: i64,
+        supported: i64,
+    },
+    /// SQLite 파일이 아니다.
+    NotADatabase,
+    /// SQLite 파일이지만 이 프로그램의 DB가 아니다.
+    ForeignDatabase,
+    /// 유니코드로 정확히 나타낼 수 없는 경로.
+    NonUnicodePath,
+    /// 절대 경로가 아니거나 `..`가 들어 있다.
+    NotAbsolute,
+    NotADirectory,
+    /// 이미 등록된 폴더와 같거나 상위·하위 관계다. 값은 등록된 폴더의 경로.
+    Overlaps(String),
+    RootNotFound(i64),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Sqlite(e) => write!(f, "DB 오류: {e}"),
+            Error::Io(e) => write!(f, "파일 시스템 오류: {e}"),
+            Error::NewerVersion { found, supported } => {
+                write!(f, "더 새로운 버전의 DB입니다(DB {found}, 지원 {supported})")
+            }
+            Error::NotADatabase => write!(f, "DB 파일이 아닙니다"),
+            Error::ForeignDatabase => write!(f, "이 프로그램의 DB가 아닙니다"),
+            Error::NonUnicodePath => write!(f, "유니코드로 나타낼 수 없는 경로입니다"),
+            Error::NotAbsolute => write!(f, "`..`가 없는 절대 경로가 필요합니다"),
+            Error::NotADirectory => write!(f, "폴더가 아닙니다"),
+            Error::Overlaps(path) => write!(f, "이미 등록된 폴더와 겹칩니다: {path}"),
+            Error::RootNotFound(id) => write!(f, "등록된 폴더를 찾을 수 없습니다: {id}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Sqlite(e) => Some(e),
+            Error::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Self {
+        Error::Sqlite(e)
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Self {
+        Error::Io(e)
+    }
+}

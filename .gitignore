@@ -59,3 +59,5 @@
 .claude/settings.local.json
 .claude/*
 !.claude/settings.json
+/target/
+/crates/app/gen/schemas/
