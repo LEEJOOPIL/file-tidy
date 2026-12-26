@@ -11,6 +11,7 @@ use file_tidy_core::{
     annotate::{add_tag, remove_tag, set_memo},
     backup::{Outcome, daily, replace, restore},
     db::{self, SCHEMA_VERSION},
+    text::search_key,
 };
 use rusqlite::{
     Connection, ErrorCode, OpenFlags,
@@ -69,11 +70,17 @@ impl Fixture {
         self.conn
             .execute(
                 "INSERT INTO files (root_id, path, name, name_key, path_key, size, modified_ms)
-                 VALUES (1, ?1, ?1, ?1, ?1, 1, 1)",
-                [name],
+                 VALUES (1, ?1, ?1, ?2, ?2, 1, 1)",
+                [name, &search_key(name)],
             )
             .unwrap();
         self.conn.last_insert_rowid()
+    }
+
+    /// 드라이브 번호와 파일 ID를 저장한다.
+    fn set_id(&self, file: i64, (volume, id): (i64, u8)) {
+        let sql = "UPDATE files SET volume_serial = ?2, file_id = ?3 WHERE id = ?1";
+        self.conn.execute(sql, (file, volume, [id; 16])).unwrap();
     }
 
     fn tag(&mut self, file_id: i64, name: &str) {
@@ -351,11 +358,20 @@ fn database_itself_is_refused_as_the_copy() {
 
 #[test]
 fn unusable_target_is_an_error() {
-    let f = Fixture::with_old_copy();
+    let mut f = Fixture::with_old_copy();
     let saved = f.content();
     let missing = f.dir.path().join("missing");
     for copy in [f.dir.path(), &missing.join("copy.db")] {
         assert!(daily(&f.conn, copy).is_err(), "{copy:?}");
+    }
+    // 실제 경로를 확인하지 못한 사본을 없는 사본으로 보면 안 된다.
+    let unreadable = f.dir.path().join("a\0b");
+    for result in [
+        daily(&f.conn, &unreadable).map(|_| ()),
+        replace(&f.conn, &unreadable),
+        restore(&mut f.conn, &unreadable),
+    ] {
+        assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
     }
     assert!(!missing.exists());
     assert_eq!(f.content(), saved);
@@ -399,6 +415,86 @@ fn empty_db_does_not_replace_the_copy() {
     assert_eq!(f.copy_content(), f.content());
 }
 
+/// DB를 잃고 다시 훑으면 같은 번호가 다른 파일에 붙을 수 있다.
+#[test]
+fn memo_on_another_file_with_the_same_number_does_not_count() {
+    let old = Fixture::new();
+    for name in ["계약서.pdf", "세금.xlsx"] {
+        set_memo(&old.conn, old.file(name), "", "메모").unwrap();
+    }
+    assert_eq!(old.daily(), Outcome::Made);
+    old.set_day("2000-01-01");
+    let before = bytes(&old.copy());
+
+    let new = Fixture::new();
+    let photo = new.file("가족사진.jpg");
+    new.file("계약서.pdf");
+    new.file("세금.xlsx");
+    set_memo(&new.conn, photo, "", "메모").unwrap();
+    let outcome = daily(&new.conn, &old.copy()).unwrap();
+    assert_eq!(outcome, Outcome::Kept { lost: 2, total: 2 });
+    assert_eq!(bytes(&old.copy()), before);
+}
+
+#[test]
+fn tag_on_another_file_with_the_same_number_does_not_count() {
+    let mut old = Fixture::new();
+    old.file("f1");
+    for name in ["f2", "f3", "f4"] {
+        let id = old.file(name);
+        old.tag(id, "중요");
+    }
+    assert_eq!(old.daily(), Outcome::Made);
+    old.set_day("2000-01-01");
+    let before = bytes(&old.copy());
+
+    let mut new = Fixture::new();
+    new.file("a1");
+    let a2 = new.file("a2");
+    let f4 = new.file("f4");
+    new.tag(a2, "중요");
+    new.tag(f4, "중요");
+    let outcome = daily(&new.conn, &old.copy()).unwrap();
+    assert_eq!(outcome, Outcome::Kept { lost: 2, total: 3 });
+    assert_eq!(bytes(&old.copy()), before);
+}
+
+/// 새 DB에서 같은 파일을 경로나 파일 ID로 알아보는지. 행 번호는 모두 다르다.
+#[test]
+fn same_file_is_found_by_path_or_file_id() {
+    let (saved, lost) = (Outcome::Made, Outcome::Kept { lost: 1, total: 1 });
+    let id = Some((1, 7));
+    for (old_id, path, new_id, expected) in [
+        (None, "폴더/A.pdf", None, saved),
+        (id, "폴더/A.pdf", None, saved),
+        (id, "폴더/a.PDF", None, saved),
+        (id, "옮긴 곳/b.pdf", id, saved),
+        (id, "옮긴 곳/b.pdf", Some((2, 7)), lost),
+        (id, "옮긴 곳/b.pdf", Some((1, 8)), lost),
+        (id, "옮긴 곳/b.pdf", None, lost),
+        (None, "옮긴 곳/b.pdf", None, lost),
+    ] {
+        let mut old = Fixture::new();
+        let file = old.file("폴더/A.pdf");
+        old.tag(file, "중요");
+        if let Some(id) = old_id {
+            old.set_id(file, id);
+        }
+        assert_eq!(old.daily(), Outcome::Made);
+        old.set_day("2000-01-01");
+
+        let mut new = Fixture::new();
+        new.file("다른 파일");
+        let file = new.file(path);
+        new.tag(file, "중요");
+        if let Some(id) = new_id {
+            new.set_id(file, id);
+        }
+        let outcome = daily(&new.conn, &old.copy()).unwrap();
+        assert_eq!(outcome, expected, "{old_id:?} {path} {new_id:?}");
+    }
+}
+
 #[test]
 fn exactly_half_lost_still_updates_the_copy() {
     for (lost, expected) in [(2, Outcome::Made), (3, Outcome::Kept { lost: 3, total: 4 })] {
@@ -425,6 +521,8 @@ fn exactly_half_lost_still_updates_the_copy() {
 fn removing_a_few_tags_still_updates_the_copy() {
     let mut f = Fixture::new();
     let a = f.file("a");
+    // 다시 훑기는 파일 ID가 같을 때만 행의 경로를 바꾼다.
+    f.set_id(a, (1, 7));
     f.tag(a, "Tax");
     f.tag(a, "x");
     set_memo(&f.conn, a, "", "메모").unwrap();
@@ -435,7 +533,9 @@ fn removing_a_few_tags_still_updates_the_copy() {
     remove_tag(&mut f.conn, a, "Tax").unwrap();
     f.tag(a, "TAX");
     set_memo(&f.conn, a, "메모", "고친 메모").unwrap();
-    f.conn.execute("UPDATE files SET path = 'z'", []).unwrap();
+    f.conn
+        .execute("UPDATE files SET path = 'z', path_key = 'z'", [])
+        .unwrap();
     assert_eq!(f.daily(), Outcome::Made);
     assert_eq!(f.copy_content(), ["z#TAX", "z=고친 메모"]);
 }

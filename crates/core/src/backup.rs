@@ -1,6 +1,6 @@
 //! 태그와 메모의 백업. 둘은 DB 하나에만 있으므로 하루에 한 번 사본을 남긴다.
 
-use std::{collections::HashSet, fs, path::Path};
+use std::{collections::HashSet, fs, io::ErrorKind, path::Path};
 
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior,
@@ -25,15 +25,16 @@ pub enum Outcome {
 }
 
 /// 오늘 만든 사본이 없으면 지금 DB의 내용으로 사본을 만들거나 바꾼다.
-/// 실패하면 이전 사본이 그대로 남는다.
+/// 복사를 마치기 전에 실패하면 이전 사본이 그대로 남는다. 복사한 뒤 날짜를 쓰거나 저널
+/// 설정을 되돌리다 실패해도 오류를 내지만, 이때 사본은 이미 온전한 새 내용이다.
 pub fn daily(conn: &Connection, copy: &Path) -> Result<Outcome> {
     let (mut to, has_data) = open_copy(conn, copy)?;
     let today = today(conn)?;
     // 비교하고 검사한 내용이 그대로 복사되도록 한 시점의 DB를 읽는다.
     let from = conn.unchecked_transaction()?;
     if has_data {
-        let (saved, now) = (annotations(&to)?, annotations(&from)?);
-        let (lost, total) = (saved.difference(&now).count(), saved.len());
+        let saved = annotations(&to)?;
+        let (lost, total) = (count_lost(&saved, &annotations(&from)?), saved.len());
         // 잃은 것은 되도록 빨리 알려야 하므로 오늘 만든 사본이어도 먼저 비교한다.
         if lost * 2 > total {
             return Ok(Outcome::Kept { lost, total });
@@ -47,7 +48,7 @@ pub fn daily(conn: &Connection, copy: &Path) -> Result<Outcome> {
 }
 
 /// 사본을 비교하지 않고 지금 DB의 내용으로 바꾼다. `Kept`를 본 사용자가 고른 경우에만 쓴다.
-/// 손상되어 비교할 수 없는 사본도 바꾼다.
+/// 손상되어 비교할 수 없는 사본도 바꾼다. 실패했을 때 남는 내용은 `daily`와 같다.
 pub fn replace(conn: &Connection, copy: &Path) -> Result<()> {
     let (mut to, _) = open_copy(conn, copy)?;
     let today = today(conn)?;
@@ -57,7 +58,8 @@ pub fn replace(conn: &Connection, copy: &Path) -> Result<()> {
 
 /// 태그와 메모가 없는 DB를 사본의 내용으로 되돌린다. 하나라도 있으면 거부한다.
 /// 폴더와 파일 목록도 사본의 것으로 바뀌므로, 사본을 만든 뒤에 등록한 폴더는 다시
-/// 등록해야 한다. 실패하면 지금 DB는 그대로다.
+/// 등록해야 한다. 파일 번호도 바뀌므로 화면은 목록을 다시 읽어야 한다. 이전 번호로 태그나
+/// 메모를 저장하면 다른 파일에 붙을 수 있다. 실패하면 지금 DB는 그대로다.
 pub fn restore(conn: &mut Connection, copy: &Path) -> Result<()> {
     refuse_same_file(conn, copy)?;
     let path = copy.to_str().ok_or(Error::NonUnicodePath)?;
@@ -115,8 +117,13 @@ fn open_copy(conn: &Connection, copy: &Path) -> Result<(Connection, bool)> {
 }
 
 fn refuse_same_file(conn: &Connection, copy: &Path) -> Result<()> {
-    // 아직 없는 사본은 DB와 같은 파일일 수 없다.
-    if let (Some(db), Ok(copy)) = (conn.path(), fs::canonicalize(copy))
+    let copy = match fs::canonicalize(copy) {
+        Ok(copy) => copy,
+        // 아직 없는 사본은 DB와 같은 파일일 수 없다.
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(db) = conn.path()
         && fs::canonicalize(db)? == copy
     {
         return Err(Error::BackupIsDatabase);
@@ -128,14 +135,45 @@ fn today(conn: &Connection) -> Result<String> {
     Ok(conn.query_row("SELECT date('now', 'localtime')", [], |r| r.get(0))?)
 }
 
-/// 파일마다 달린 태그의 키와, 메모가 있으면 `None`. 철자나 메모를 고친 것은 잃은 것이 아니다.
-fn annotations(conn: &Connection) -> Result<HashSet<(i64, Option<String>)>> {
+/// 파일 하나에 달린 태그 하나, 또는 메모.
+struct Annotation {
+    path_key: String,
+    /// 드라이브 번호와 파일 ID.
+    file: Option<(i64, Vec<u8>)>,
+    /// 태그의 키. 메모는 `None`이다. 철자나 메모를 고친 것은 잃은 것이 아니다.
+    tag: Option<String>,
+}
+
+fn annotations(conn: &Connection) -> Result<Vec<Annotation>> {
     let mut stmt = conn.prepare(
-        "SELECT ft.file_id, t.name_key FROM file_tags ft JOIN tags t ON t.id = ft.tag_id
-         UNION ALL SELECT id, NULL FROM files WHERE memo <> ''",
+        "SELECT f.path_key, f.volume_serial, f.file_id, t.name_key
+         FROM file_tags ft JOIN files f ON f.id = ft.file_id JOIN tags t ON t.id = ft.tag_id
+         UNION ALL SELECT path_key, volume_serial, file_id, NULL FROM files WHERE memo <> ''",
     )?;
-    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let rows = stmt.query_map([], |r| {
+        let (volume, id): (Option<_>, Option<_>) = (r.get(1)?, r.get(2)?);
+        Ok(Annotation {
+            path_key: r.get(0)?,
+            file: volume.zip(id),
+            tag: r.get(3)?,
+        })
+    })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// `saved` 중에서 같은 파일의 같은 항목이 `now`에 없는 것의 수.
+/// DB를 새로 만들면 같은 번호가 다른 파일에 붙으므로 행 번호로 비교하지 않는다.
+fn count_lost(saved: &[Annotation], now: &[Annotation]) -> usize {
+    let paths: HashSet<_> = now.iter().map(|a| (&a.path_key, &a.tag)).collect();
+    let files: HashSet<_> = now
+        .iter()
+        .filter_map(|a| Some((a.file.as_ref()?, &a.tag)))
+        .collect();
+    let remains = |a: &&Annotation| {
+        let same_file = |file| files.contains(&(file, &a.tag));
+        paths.contains(&(&a.path_key, &a.tag)) || a.file.as_ref().is_some_and(same_file)
+    };
+    saved.len() - saved.iter().filter(remains).count()
 }
 
 /// 사본을 만든 날. 날짜를 쓰기 전에 중단되었으면 없다.
