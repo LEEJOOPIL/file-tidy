@@ -1,0 +1,70 @@
+name: measure-idle
+
+# 빈 창의 메모리, 시작 시간, CPU를 잰다. 러너에서 잰 값은 참고용이다.
+on:
+  pull_request:
+    paths:
+      - crates/app/**
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .moai/tools/measure-idle.ps1
+      - .github/workflows/measure-idle.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # 버전과 구성 요소는 rust-toolchain.toml에서 읽는다.
+      - name: toolchain
+        run: rustup toolchain install --no-self-update
+      # custom-protocol이 없으면 화면 파일을 실행 파일에 넣지 않고 개발 서버를 찾는다.
+      - name: build
+        run: cargo build -p file-tidy-app --release --locked --features tauri/custom-protocol
+      # .moai는 숨김 폴더라 업로드에서 빠진다. 올릴 파일을 한 폴더에 모은다.
+      - name: collect
+        shell: pwsh
+        run: |
+          $dir = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'idle-measure')
+          Copy-Item -LiteralPath target/release/file-tidy-app.exe -Destination $dir
+          Copy-Item -LiteralPath .moai/tools/measure-idle.ps1 -Destination $dir
+      # 8GB PC에서와 같은 Windows PowerShell 5.1로 아티팩트에 담을 파일을 그대로 실행한다.
+      - name: measure
+        shell: powershell
+        run: '& "$env:RUNNER_TEMP\idle-measure\measure-idle.ps1" -ExePath "$env:RUNNER_TEMP\idle-measure\file-tidy-app.exe" -OutFile "$env:RUNNER_TEMP\idle-measure\result.json"'
+      # 한글을 쓰므로 UTF-8이 기본인 pwsh로 실행한다.
+      - name: summary
+        shell: pwsh
+        run: |
+          $result = Get-Content -Raw -LiteralPath (Join-Path $env:RUNNER_TEMP 'idle-measure/result.json') | ConvertFrom-Json
+          $lines = @(
+            '## REFERENCE ONLY'
+            ''
+            'GitHub 러너에서 잰 참고값이다. 메모리 8GB PC에서 목표를 달성했는지는 이 값으로 판정하지 않는다.'
+            ''
+            '| 지표 | 중앙값 | 목표 | 러너에서 목표 이내 |'
+            '| --- | ---: | ---: | --- |'
+            "| 유휴 메모리(MB) | $($result.memory.median) | $($result.memory.target) | $($result.memory.met ? '예' : '아니요') |"
+            "| 시작 시간(초) | $($result.startup.median) | $($result.startup.target) | $($result.startup.met ? '예' : '아니요') |"
+            "| 유휴 CPU(코어 1개의 %) | $($result.cpu.median) | $($result.cpu.target) | $($result.cpu.met ? '예' : '아니요') |"
+          )
+          $lines | Out-File -LiteralPath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Write-Host 'REFERENCE ONLY: these are runner values, not a verdict for an 8 GB PC.'
+      # 측정이 실패해도 실행 파일과 스크립트는 남겨 원인을 찾을 수 있게 한다.
+      - name: upload
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: idle-measure
+          path: ${{ runner.temp }}/idle-measure
+          if-no-files-found: error
+          retention-days: 90
