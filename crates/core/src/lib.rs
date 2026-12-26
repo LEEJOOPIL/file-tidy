@@ -9,6 +9,7 @@ pub mod db;
 mod error;
 pub mod platform;
 pub mod roots;
+pub mod scan;
 pub mod text;
 pub mod walk;
 

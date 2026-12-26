@@ -116,6 +116,12 @@ fn unseen_paths(walk: &Walk) -> Vec<PathBuf> {
     paths
 }
 
+fn links(walk: &Walk) -> Vec<PathBuf> {
+    let mut paths = walk.links.clone();
+    paths.sort();
+    paths
+}
+
 fn assert_all_unseen_are(walk: &Walk, kind: ErrorKind) {
     for unseen in &walk.unseen {
         assert!(
@@ -207,12 +213,15 @@ fn tree_with_outside() -> (TempDir, PathBuf, PathBuf, PathBuf) {
 #[test]
 fn does_not_follow_symlinks() {
     let (_dir, root, outside, file) = tree_with_outside();
-    link_dir(&root, &root.join("sub").join("cycle"));
-    link_dir(&outside, &root.join("outside"));
-    link_file(&outside.join("out.txt"), &root.join("link.txt"));
+    let (cycle, folder) = (root.join("sub").join("cycle"), root.join("outside"));
+    let link = root.join("link.txt");
+    link_dir(&root, &cycle);
+    link_dir(&outside, &folder);
+    link_file(&outside.join("out.txt"), &link);
 
     let walk = walk_all(&root);
     assert_eq!(found(&walk), [file]);
+    assert_eq!(links(&walk), [link, folder, cycle]);
     assert!(walk.unseen.is_empty(), "{:?}", walk.unseen);
 }
 
@@ -233,11 +242,13 @@ fn junction(target: &Path, link: &Path) {
 #[test]
 fn does_not_follow_junctions() {
     let (_dir, root, outside, file) = tree_with_outside();
-    junction(&root, &root.join("sub").join("cycle"));
-    junction(&outside, &root.join("outside"));
+    let (cycle, folder) = (root.join("sub").join("cycle"), root.join("outside"));
+    junction(&root, &cycle);
+    junction(&outside, &folder);
 
     let walk = walk_all(&root);
     assert_eq!(found(&walk), [file]);
+    assert_eq!(links(&walk), [folder, cycle]);
     assert!(walk.unseen.is_empty(), "{:?}", walk.unseen);
 }
 
@@ -295,6 +306,7 @@ fn walks_a_root_that_is_a_link() {
     let walk = walk_all(&link);
     // 경로는 링크의 대상이 아니라 넘겨받은 폴더 아래로 나온다.
     assert_eq!(found(&walk), [link.join("sub").join("in.txt")]);
+    assert!(walk.links.is_empty(), "{:?}", walk.links);
     assert!(walk.unseen.is_empty(), "{:?}", walk.unseen);
 }
 

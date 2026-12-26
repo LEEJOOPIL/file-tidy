@@ -34,17 +34,21 @@ pub struct Unseen {
     pub reason: Error,
 }
 
-/// 훑은 결과. `files`에 없다고 해서 사라진 파일은 아니다. `unseen` 아래인지 먼저 봐야 한다.
+/// 훑은 결과. `files`에 없다고 해서 사라진 파일은 아니다. `unseen`이나 `links` 아래인지
+/// 먼저 봐야 한다.
 #[derive(Debug, Default)]
 pub struct Walk {
     /// 순서는 정해져 있지 않다.
     pub files: Vec<FileEntry>,
     pub unseen: Vec<Unseen>,
+    /// 따라가지 않은 링크와 정션. 전에는 보통 폴더였을 수 있으므로, 그 자리와 아래에 있던
+    /// DB 행은 확인하지 못한 것이다.
+    pub links: Vec<PathBuf>,
 }
 
 /// `root` 아래의 모든 파일을 모은다. 읽지 못한 곳은 `unseen`에 남기고 계속한다.
 ///
-/// 안쪽의 링크(심볼릭 링크, Windows 정션)는 따라가지 않고 결과에도 넣지 않는다.
+/// 안쪽의 링크(심볼릭 링크, Windows 정션)는 따라가지 않고 `links`에 남긴다.
 /// `root` 자체가 링크면 그 대상을 훑는다.
 ///
 /// 온라인 전용 폴더는 들어가지 않고 `unseen`에 남긴다.
@@ -107,7 +111,7 @@ pub fn walk(root: &Path, ids: FileIds, mut cancelled: impl FnMut() -> bool) -> R
             let relative = folder.join(entry.file_name());
             let path = root.join(&relative);
             match inspect(&entry, &path) {
-                Ok(Found::Link) => {}
+                Ok(Found::Link) => walk.links.push(path),
                 Ok(Found::Folder) => folders.push(relative),
                 Ok(Found::File(mut file)) => {
                     file.file_id = file_ids.as_ref().and_then(|ids| {
