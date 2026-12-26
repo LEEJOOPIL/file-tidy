@@ -1,4 +1,8 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Barrier,
+    thread,
+};
 
 use file_tidy_core::{
     Error,
@@ -495,4 +499,100 @@ fn empty_file_becomes_a_new_db() {
     put(&path, b"");
     let conn = db::open(&path).unwrap();
     assert_eq!(pragma(&conn, "user_version"), SCHEMA_VERSION.to_string());
+}
+
+/// 본 파일이 비었거나 없는데 연결하면 SQLite가 `-wal`을 지우므로 그 전에 거부한다.
+#[test]
+fn wal_with_content_but_no_db_content_is_refused_untouched() {
+    let (_dir, path) = temp_db();
+    let conn = db::open(&path).unwrap();
+    annotate_files(&conn);
+    let wal = bytes(&wal_of(&path));
+    conn.close().unwrap();
+    let memo = format!("메모 {ANNOTATED}");
+    assert!(wal.windows(memo.len()).any(|w| w == memo.as_bytes()));
+
+    for main in [Some(b""), None] {
+        for shm in [Some([7; 32768]), None] {
+            // 한 바이트만 있어도 무엇이 남았는지 알 수 없으므로 지우지 않는다.
+            for wal in [&wal[..], b"x"] {
+                let (dir, path) = temp_db();
+                if let Some(main) = main {
+                    put(&path, main);
+                }
+                put(&wal_of(&path), wal);
+                let mut shm_path = path.clone().into_os_string();
+                shm_path.push("-shm");
+                if let Some(shm) = &shm {
+                    put(Path::new(&shm_path), shm);
+                }
+                let state = format!(
+                    "본 파일 있음 {}, -shm 있음 {}, -wal {}바이트",
+                    main.is_some(),
+                    shm.is_some(),
+                    wal.len()
+                );
+                let names = file_names(&dir);
+
+                let err = db::open(&path).expect_err(&state);
+                assert!(matches!(err, Error::DamagedDatabase), "{state}: {err:?}");
+                assert_eq!(file_names(&dir), names, "{state}");
+                assert!(bytes(&wal_of(&path)) == wal, "{state}");
+                if main.is_some() {
+                    assert!(bytes(&path).is_empty(), "{state}");
+                }
+                if let Some(shm) = &shm {
+                    assert!(bytes(Path::new(&shm_path)) == shm, "{state}");
+                }
+            }
+        }
+    }
+}
+
+/// 빈 `-wal`에는 잃을 내용이 없으므로 새 DB로 쓴다.
+#[test]
+fn empty_wal_without_db_content_becomes_a_new_db() {
+    for main in [Some(b""), None] {
+        let (_dir, path) = temp_db();
+        if let Some(main) = main {
+            put(&path, main);
+        }
+        put(&wal_of(&path), b"");
+        let conn = db::open(&path).unwrap();
+        assert_eq!(pragma(&conn, "user_version"), SCHEMA_VERSION.to_string());
+    }
+}
+
+/// `-wal`에 내용이 있는지 알 수 없으면 없다고 보지 않고 거부한다.
+#[cfg(unix)]
+#[test]
+fn unreadable_wal_size_without_db_content_is_refused() {
+    let (dir, path) = temp_db();
+    // 자기 자신을 가리키는 링크는 크기를 읽을 수 없다.
+    std::os::unix::fs::symlink(wal_of(&path), wal_of(&path)).unwrap();
+    let names = file_names(&dir);
+    let err = db::open(&path).expect_err("열리면 안 된다");
+    assert!(matches!(err, Error::Io(_)), "{err:?}");
+    assert_eq!(file_names(&dir), names);
+}
+
+/// 다른 쪽이 만드는 중인 새 DB를 손상된 DB로 보지 않는다.
+/// 동시에 만들면 `ForeignDatabase`나 `DatabaseBusy`로 실패하는 문제는 따로 있어 여기서
+/// 확인하지 않는다.
+#[test]
+fn db_being_created_is_not_taken_for_damaged() {
+    const THREADS: usize = 8;
+    for round in 0..30 {
+        let (_dir, path) = temp_db();
+        let start = Barrier::new(THREADS);
+        thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    start.wait();
+                    let result = db::open(&path);
+                    assert!(!matches!(result, Err(Error::DamagedDatabase)), "{round}");
+                });
+            }
+        });
+    }
 }
