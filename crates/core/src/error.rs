@@ -27,6 +27,11 @@ pub enum Error {
     Cancelled,
     /// 온라인 전용 폴더. 목록을 읽으면 내려받기가 시작될 수 있어 들어가지 않았다.
     OnlineOnlyFolder,
+    FileNotFound(i64),
+    /// 비어 있거나 한 줄로 보일 수 없는 태그 이름.
+    InvalidTagName,
+    /// 화면이 읽은 뒤에 메모가 바뀌어, 덮어쓰지 않으려고 저장하지 않았다.
+    MemoChanged,
 }
 
 impl fmt::Display for Error {
@@ -46,6 +51,14 @@ impl fmt::Display for Error {
             Error::RootNotFound(id) => write!(f, "등록된 폴더를 찾을 수 없습니다: {id}"),
             Error::Cancelled => write!(f, "훑기를 취소했습니다"),
             Error::OnlineOnlyFolder => write!(f, "온라인 전용 폴더라서 들어가지 않았습니다"),
+            Error::FileNotFound(id) => write!(f, "목록에서 파일을 찾을 수 없습니다: {id}"),
+            Error::InvalidTagName => write!(
+                f,
+                "태그 이름이 비어 있거나 줄바꿈 같은 제어 문자가 들어 있습니다"
+            ),
+            Error::MemoChanged => {
+                write!(f, "다른 곳에서 메모를 먼저 고쳐서 저장하지 않았습니다")
+            }
         }
     }
 }

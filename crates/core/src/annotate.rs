@@ -1,0 +1,94 @@
+//! 파일에 다는 태그와 메모. 프로그램의 DB에만 저장하고 사용자 파일은 건드리지 않는다.
+//! 사라진 파일과 뺀 폴더의 파일도 다시 나타날 수 있으므로 똑같이 다룬다.
+
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
+
+use crate::{Error, Result, text::search_key};
+
+/// 태그를 단다. 이미 달려 있으면 그대로 둔다. 대소문자나 정규화 형태만 다른 태그는
+/// 하나로 보고, 쓰는 파일이 있는 동안에는 처음 적은 철자를 유지한다.
+pub fn add_tag(conn: &mut Connection, file_id: i64, name: &str) -> Result<()> {
+    let name = name.trim();
+    let breaks_line = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    if name.is_empty() || name.contains(breaks_line) {
+        return Err(Error::InvalidTagName);
+    }
+    let key = search_key(name);
+    let tx = begin(conn, file_id)?;
+    tx.execute(
+        "INSERT INTO tags (name, name_key) VALUES (?1, ?2) ON CONFLICT (name_key) DO NOTHING",
+        [name, &key],
+    )?;
+    tx.execute(
+        "INSERT INTO file_tags (file_id, tag_id) SELECT ?1, id FROM tags WHERE name_key = ?2
+         ON CONFLICT DO NOTHING",
+        (file_id, &key),
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// 태그를 뗀다. 달려 있지 않으면 그대로 둔다.
+pub fn remove_tag(conn: &mut Connection, file_id: i64, name: &str) -> Result<()> {
+    let key = search_key(name.trim());
+    let tx = begin(conn, file_id)?;
+    tx.execute(
+        "DELETE FROM file_tags
+         WHERE file_id = ?1 AND tag_id = (SELECT id FROM tags WHERE name_key = ?2)",
+        (file_id, &key),
+    )?;
+    // 쓰지 않는 태그를 남겨 두면 나중에 다시 달 때 새로 적은 철자 대신 옛 철자가 나온다.
+    tx.execute(
+        "DELETE FROM tags WHERE name_key = ?1 AND id NOT IN (SELECT tag_id FROM file_tags)",
+        [&key],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// 파일에 달린 태그. 저장된 철자를 검색 키 순서로 돌려준다.
+pub fn tags(conn: &Connection, file_id: i64) -> Result<Vec<String>> {
+    check_file(conn, file_id)?;
+    let mut stmt = conn.prepare(
+        "SELECT t.name FROM file_tags ft JOIN tags t ON t.id = ft.tag_id
+         WHERE ft.file_id = ?1 ORDER BY t.name_key",
+    )?;
+    let names = stmt.query_map([file_id], |r| r.get(0))?;
+    Ok(names.collect::<rusqlite::Result<_>>()?)
+}
+
+/// 파일의 메모. 없으면 빈 문자열이다.
+pub fn memo(conn: &Connection, file_id: i64) -> Result<String> {
+    let sql = "SELECT memo FROM files WHERE id = ?1";
+    let memo = conn.query_row(sql, [file_id], |r| r.get(0)).optional()?;
+    memo.ok_or(Error::FileNotFound(file_id))
+}
+
+/// 메모를 적은 그대로 저장한다. 빈 문자열이면 메모를 비운다.
+/// `old`는 화면이 마지막으로 읽었거나 저장한 메모다. 두 창에서 함께 고칠 때 먼저 저장한
+/// 메모를 잃지 않도록, 지금 메모가 `old`와 다르면 저장하지 않고 `MemoChanged`를 낸다.
+pub fn set_memo(conn: &Connection, file_id: i64, old: &str, new: &str) -> Result<()> {
+    let sql = "UPDATE files SET memo = ?3 WHERE id = ?1 AND memo = ?2";
+    if conn.execute(sql, (file_id, old, new))? == 0 {
+        check_file(conn, file_id)?;
+        return Err(Error::MemoChanged);
+    }
+    Ok(())
+}
+
+/// 파일을 확인한 뒤에 쓰기 잠금을 잡으면, 그사이 다른 연결이 쓰고 있을 때
+/// 기다리지 않고 바로 실패한다. 그래서 잠금부터 잡는다.
+fn begin(conn: &mut Connection, file_id: i64) -> Result<Transaction<'_>> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    check_file(&tx, file_id)?;
+    Ok(tx)
+}
+
+fn check_file(conn: &Connection, id: i64) -> Result<()> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM files WHERE id = ?1)";
+    if conn.query_row(sql, [id], |r| r.get(0))? {
+        Ok(())
+    } else {
+        Err(Error::FileNotFound(id))
+    }
+}

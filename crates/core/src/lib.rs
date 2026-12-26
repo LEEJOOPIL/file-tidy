@@ -5,6 +5,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod annotate;
 pub mod db;
 mod error;
 pub mod platform;
