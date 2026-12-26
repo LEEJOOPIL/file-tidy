@@ -1,6 +1,6 @@
 //! 메타데이터 DB. 사용자 결정에 따라 암호화하지 않는다.
 
-use std::{fmt::Write, fs, path::Path, time::Duration};
+use std::{fmt::Write, fs, io::ErrorKind, path::Path, time::Duration};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior, config::DbConfig};
 
@@ -54,13 +54,21 @@ CREATE TABLE file_tags (
 pub fn open(path: &Path) -> Result<Connection> {
     // 보통 방식으로 열면 읽기만 해도 -wal/-shm이 생길 수 있어 immutable로 먼저 확인한다.
     if has_content(path)? {
-        check(&Connection::open_with_flags(
+        let checked = check(&Connection::open_with_flags(
             immutable_uri(path)?,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-        )?)?;
+        )?);
+        // 체크포인트 도중 강제 종료된 DB는 -wal과 함께 봐야만 온전하다.
+        // 여기서는 손상으로 보이므로 -wal까지 읽는 아래 connect의 확인에 맡긴다.
+        if !(matches!(checked, Err(Error::Sqlite(_))) && has_only_wal(path)) {
+            checked?;
+        }
     }
 
     let (mut conn, _) = connect(path, OpenFlags::SQLITE_OPEN_CREATE)?;
+    // connect는 스키마를 읽지 않아 스키마가 깨진 DB는 아래에서 거부한다.
+    // 이때도 닫으면서 -wal이 DB에 합쳐지지 않게 끝까지 성공할 때까지 체크포인트를 끈다.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     conn.pragma_update(None, "foreign_keys", true)?;
     conn.pragma_update(None, "journal_mode", "wal")?;
     // 두 프로세스가 동시에 만들 수 있으므로 쓰기 잠금을 잡은 뒤 버전을 다시 본다.
@@ -71,6 +79,7 @@ pub fn open(path: &Path) -> Result<Connection> {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     tx.commit()?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
     Ok(conn)
 }
 
@@ -82,6 +91,18 @@ pub(crate) fn has_content(path: &Path) -> Result<bool> {
         1..MIN_DB_BYTES => Err(Error::NotADatabase),
         _ => Ok(true),
     }
+}
+
+/// DB 옆에 내용이 있는 -wal만 있고 -journal은 없는지 본다.
+fn has_only_wal(path: &Path) -> bool {
+    let beside = |suffix| {
+        let mut file = path.as_os_str().to_owned();
+        file.push(suffix);
+        fs::metadata(file)
+    };
+    // -journal이 있으면 연결만 해도 SQLite가 그 내용을 거부할 DB에 되돌려 쓸 수 있다.
+    beside("-journal").is_err_and(|e| e.kind() == ErrorKind::NotFound)
+        && beside("-wal").is_ok_and(|m| m.len() > 0)
 }
 
 /// 읽고 쓰는 연결을 열어 확인하고 버전과 함께 돌려준다.
