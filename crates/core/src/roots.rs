@@ -20,6 +20,8 @@ pub struct Root {
 
 /// 폴더를 등록하고 id를 돌려준다. 뺐던 폴더면 같은 행을 다시 켠다.
 /// 링크나 네트워크 드라이브처럼 표기가 달라도 같은 폴더로 보고, 저장된 경로는 바꾸지 않는다.
+/// 다만 그때 접근할 수 없는 다른 표기, 이 PC의 폴더와 그 폴더의 네트워크 공유 경로,
+/// 같은 서버를 다른 이름으로 적은 경로는 같은 폴더로 알아보지 못한다.
 ///
 /// 뺀 폴더와 겹치는 것은 허용한다. 이때 뺀 폴더에 속한 파일 중 새 폴더 안에 있는
 /// 것만 새 폴더 소속으로 바꾼다. 실제 위치만 겹치고 경로의 글자가 다르면 바꾸지 않는다.
@@ -41,26 +43,31 @@ pub fn add(conn: &mut Connection, path: &Path) -> Result<i64> {
         let path = real.get_or_init(|| real_path(path));
         Overlap::of(path, &real_path(stored))
     };
-    let mut same = None;
+    let mut active = Vec::new();
     let mut inactive = Vec::new();
-    for (root, active) in all(&tx)? {
-        let stored = Path::new(&root.path);
-        let by_text = Overlap::of(path, stored);
-        if active {
-            if by_text.any() || by_real_path(stored).any() {
-                return Err(Error::Overlaps(root.path));
-            }
+    for (root, is_active) in all(&tx)? {
+        if !is_active {
+            inactive.push(root);
             continue;
         }
-        // 철자까지 같은 폴더를 먼저 고른다. 한쪽 방향은 글자로, 다른 쪽은 실제 경로로
-        // 겹치는 것은 같은 폴더가 아니다. 안쪽 링크가 상위 폴더를 가리킬 때 그렇다.
-        if by_text.same() || same.is_none() && by_real_path(stored).same() {
-            same = Some(inactive.len());
+        let stored = Path::new(&root.path);
+        if Overlap::of(path, stored).any() || by_real_path(stored).any() {
+            return Err(Error::Overlaps(root.path));
         }
-        inactive.push(root);
+        active.push(root);
     }
 
-    let (id, folder) = match same.map(|i| &inactive[i]) {
+    // 철자까지 같은 폴더를 먼저 고른다. 한쪽 방향은 글자로, 다른 쪽은 실제 경로로
+    // 겹치는 것은 같은 폴더가 아니다. 안쪽 링크가 상위 폴더를 가리킬 때 그렇다.
+    let same_text = |old: &&Root| Overlap::of(path, Path::new(&old.path)).same();
+    // 다시 켜면 저장된 철자를 쓰므로 그 철자가 등록된 폴더와 겹치지 않아야 한다.
+    let same_place = |old: &&Root| {
+        let stored = Path::new(&old.path);
+        let overlaps = |root: &Root| Overlap::of(stored, Path::new(&root.path)).any();
+        !active.iter().any(overlaps) && by_real_path(stored).same()
+    };
+    let same = inactive.iter().find(same_text);
+    let (id, folder) = match same.or_else(|| inactive.iter().find(same_place)) {
         Some(root) => {
             tx.execute("UPDATE roots SET active = 1 WHERE id = ?1", [root.id])?;
             (root.id, Path::new(&root.path))

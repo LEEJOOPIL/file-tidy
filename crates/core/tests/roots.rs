@@ -348,6 +348,65 @@ fn root_that_comes_back_takes_only_files_under_its_stored_path() {
     assert_eq!(fx.root_of(&file), child_id);
 }
 
+/// 뺀 `a/link`를 다시 켜면 등록된 `a`와 겹친다. 이때는 `x`를 새 폴더로 등록한다.
+/// 등록된 폴더의 id가 뺀 폴더보다 크든 작든 결과가 같아야 한다.
+#[test]
+fn removed_link_inside_an_active_root_does_not_come_back() {
+    for parent_first in [false, true] {
+        let mut fx = Fixture::new();
+        let (parent, target) = (fx.folder("a"), fx.folder("x"));
+        let link = parent.join("link");
+        link_dir(&target, &link);
+        let file = link.join("f.txt");
+        if parent_first {
+            let id = fx.add(&parent).unwrap();
+            roots::remove(&fx.conn, id).unwrap();
+        }
+        let link_id = fx.add(&link).unwrap();
+        fx.insert_tagged_file(link_id, &file);
+        let before = fx.tagged_files();
+        roots::remove(&fx.conn, link_id).unwrap();
+        let parent_id = fx.add(&parent).unwrap();
+        assert_eq!(parent_id < link_id, parent_first);
+        assert_eq!(fx.root_of(&file), parent_id);
+
+        let id = fx.add(&target).unwrap();
+        assert!(id != link_id && id != parent_id, "{parent_first}: {id}");
+        let active: Vec<_> = roots::list(&fx.conn)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.id, PathBuf::from(r.path)))
+            .collect();
+        assert_eq!(active, [(parent_id, parent), (id, target)]);
+        assert_eq!(fx.root_of(&file), parent_id);
+        assert_eq!(fx.tagged_files(), before);
+    }
+}
+
+/// 다시 켤 수 없는 행은 건너뛰고, 같은 폴더를 가리키는 다음 행을 켠다.
+#[test]
+fn first_removed_root_that_can_come_back_is_used() {
+    let mut fx = Fixture::new();
+    let (parent, target) = (fx.folder("a"), fx.folder("x"));
+    let (inner, outer) = (parent.join("link"), fx.dir.path().join("link"));
+    link_dir(&target, &inner);
+    link_dir(&target, &outer);
+    let blocked = fx.add(&inner).unwrap();
+    roots::remove(&fx.conn, blocked).unwrap();
+    // `add`는 같은 폴더의 행을 또 만들지 않으므로 SQL로 넣는다.
+    fx.conn
+        .execute(
+            "INSERT INTO roots (path, active) VALUES (?1, 0)",
+            [outer.to_str().unwrap()],
+        )
+        .unwrap();
+    let outer_id = fx.conn.last_insert_rowid();
+    let parent_id = fx.add(&parent).unwrap();
+
+    assert_eq!(fx.add(&target).unwrap(), outer_id);
+    assert_eq!(fx.active_ids(), [outer_id, parent_id]);
+}
+
 #[cfg(windows)]
 mod windows {
     use std::{
