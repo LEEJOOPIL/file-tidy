@@ -322,9 +322,8 @@ fn unsure_paths(
         };
         let id_is_known = ids.rows.contains_key(&id);
         match row.map(|r| rows[r].file_id) {
-            None => id_is_known,
+            None | Some(None) => id_is_known,
             Some(Some(old)) => old != id && (id_is_known || ids.files.contains_key(&old)),
-            Some(None) => false,
         }
     };
     let pairs = files.iter().zip(&pairs.row_of);

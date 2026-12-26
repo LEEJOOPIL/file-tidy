@@ -274,15 +274,18 @@ fn changed_id_on_same_path_keeps_tags() {
     let r = fx.root("r");
     fx.seed(vec![found(&r, &[("a", 1)])]);
 
-    let mut saved = found(&r, &[("a", 2)]);
-    saved.1.files[0].size = 20;
-    saved.1.files[0].modified_ms = -30;
-    let report = fx.apply(vec![saved]);
-    assert_eq!(fx.state(), ["r/a [r/a]"]);
-    assert_eq!(fx.get::<i64>("r/a", "size"), 20);
-    assert_eq!(fx.get::<i64>("r/a", "modified_ms"), -30);
-    assert_eq!(fx.get::<[u8; 16]>("r/a", "file_id"), [2; 16]);
-    assert!(report.unsure.is_empty(), "{report:?}");
+    // 한 번에 값 하나만 바꿔, 어느 값이 바뀌어도 저장하는지 본다.
+    for (id, size, modified_ms) in [(2, 1, 1), (2, 20, 1), (2, 20, -30)] {
+        let mut saved = found(&r, &[("a", id)]);
+        saved.1.files[0].size = size;
+        saved.1.files[0].modified_ms = modified_ms;
+        let report = fx.apply(vec![saved]);
+        assert_eq!(fx.state(), ["r/a [r/a]"]);
+        assert_eq!(fx.get::<[u8; 16]>("r/a", "file_id"), [id; 16]);
+        assert_eq!(fx.get::<i64>("r/a", "size"), size);
+        assert_eq!(fx.get::<i64>("r/a", "modified_ms"), modified_ms);
+        assert!(report.unsure.is_empty(), "{report:?}");
+    }
 }
 
 #[test]
@@ -503,6 +506,15 @@ fn missing_file_keeps_tags_and_comes_back() {
     assert_eq!(fx.state(), ["-r/a [r/a]", "r/b [r/b]"]);
     fx.put("r/a");
     fx.rescan(FileIds::Off);
+    assert_eq!(fx.state(), ["r/a [r/a]", "r/b [r/b]"]);
+
+    // 다시 만든 파일은 시각이 달라진다. 크기, 시각, ID가 모두 그대로여도 돌아와야 한다.
+    let mut fx = Fixture::new();
+    let r = fx.root("r");
+    fx.seed(vec![found(&r, &[("a", 1), ("b", 2)])]);
+    fx.apply(vec![found(&r, &[("b", 2)])]);
+    assert_eq!(fx.state(), ["-r/a [r/a]", "r/b [r/b]"]);
+    fx.apply(vec![found(&r, &[("a", 1), ("b", 2)])]);
     assert_eq!(fx.state(), ["r/a [r/a]", "r/b [r/b]"]);
 }
 
@@ -817,6 +829,38 @@ fn overwritten_path_keeps_its_tags_and_is_reported() {
     let report = fx.apply(vec![found(&r, &[("b", 1)])]);
     assert_eq!(fx.state(), ["-r/a [r/a]", "r/b [r/b]"]);
     assert_eq!(fx.unsure(&report), ["r/b"]);
+}
+
+#[test]
+fn row_without_an_id_that_gets_a_known_id_is_reported() {
+    // `b`로 `a`를 덮어쓴 경우.
+    let mut fx = Fixture::new();
+    let r = fx.root("r");
+    fx.seed(vec![found(&r, &[("a", 0), ("b", 2)])]);
+    let report = fx.apply(vec![found(&r, &[("a", 2)])]);
+    assert_eq!(fx.state(), ["-r/b [r/b]", "r/a [r/a]"]);
+    assert_eq!(fx.unsure(&report), ["r/a"]);
+
+    // 이름을 바꾼 뒤 처음 훑을 때 ID를 얻지 못해 새 파일로 넣은 경우.
+    let mut fx = Fixture::new();
+    let r = fx.root("r");
+    fx.seed(vec![found(&r, &[("a", 1)])]);
+    let report = fx.apply(vec![found(&r, &[("c", 0)])]);
+    assert!(report.unsure.is_empty(), "{report:?}");
+    let report = fx.apply(vec![found(&r, &[("c", 1)])]);
+    assert_eq!(fx.state(), ["-r/a [r/a]", "r/c []"]);
+    assert_eq!(fx.unsure(&report), ["r/c"]);
+}
+
+#[test]
+fn turning_ids_on_reports_nothing() {
+    let mut fx = Fixture::new();
+    let r = fx.root("r");
+    fx.seed(vec![found(&r, &[("a", 0), ("b", 0)])]);
+    let report = fx.apply(vec![found(&r, &[("a", 1), ("b", 2)])]);
+    assert_eq!(fx.state(), ["r/a [r/a]", "r/b [r/b]"]);
+    assert_eq!(fx.get::<[u8; 16]>("r/a", "file_id"), [1; 16]);
+    assert!(report.unsure.is_empty(), "{report:?}");
 }
 
 #[test]
