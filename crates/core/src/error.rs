@@ -23,6 +23,8 @@ pub enum Error {
     /// 이미 등록된 폴더와 같거나 상위·하위 관계다. 값은 등록된 폴더의 경로.
     Overlaps(String),
     RootNotFound(i64),
+    /// 호출한 쪽이 훑기를 취소했다.
+    Cancelled,
 }
 
 impl fmt::Display for Error {
@@ -40,6 +42,7 @@ impl fmt::Display for Error {
             Error::NotADirectory => write!(f, "폴더가 아닙니다"),
             Error::Overlaps(path) => write!(f, "이미 등록된 폴더와 겹칩니다: {path}"),
             Error::RootNotFound(id) => write!(f, "등록된 폴더를 찾을 수 없습니다: {id}"),
+            Error::Cancelled => write!(f, "훑기를 취소했습니다"),
         }
     }
 }

@@ -7,5 +7,6 @@ pub mod db;
 mod error;
 pub mod roots;
 pub mod text;
+pub mod walk;
 
 pub use error::{Error, Result};
