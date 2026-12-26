@@ -5,11 +5,13 @@ edition = "2024"
 publish = false
 
 [dependencies]
-rusqlite = { version = "0.44.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["backup", "bundled"] }
 unicode-normalization = "0.1.26"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+# 백업이 비교와 복사를 하는 사이에 다른 연결이 끼어드는 상황을 만든다.
+rusqlite = { version = "0.44.0", features = ["hooks"] }
 tempfile = "3.27.0"

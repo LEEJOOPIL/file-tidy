@@ -53,29 +53,14 @@ CREATE TABLE file_tags (
 /// 파일을 바꾸지 않고 오류를 낸다.
 pub fn open(path: &Path) -> Result<Connection> {
     // 보통 방식으로 열면 읽기만 해도 -wal/-shm이 생길 수 있어 immutable로 먼저 확인한다.
-    let len = fs::metadata(path).map_or(0, |m| m.len());
-    if len > 0 {
-        // SQLite는 1바이트 파일을 빈 DB로 보고 덮어쓰므로 크기로 먼저 거른다.
-        if len < MIN_DB_BYTES {
-            return Err(Error::NotADatabase);
-        }
+    if has_content(path)? {
         check(&Connection::open_with_flags(
             immutable_uri(path)?,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
         )?)?;
     }
 
-    let mut conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
-    )?;
-    conn.busy_timeout(Duration::from_secs(5))?;
-    // 새 버전 번호가 아직 -wal에만 있을 수 있어 다시 확인한다.
-    // 거부하고 닫을 때 -wal이 DB에 합쳐지지 않게 그동안 체크포인트를 끈다.
-    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
-    check(&conn)?;
-    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
-
+    let (mut conn, _) = connect(path, OpenFlags::SQLITE_OPEN_CREATE)?;
     conn.pragma_update(None, "foreign_keys", true)?;
     conn.pragma_update(None, "journal_mode", "wal")?;
     // 두 프로세스가 동시에 만들 수 있으므로 쓰기 잠금을 잡은 뒤 버전을 다시 본다.
@@ -87,6 +72,28 @@ pub fn open(path: &Path) -> Result<Connection> {
     }
     tx.commit()?;
     Ok(conn)
+}
+
+/// 내용이 있는 파일인지 본다. 없는 파일과 0바이트 파일은 잃을 내용이 없다.
+/// SQLite는 1바이트 파일을 빈 DB로 보고 덮어쓰므로 DB보다 작은 파일은 여기서 거른다.
+pub(crate) fn has_content(path: &Path) -> Result<bool> {
+    match fs::metadata(path).map_or(0, |m| m.len()) {
+        0 => Ok(false),
+        1..MIN_DB_BYTES => Err(Error::NotADatabase),
+        _ => Ok(true),
+    }
+}
+
+/// 읽고 쓰는 연결을 열어 확인하고 버전과 함께 돌려준다.
+pub(crate) fn connect(path: &Path, flags: OpenFlags) -> Result<(Connection, i64)> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | flags)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    // 새 버전 번호가 아직 -wal에만 있을 수 있어 연결을 연 뒤에도 확인한다.
+    // 거부하고 닫을 때 -wal이 DB에 합쳐지지 않게 그동안 체크포인트를 끈다.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    let version = check(&conn)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
+    Ok((conn, version))
 }
 
 /// 열어도 되는 DB인지 읽기만으로 확인하고 버전을 돌려준다. 0은 빈 DB다.

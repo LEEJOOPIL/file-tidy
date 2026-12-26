@@ -32,6 +32,13 @@ pub enum Error {
     InvalidTagName,
     /// 화면이 읽은 뒤에 메모가 바뀌어, 덮어쓰지 않으려고 저장하지 않았다.
     MemoChanged,
+    /// 백업 사본으로 지금 쓰는 DB를 가리켰다.
+    BackupIsDatabase,
+    /// 내용이 손상된 DB나 사본. 손상된 내용으로 성한 쪽을 덮어쓰지 않았다.
+    DamagedDatabase,
+    NoBackup,
+    /// 지금 DB에 태그나 메모가 있어, 덮어쓰지 않으려고 복구하지 않았다.
+    HasAnnotations,
 }
 
 impl fmt::Display for Error {
@@ -58,6 +65,14 @@ impl fmt::Display for Error {
             ),
             Error::MemoChanged => {
                 write!(f, "다른 곳에서 메모를 먼저 고쳐서 저장하지 않았습니다")
+            }
+            Error::BackupIsDatabase => {
+                write!(f, "지금 쓰는 DB를 백업 사본으로 쓸 수 없습니다")
+            }
+            Error::DamagedDatabase => write!(f, "DB가 손상되었습니다"),
+            Error::NoBackup => write!(f, "백업 사본이 없습니다"),
+            Error::HasAnnotations => {
+                write!(f, "지금 DB에 태그나 메모가 있어 복구하지 않았습니다")
             }
         }
     }

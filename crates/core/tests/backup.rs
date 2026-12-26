@@ -1,0 +1,895 @@
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use file_tidy_core::{
+    Error,
+    annotate::{add_tag, remove_tag, set_memo},
+    backup::{Outcome, daily, replace, restore},
+    db::{self, SCHEMA_VERSION},
+    text::search_key,
+};
+use rusqlite::{
+    Connection, ErrorCode, OpenFlags,
+    backup::{Backup, StepResult},
+};
+use tempfile::TempDir;
+
+// 아래 도우미는 임시 폴더의 DB 파일만 다룬다. 사용자 파일이 아니므로 허용한다.
+#[allow(clippy::disallowed_methods)]
+fn bytes(path: &Path) -> Vec<u8> {
+    std::fs::read(path).unwrap()
+}
+
+#[allow(clippy::disallowed_methods)]
+fn put(path: &Path, content: &[u8]) {
+    std::fs::write(path, content).unwrap();
+}
+
+#[allow(clippy::disallowed_methods)]
+fn set_permissions(path: &Path, permissions: std::fs::Permissions) {
+    std::fs::set_permissions(path, permissions).unwrap();
+}
+
+/// DB와 사본이 든 임시 폴더.
+struct Fixture {
+    // 먼저 선언한 필드가 먼저 닫힌다. Windows에서는 DB가 열려 있으면 임시 폴더를 지울 수 없다.
+    conn: Connection,
+    dir: TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db::open(&dir.path().join("meta.db")).unwrap();
+        conn.execute("INSERT INTO roots (id, path) VALUES (1, 'r')", [])
+            .unwrap();
+        Self { conn, dir }
+    }
+
+    /// 파일 `a`에 태그와 메모가 있고 사본도 만든 상태. 사본의 날짜는 지난날이다.
+    fn with_old_copy() -> Self {
+        let mut f = Self::new();
+        let a = f.file("a");
+        f.tag(a, "계약");
+        set_memo(&f.conn, a, "", "메모").unwrap();
+        assert_eq!(f.daily(), Outcome::Made);
+        f.set_day("2000-01-01");
+        f
+    }
+
+    fn db(&self) -> PathBuf {
+        self.dir.path().join("meta.db")
+    }
+
+    fn copy(&self) -> PathBuf {
+        // URI에서 뜻이 있는 글자와 한글, 공백이 든 이름도 써야 한다.
+        self.dir.path().join("사본 100%25#.db")
+    }
+
+    fn file(&self, name: &str) -> i64 {
+        self.conn
+            .execute(
+                "INSERT INTO files (root_id, path, name, name_key, path_key, size, modified_ms)
+                 VALUES (1, ?1, ?1, ?2, ?2, 1, 1)",
+                [name, &search_key(name)],
+            )
+            .unwrap();
+        self.conn.last_insert_rowid()
+    }
+
+    /// 드라이브 번호와 파일 ID를 저장한다.
+    fn set_id(&self, file: i64, (volume, id): (i64, u8)) {
+        let sql = "UPDATE files SET volume_serial = ?2, file_id = ?3 WHERE id = ?1";
+        self.conn.execute(sql, (file, volume, [id; 16])).unwrap();
+    }
+
+    fn tag(&mut self, file_id: i64, name: &str) {
+        add_tag(&mut self.conn, file_id, name).unwrap();
+    }
+
+    fn daily(&self) -> Outcome {
+        daily(&self.conn, &self.copy()).unwrap()
+    }
+
+    fn content(&self) -> Vec<String> {
+        content(&self.conn)
+    }
+
+    fn copy_content(&self) -> Vec<String> {
+        content(&open_copy(&self.copy()))
+    }
+
+    fn set_day(&self, day: &str) {
+        open_copy(&self.copy())
+            .execute("UPDATE backup SET day = ?1", [day])
+            .unwrap();
+    }
+
+    fn day(&self) -> String {
+        text(&open_copy(&self.copy()), "SELECT day FROM backup")
+    }
+
+    /// 사본에 저장된 모든 값과 날짜. 답을 기다린다는 표시는 넣지 않는다.
+    fn copy_state(&self) -> (Vec<String>, String) {
+        (dump(&open_copy(&self.copy())), self.day())
+    }
+
+    /// 사본과 그 옆에 생긴 파일의 이름.
+    fn copy_files(&self) -> Vec<String> {
+        let copy = self.copy();
+        let name = copy.file_name().unwrap().to_str().unwrap();
+        std::fs::read_dir(self.dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.starts_with(name))
+            .collect()
+    }
+}
+
+/// 이미 있는 사본을 프로그램을 거치지 않고 연다.
+fn open_copy(path: &Path) -> Connection {
+    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap()
+}
+
+/// 닫혀 있는 DB나 사본에서 표 하나의 첫 페이지를 망가뜨린다.
+fn damage(path: &Path, table: &str) {
+    let conn = open_copy(path);
+    let sql = "SELECT (rootpage - 1) * page_size, rootpage * page_size
+               FROM sqlite_master, pragma_page_size WHERE name = ?1";
+    let (start, end): (u32, u32) = conn
+        .query_row(sql, [table], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    conn.close().unwrap();
+    let mut content = bytes(path);
+    content[start as usize..end as usize].fill(0xff);
+    put(path, &content);
+}
+
+fn text(conn: &Connection, sql: &str) -> String {
+    conn.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+/// 저장된 태그와 메모를 모두 모은다.
+fn content(conn: &Connection) -> Vec<String> {
+    conn.prepare(
+        "SELECT f.path || '#' || t.name FROM file_tags ft
+         JOIN files f ON f.id = ft.file_id JOIN tags t ON t.id = ft.tag_id
+         UNION ALL SELECT path || '=' || memo FROM files WHERE memo <> '' ORDER BY 1",
+    )
+    .unwrap()
+    .query_map([], |r| r.get(0))
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap()
+}
+
+#[test]
+fn first_run_of_the_day_makes_a_copy() {
+    let mut f = Fixture::new();
+    let a = f.file("a");
+    f.tag(a, "계약");
+    set_memo(&f.conn, a, "", "메모").unwrap();
+    let today = || text(&f.conn, "SELECT date('now', 'localtime')");
+
+    let before = today();
+    assert_eq!(f.daily(), Outcome::Made);
+    let made = f.day();
+    assert!([before, today()].contains(&made), "{made}");
+    assert_eq!(f.copy_content(), ["a#계약", "a=메모"]);
+
+    // 그사이 자정을 넘기면 한 번 더 만드는 것이 맞다.
+    let again = f.daily();
+    assert_eq!(again == Outcome::AlreadyMade, f.day() == made, "{again:?}");
+}
+
+/// 시계를 되돌리면 사본의 날짜가 앞날일 수 있다. 그때도 백업이 멈추면 안 된다.
+#[test]
+fn another_day_updates_the_copy() {
+    let mut f = Fixture::with_old_copy();
+    for (day, name) in [("2000-01-01", "b"), ("9999-12-31", "c")] {
+        f.set_day(day);
+        let id = f.file(name);
+        f.tag(id, "새 태그");
+        assert_eq!(f.daily(), Outcome::Made, "{day}");
+        assert_eq!(f.copy_content(), f.content());
+        assert_ne!(f.day(), day);
+    }
+}
+
+#[test]
+fn copy_includes_data_still_in_the_wal() {
+    let mut f = Fixture::new();
+    f.conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+    let a = f.file("a");
+    f.tag(a, "계약");
+    let main_file_only = f.dir.path().join("main-only.db");
+    put(&main_file_only, &bytes(&f.db()));
+    let has_tables = "SELECT count(*) > 0 FROM sqlite_master";
+    let in_main: bool = open_copy(&main_file_only)
+        .query_row(has_tables, [], |r| r.get(0))
+        .unwrap();
+    assert!(!in_main, "모두 -wal에만 있어야 한다");
+
+    f.daily();
+    assert_eq!(f.copy_content(), ["a#계약"]);
+}
+
+/// 사본만 다른 곳에 옮겨 두어도 내용이 다 있어야 한다.
+#[test]
+fn copy_is_one_file() {
+    let f = Fixture::with_old_copy();
+    for _ in 0..2 {
+        assert_eq!(f.copy_files(), ["사본 100%25#.db"]);
+        let mode = text(&open_copy(&f.copy()), "PRAGMA journal_mode");
+        assert_eq!(mode, "delete");
+        f.set_day("2000-01-01");
+        assert_eq!(f.daily(), Outcome::Made);
+    }
+}
+
+/// 사용자가 사본을 DB 자리에 직접 옮겨 놓으면 DB에도 날짜 표가 있다.
+#[test]
+fn copy_used_as_the_db_is_backed_up() {
+    let f = Fixture::with_old_copy();
+    let moved = f.dir.path().join("moved.db");
+    put(&moved, &bytes(&f.copy()));
+    let conn = db::open(&moved).unwrap();
+    assert_eq!(daily(&conn, &f.copy()).unwrap(), Outcome::Made);
+    assert_ne!(f.day(), "2000-01-01");
+}
+
+#[test]
+fn backup_works_while_another_connection_writes() {
+    let f = Fixture::with_old_copy();
+    let saved = f.content();
+    let other = db::open(&f.db()).unwrap();
+    other
+        .execute_batch("BEGIN IMMEDIATE; UPDATE files SET memo = '저장 전';")
+        .unwrap();
+    assert_eq!(f.daily(), Outcome::Made);
+    assert_eq!(f.copy_content(), saved);
+}
+
+/// 비교한 뒤에 다른 연결이 태그를 지워도, 비교한 시점의 내용이 복사되어야 한다.
+#[test]
+fn copy_is_the_state_that_was_compared() {
+    let mut f = Fixture::with_old_copy();
+    let saved = f.content();
+    // 비교는 `roots`를 읽지 않으므로 아래 처리기는 그다음 검사에서 처음 불린다.
+    f.conn
+        .execute_batch(
+            "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
+             INSERT INTO roots (path) SELECT 'root ' || i FROM n;",
+        )
+        .unwrap();
+    let other = db::open(&f.db()).unwrap();
+    let deleted = Arc::new(AtomicBool::new(false));
+    let done = deleted.clone();
+    f.conn
+        .progress_handler(
+            1000,
+            Some(move || {
+                if !done.swap(true, Ordering::Relaxed) {
+                    other
+                        .execute_batch("DELETE FROM file_tags; UPDATE files SET memo = '';")
+                        .unwrap();
+                }
+                false
+            }),
+        )
+        .unwrap();
+
+    assert_eq!(f.daily(), Outcome::Made);
+    assert!(deleted.load(Ordering::Relaxed));
+    assert!(f.content().is_empty());
+    assert_eq!(f.copy_content(), saved);
+}
+
+#[test]
+fn damaged_db_does_not_replace_the_copy() {
+    let f = Fixture::with_old_copy();
+    let (db, copy) = (f.db(), f.copy());
+    let before = bytes(&copy);
+    let Fixture { conn, dir: _dir } = f;
+    conn.close().unwrap();
+    damage(&db, "roots");
+
+    let conn = db::open(&db).unwrap();
+    for result in [daily(&conn, &copy).map(|_| ()), replace(&conn, &copy)] {
+        assert!(matches!(result, Err(Error::DamagedDatabase)), "{result:?}");
+    }
+    assert_eq!(bytes(&copy), before);
+}
+
+#[test]
+fn foreign_file_is_not_overwritten() {
+    let f = Fixture::with_old_copy();
+    let sqlite = |sql: &str| {
+        let path = f.dir.path().join("other.db");
+        put(&path, b"");
+        let conn = open_copy(&path);
+        conn.execute_batch(sql).unwrap();
+        conn.close().unwrap();
+        bytes(&path)
+    };
+    let newer = {
+        let conn = open_copy(&f.copy());
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        conn.close().unwrap();
+        bytes(&f.copy())
+    };
+    let same_version = format!("CREATE TABLE other (x); PRAGMA user_version = {SCHEMA_VERSION};");
+    let no_table = "CREATE TABLE other (x); DROP TABLE other;";
+    let cases = [
+        ("1바이트", vec![b'x'; 1], "NotADatabase"),
+        ("511바이트", vec![b'x'; 511], "NotADatabase"),
+        ("9000바이트", vec![b'x'; 9000], "NotADatabase"),
+        (
+            "다른 DB",
+            sqlite("CREATE TABLE other (x);"),
+            "ForeignDatabase",
+        ),
+        ("버전이 같은 DB", sqlite(&same_version), "ForeignDatabase"),
+        ("표가 없는 DB", sqlite(no_table), "ForeignDatabase"),
+        ("더 새 버전", newer, "NewerVersion"),
+    ];
+    for (name, content, expected) in cases {
+        put(&f.copy(), &content);
+        for result in [
+            daily(&f.conn, &f.copy()).map(|_| ()),
+            replace(&f.conn, &f.copy()),
+        ] {
+            let err = format!("{:?}", result.expect_err(name));
+            assert!(err.starts_with(expected), "{name}: {err}");
+            assert!(bytes(&f.copy()) == content, "{name}: 내용이 바뀌었다");
+        }
+    }
+}
+
+#[test]
+fn database_itself_is_refused_as_the_copy() {
+    let f = Fixture::with_old_copy();
+    let saved = f.content();
+    std::fs::create_dir(f.dir.path().join("sub")).unwrap();
+    let detour = f.dir.path().join("sub").join("..").join("meta.db");
+    for copy in [f.db(), detour] {
+        for result in [daily(&f.conn, &copy).map(|_| ()), replace(&f.conn, &copy)] {
+            assert!(matches!(result, Err(Error::BackupIsDatabase)), "{result:?}");
+        }
+    }
+    assert_eq!(f.content(), saved);
+}
+
+#[test]
+fn unusable_target_is_an_error() {
+    let mut f = Fixture::with_old_copy();
+    let saved = f.content();
+    let missing = f.dir.path().join("missing");
+    for copy in [f.dir.path(), &missing.join("copy.db")] {
+        assert!(daily(&f.conn, copy).is_err(), "{copy:?}");
+    }
+    // 실제 경로를 확인하지 못한 사본을 없는 사본으로 보면 안 된다.
+    let unreadable = f.dir.path().join("a\0b");
+    for result in [
+        daily(&f.conn, &unreadable).map(|_| ()),
+        replace(&f.conn, &unreadable),
+        restore(&mut f.conn, &unreadable),
+    ] {
+        assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
+    }
+    assert!(!missing.exists());
+    assert_eq!(f.content(), saved);
+    // 실패한 뒤에도 같은 연결로 다시 백업할 수 있어야 한다.
+    assert_eq!(f.daily(), Outcome::Made);
+}
+
+#[test]
+fn locked_copy_is_left_alone() {
+    let f = Fixture::with_old_copy();
+    let before = bytes(&f.copy());
+    let other = open_copy(&f.copy());
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let result = daily(&f.conn, &f.copy());
+    assert!(
+        matches!(&result, Err(Error::Sqlite(e))
+            if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)),
+        "{result:?}"
+    );
+    other.close().unwrap();
+    assert_eq!(bytes(&f.copy()), before);
+    assert_eq!(f.daily(), Outcome::Made);
+}
+
+/// DB 파일을 잃고 새로 시작한 경우. 훑은 파일의 번호는 이전과 같을 수 있다.
+#[test]
+fn empty_db_does_not_replace_the_copy() {
+    let past = "2000-01-01";
+    for (past_day, tagged) in [(true, false), (false, false), (true, true)] {
+        let f = Fixture::with_old_copy();
+        let mut new = Fixture::new();
+        let a = new.file("a");
+        if tagged {
+            new.tag(a, "새 태그");
+        }
+        let today = text(&f.conn, "SELECT date('now', 'localtime')");
+        f.set_day(if past_day { past } else { &today });
+        let before = f.copy_state();
+        let outcome = daily(&new.conn, &f.copy()).unwrap();
+        assert_eq!(outcome, Outcome::Kept { lost: 2, total: 2 });
+        assert_eq!(f.copy_state(), before);
+        assert_eq!(f.copy_content(), f.content());
+    }
+}
+
+/// 답하기 전에 새로 쓴 메모가 많아져도 사본의 원래 메모를 덮어쓰면 안 된다.
+#[test]
+fn kept_copy_waits_for_an_answer() {
+    let (old, new) = (Fixture::new(), Fixture::new());
+    let mut files = Vec::new();
+    for name in ["a", "b", "c", "d"] {
+        set_memo(&old.conn, old.file(name), "", "원래 메모").unwrap();
+        files.push(new.file(name));
+    }
+    assert_eq!(old.daily(), Outcome::Made);
+    let kept = Outcome::Kept { lost: 4, total: 4 };
+    assert_eq!(daily(&new.conn, &old.copy()).unwrap(), kept);
+    assert_eq!(old.copy_files().len(), 1);
+    let mode = text(&open_copy(&old.copy()), "PRAGMA journal_mode");
+    assert_eq!(mode, "delete");
+
+    let today = text(&old.conn, "SELECT date('now', 'localtime')");
+    let days = ["2000-01-01", "2000-01-05", &today, "9999-12-31"];
+    for (file, day) in files.into_iter().zip(days) {
+        set_memo(&new.conn, file, "", "새 메모").unwrap();
+        old.set_day(day);
+        let before = old.copy_state();
+        assert_eq!(daily(&new.conn, &old.copy()).unwrap(), kept, "{day}");
+        assert_eq!(old.copy_state(), before);
+        assert_eq!(old.copy_content(), old.content());
+    }
+
+    replace(&new.conn, &old.copy()).unwrap();
+    assert_eq!(old.copy_content(), new.content());
+    let next = daily(&new.conn, &old.copy()).unwrap();
+    assert!(!matches!(next, Outcome::Kept { .. }), "{next:?}");
+}
+
+#[test]
+fn restore_answers_a_kept_copy() {
+    let old = Fixture::with_old_copy();
+    let mut new = Fixture::new();
+    let kept = Outcome::Kept { lost: 2, total: 2 };
+    assert_eq!(daily(&new.conn, &old.copy()).unwrap(), kept);
+    restore(&mut new.conn, &old.copy()).unwrap();
+    set_memo(&new.conn, 1, "메모", "고친 메모").unwrap();
+    assert_eq!(old.day(), "2000-01-01");
+    assert_eq!(daily(&new.conn, &old.copy()).unwrap(), Outcome::Made);
+    assert_eq!(old.copy_content(), new.content());
+}
+
+/// 사용자가 물음에 답하는 대신 사본을 DB 자리에 직접 옮겨 놓은 경우.
+#[test]
+fn kept_copy_used_as_the_db_can_be_replaced() {
+    let old = Fixture::with_old_copy();
+    let kept = Outcome::Kept { lost: 2, total: 2 };
+    assert_eq!(daily(&Fixture::new().conn, &old.copy()).unwrap(), kept);
+    let moved = old.dir.path().join("moved.db");
+    put(&moved, &bytes(&old.copy()));
+    let conn = db::open(&moved).unwrap();
+    assert_eq!(daily(&conn, &old.copy()).unwrap(), kept);
+    replace(&conn, &old.copy()).unwrap();
+    let next = daily(&conn, &old.copy()).unwrap();
+    assert!(!matches!(next, Outcome::Kept { .. }), "{next:?}");
+}
+
+/// 사본에 쓸 수 없어도 잃었다고 알리고, 복구도 할 수 있어야 한다.
+#[test]
+fn read_only_copy_is_still_reported_and_restored() {
+    let old = Fixture::with_old_copy();
+    let mut new = Fixture::new();
+    let kept = Outcome::Kept { lost: 2, total: 2 };
+    let writable = std::fs::metadata(old.copy()).unwrap().permissions();
+    let mut read_only = writable.clone();
+    read_only.set_readonly(true);
+
+    set_permissions(&old.copy(), read_only.clone());
+    let before = bytes(&old.copy());
+    let outcome = daily(&new.conn, &old.copy());
+    assert_eq!(bytes(&old.copy()), before);
+    set_permissions(&old.copy(), writable.clone());
+    assert_eq!(outcome.unwrap(), kept);
+
+    assert_eq!(daily(&new.conn, &old.copy()).unwrap(), kept);
+    set_permissions(&old.copy(), read_only);
+    let restored = restore(&mut new.conn, &old.copy());
+    // Windows에서는 읽기 전용 파일이 있으면 임시 폴더를 지울 수 없다.
+    set_permissions(&old.copy(), writable);
+    restored.unwrap();
+    assert_eq!(new.content(), old.content());
+}
+
+/// DB를 잃고 다시 훑으면 같은 번호가 다른 파일에 붙을 수 있다.
+#[test]
+fn memo_on_another_file_with_the_same_number_does_not_count() {
+    let old = Fixture::new();
+    for name in ["계약서.pdf", "세금.xlsx"] {
+        set_memo(&old.conn, old.file(name), "", "메모").unwrap();
+    }
+    assert_eq!(old.daily(), Outcome::Made);
+    old.set_day("2000-01-01");
+    let before = old.copy_state();
+
+    let new = Fixture::new();
+    let photo = new.file("가족사진.jpg");
+    new.file("계약서.pdf");
+    new.file("세금.xlsx");
+    set_memo(&new.conn, photo, "", "메모").unwrap();
+    let outcome = daily(&new.conn, &old.copy()).unwrap();
+    assert_eq!(outcome, Outcome::Kept { lost: 2, total: 2 });
+    assert_eq!(old.copy_state(), before);
+}
+
+#[test]
+fn tag_on_another_file_with_the_same_number_does_not_count() {
+    let mut old = Fixture::new();
+    old.file("f1");
+    for name in ["f2", "f3", "f4"] {
+        let id = old.file(name);
+        old.tag(id, "중요");
+    }
+    assert_eq!(old.daily(), Outcome::Made);
+    old.set_day("2000-01-01");
+    let before = old.copy_state();
+
+    let mut new = Fixture::new();
+    new.file("a1");
+    let a2 = new.file("a2");
+    let f4 = new.file("f4");
+    new.tag(a2, "중요");
+    new.tag(f4, "중요");
+    let outcome = daily(&new.conn, &old.copy()).unwrap();
+    assert_eq!(outcome, Outcome::Kept { lost: 2, total: 3 });
+    assert_eq!(old.copy_state(), before);
+}
+
+#[test]
+fn another_tag_on_the_same_file_id_does_not_count() {
+    let (mut old, mut new) = (Fixture::new(), Fixture::new());
+    for (f, path, tag) in [(&mut old, "a", "중요"), (&mut new, "b", "다른 태그")] {
+        let file = f.file(path);
+        f.set_id(file, (1, 7));
+        f.tag(file, tag);
+    }
+    assert_eq!(old.daily(), Outcome::Made);
+    let outcome = daily(&new.conn, &old.copy()).unwrap();
+    assert_eq!(outcome, Outcome::Kept { lost: 1, total: 1 });
+}
+
+#[test]
+fn memo_on_a_path_that_changed_case_is_not_lost() {
+    let (old, new) = (Fixture::new(), Fixture::new());
+    set_memo(&old.conn, old.file("폴더/A.pdf"), "", "메모").unwrap();
+    set_memo(&new.conn, new.file("폴더/a.PDF"), "", "메모").unwrap();
+    assert_eq!(old.daily(), Outcome::Made);
+    old.set_day("2000-01-01");
+    assert_eq!(daily(&new.conn, &old.copy()).unwrap(), Outcome::Made);
+}
+
+/// 새 DB에서 같은 파일을 경로나 파일 ID로 알아보는지. 행 번호는 모두 다르다.
+#[test]
+fn same_file_is_found_by_path_or_file_id() {
+    let (saved, lost) = (Outcome::Made, Outcome::Kept { lost: 1, total: 1 });
+    let id = Some((1, 7));
+    for (old_id, path, new_id, expected) in [
+        (None, "폴더/A.pdf", None, saved),
+        (id, "폴더/A.pdf", None, saved),
+        (id, "폴더/a.PDF", None, saved),
+        (id, "옮긴 곳/b.pdf", id, saved),
+        (id, "옮긴 곳/b.pdf", Some((2, 7)), lost),
+        (id, "옮긴 곳/b.pdf", Some((1, 8)), lost),
+        (id, "옮긴 곳/b.pdf", None, lost),
+        (None, "옮긴 곳/b.pdf", None, lost),
+    ] {
+        let mut old = Fixture::new();
+        let file = old.file("폴더/A.pdf");
+        old.tag(file, "중요");
+        if let Some(id) = old_id {
+            old.set_id(file, id);
+        }
+        assert_eq!(old.daily(), Outcome::Made);
+        old.set_day("2000-01-01");
+
+        let mut new = Fixture::new();
+        new.file("다른 파일");
+        let file = new.file(path);
+        new.tag(file, "중요");
+        if let Some(id) = new_id {
+            new.set_id(file, id);
+        }
+        let outcome = daily(&new.conn, &old.copy()).unwrap();
+        assert_eq!(outcome, expected, "{old_id:?} {path} {new_id:?}");
+    }
+}
+
+#[test]
+fn exactly_half_lost_still_updates_the_copy() {
+    for (lost, expected) in [(2, Outcome::Made), (3, Outcome::Kept { lost: 3, total: 4 })] {
+        let mut f = Fixture::with_old_copy();
+        let a = f.file("b");
+        f.tag(a, "x");
+        f.tag(a, "y");
+        assert_eq!(f.daily(), Outcome::Made);
+        f.set_day("2000-01-01");
+        let saved = f.content();
+
+        let sql = "DELETE FROM file_tags WHERE (file_id, tag_id) IN
+                   (SELECT file_id, tag_id FROM file_tags LIMIT ?1)";
+        f.conn.execute(sql, [lost]).unwrap();
+        assert_eq!(f.content().len(), 4 - lost as usize);
+        assert_eq!(f.daily(), expected);
+        let now = if lost == 2 { f.content() } else { saved };
+        assert_eq!(f.copy_content(), now);
+    }
+}
+
+/// 파일 이름, 태그 철자, 메모 내용을 바꾼 것은 잃은 것이 아니다.
+#[test]
+fn removing_a_few_tags_still_updates_the_copy() {
+    let mut f = Fixture::new();
+    let a = f.file("a");
+    // 다시 훑기는 파일 ID가 같을 때만 행의 경로를 바꾼다.
+    f.set_id(a, (1, 7));
+    f.tag(a, "Tax");
+    f.tag(a, "x");
+    set_memo(&f.conn, a, "", "메모").unwrap();
+    f.daily();
+    f.set_day("2000-01-01");
+
+    remove_tag(&mut f.conn, a, "x").unwrap();
+    remove_tag(&mut f.conn, a, "Tax").unwrap();
+    f.tag(a, "TAX");
+    set_memo(&f.conn, a, "메모", "고친 메모").unwrap();
+    f.conn
+        .execute("UPDATE files SET path = 'z', path_key = 'z'", [])
+        .unwrap();
+    assert_eq!(f.daily(), Outcome::Made);
+    assert_eq!(f.copy_content(), ["z#TAX", "z=고친 메모"]);
+}
+
+#[test]
+fn replace_overwrites_a_kept_copy() {
+    let f = Fixture::with_old_copy();
+    f.conn
+        .execute_batch("DELETE FROM file_tags; UPDATE files SET memo = '';")
+        .unwrap();
+    assert_eq!(f.daily(), Outcome::Kept { lost: 2, total: 2 });
+    replace(&f.conn, &f.copy()).unwrap();
+    assert!(f.copy_content().is_empty());
+    assert_ne!(f.day(), "2000-01-01");
+}
+
+/// 비교할 수 없는 사본을 말없이 덮어쓰지는 않지만, 사용자가 고르면 바꿀 수 있어야 한다.
+#[test]
+fn damaged_copy_is_only_overwritten_by_replace() {
+    let f = Fixture::with_old_copy();
+    damage(&f.copy(), "files");
+    let before = bytes(&f.copy());
+    assert!(daily(&f.conn, &f.copy()).is_err());
+    assert_eq!(bytes(&f.copy()), before);
+    replace(&f.conn, &f.copy()).unwrap();
+    assert_eq!(f.copy_content(), f.content());
+}
+
+/// 모든 표의 모든 값.
+fn dump(conn: &Connection) -> Vec<String> {
+    let mut rows = Vec::new();
+    for table in ["roots", "files", "tags", "file_tags"] {
+        let mut stmt = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
+        let columns = stmt.column_count();
+        let mut found = stmt.query([]).unwrap();
+        while let Some(row) = found.next().unwrap() {
+            let values: Vec<_> = (0..columns).map(|i| row.get_ref_unwrap(i)).collect();
+            rows.push(format!("{table} {values:?}"));
+        }
+    }
+    rows
+}
+
+#[test]
+fn lost_db_is_restored_from_the_copy() {
+    let mut old = Fixture::with_old_copy();
+    old.conn
+        .execute("INSERT INTO roots VALUES (7, '뺀 폴더', 0)", [])
+        .unwrap();
+    let id = old.file("한글.txt");
+    old.conn
+        .execute(
+            "UPDATE files SET root_id = 7, file_id = x'01ff', missing = 1 WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+    old.tag(id, "계약");
+    old.tag(id, "세금");
+    assert_eq!(old.daily(), Outcome::Made);
+    let before = bytes(&old.copy());
+
+    // 새로 만든 DB에 폴더를 등록하고 훑기까지 한 뒤여도 된다.
+    let mut new = Fixture::new();
+    new.file("b");
+    restore(&mut new.conn, &old.copy()).unwrap();
+    assert_eq!(dump(&new.conn), dump(&old.conn));
+    assert_eq!(bytes(&old.copy()), before);
+    let tables = "SELECT group_concat(name) FROM
+                  (SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name)";
+    assert_eq!(text(&new.conn, tables), "file_tags,files,roots,tags");
+
+    new.tag(id, "복구 뒤");
+    let next = daily(&new.conn, &old.copy()).unwrap();
+    assert!(!matches!(next, Outcome::Kept { .. }), "{next:?}");
+}
+
+#[test]
+fn restore_refuses_a_db_with_tags_or_memos() {
+    let old = Fixture::with_old_copy();
+    for only_memo in [true, false] {
+        let mut new = Fixture::new();
+        let b = new.file("b");
+        if only_memo {
+            set_memo(&new.conn, b, "", "새 메모").unwrap();
+        } else {
+            new.tag(b, "새 태그");
+        }
+        let before = dump(&new.conn);
+        let result = restore(&mut new.conn, &old.copy());
+        assert!(matches!(result, Err(Error::HasAnnotations)), "{result:?}");
+        assert_eq!(dump(&new.conn), before);
+    }
+}
+
+/// 다른 연결이 저장하는 중이면 기다렸다가, 새로 생긴 태그를 보고 멈춰야 한다.
+#[test]
+fn restore_sees_a_tag_being_saved() {
+    let old = Fixture::with_old_copy();
+    let mut new = Fixture::new();
+    new.file("b");
+    let mut other = Some(db::open(&new.db()).unwrap());
+    let sql = "BEGIN IMMEDIATE; INSERT INTO tags VALUES (1, 'x', 'x');
+               INSERT INTO file_tags VALUES (1, 1);";
+    other.as_ref().unwrap().execute_batch(sql).unwrap();
+    // 잠금에 부딪힌 순간에 다른 연결의 저장을 끝낸다.
+    new.conn
+        .busy_handler(Some(move |_| {
+            other
+                .take()
+                .is_some_and(|c| c.execute_batch("COMMIT").is_ok())
+        }))
+        .unwrap();
+    let result = restore(&mut new.conn, &old.copy());
+    assert!(matches!(result, Err(Error::HasAnnotations)), "{result:?}");
+    assert_eq!(new.content(), ["b#x"]);
+}
+
+#[test]
+fn restore_without_a_copy_is_an_error() {
+    let mut f = Fixture::new();
+    add_many_files(&f);
+    let before = dump(&f.conn);
+    let copy = f.copy();
+    let result = restore(&mut f.conn, &copy);
+    assert!(matches!(result, Err(Error::NoBackup)), "{result:?}");
+    assert!(!copy.exists());
+
+    let (_dir, killed) = kill_halfway(&f);
+    let empty = f.dir.path().join("empty.db");
+    put(&empty, b"");
+    for copy in [killed, empty] {
+        let result = restore(&mut f.conn, &copy);
+        assert!(matches!(result, Err(Error::NoBackup)), "{result:?}");
+    }
+    assert_eq!(dump(&f.conn), before);
+}
+
+#[test]
+fn restore_refuses_unusable_copies() {
+    let old = Fixture::with_old_copy();
+    // 폴더 표만 망가지면 태그와 메모를 읽는 데는 문제가 없어 보인다.
+    damage(&old.copy(), "roots");
+    let mut new = Fixture::new();
+    new.file("b");
+    let before = dump(&new.conn);
+    let result = restore(&mut new.conn, &old.copy());
+    assert!(matches!(result, Err(Error::DamagedDatabase)), "{result:?}");
+
+    put(&old.copy(), &[b'x'; 9000]);
+    let result = restore(&mut new.conn, &old.copy());
+    assert!(matches!(result, Err(Error::NotADatabase)), "{result:?}");
+
+    let itself = new.db();
+    let result = restore(&mut new.conn, &itself);
+    assert!(matches!(result, Err(Error::BackupIsDatabase)), "{result:?}");
+    assert_eq!(dump(&new.conn), before);
+}
+
+#[test]
+fn failed_restore_changes_nothing() {
+    let old = Fixture::with_old_copy();
+    // 없는 태그를 가리키는 행은 맨 마지막에 넣을 때 거부된다.
+    let break_link = "PRAGMA foreign_keys = OFF; INSERT INTO file_tags VALUES (1, 99);";
+    open_copy(&old.copy()).execute_batch(break_link).unwrap();
+    let mut new = Fixture::new();
+    new.file("b");
+    let before = dump(&new.conn);
+    assert!(restore(&mut new.conn, &old.copy()).is_err());
+    assert_eq!(dump(&new.conn), before);
+
+    // 실패한 뒤에도 같은 연결로 다시 복구할 수 있어야 한다.
+    open_copy(&old.copy())
+        .execute("DELETE FROM file_tags WHERE tag_id = 99", [])
+        .unwrap();
+    restore(&mut new.conn, &old.copy()).unwrap();
+    assert_eq!(new.content(), old.content());
+}
+
+/// 백업 도중에 강제 종료된 순간의 파일을 새 폴더에 만들고 사본의 경로를 돌려준다.
+fn kill_halfway(f: &Fixture) -> (TempDir, PathBuf) {
+    let before = std::fs::metadata(f.copy()).map_or(Vec::new(), |_| bytes(&f.copy()));
+    let mut to = Connection::open(f.copy()).unwrap();
+    // 캐시가 넘쳐야 끝나기 전에 파일에 쓰기 시작한다.
+    to.pragma_update(None, "cache_size", 5).unwrap();
+    let backup = Backup::new(&f.conn, &mut to).unwrap();
+    assert_eq!(backup.step(30).unwrap(), StepResult::More);
+
+    let mut journal = f.copy().into_os_string();
+    journal.push("-journal");
+    let (half, journal) = (bytes(&f.copy()), bytes(Path::new(&journal)));
+    assert!(half != before, "사본이 이미 바뀌었어야 한다");
+    // 첫 바이트가 0이면 SQLite가 쓸모없는 저널로 본다.
+    assert!(journal.first().is_some_and(|b| *b != 0));
+
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("copy.db");
+    put(&copy, &half);
+    put(&dir.path().join("copy.db-journal"), &journal);
+    (dir, copy)
+}
+
+fn add_many_files(f: &Fixture) {
+    for i in 0..500 {
+        f.file(&format!("{i:0200}"));
+    }
+}
+
+#[test]
+fn killed_backup_keeps_the_previous_copy() {
+    let mut f = Fixture::with_old_copy();
+    add_many_files(&f);
+    assert_eq!(f.daily(), Outcome::Made);
+    f.set_day("2000-01-01");
+    let saved = f.content();
+    f.conn.execute("UPDATE files SET size = 2", []).unwrap();
+    f.tag(1, "새 태그");
+
+    let (_dir, copy) = kill_halfway(&f);
+    assert_eq!(content(&open_copy(&copy)), saved);
+
+    // 되돌리는 일도 백업이 스스로 해야 한다.
+    let (_dir, copy) = kill_halfway(&f);
+    assert_eq!(daily(&f.conn, &copy).unwrap(), Outcome::Made);
+    assert_eq!(content(&open_copy(&copy)), f.content());
+}
+
+#[test]
+fn killed_first_backup_is_retried() {
+    let mut f = Fixture::new();
+    add_many_files(&f);
+    f.tag(1, "계약");
+    let (_dir, copy) = kill_halfway(&f);
+    assert_eq!(daily(&f.conn, &copy).unwrap(), Outcome::Made);
+    assert_eq!(content(&open_copy(&copy)), f.content());
+}
