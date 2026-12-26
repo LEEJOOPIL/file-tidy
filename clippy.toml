@@ -1,0 +1,35 @@
+# 사용자 파일은 암호화되어 있다. 내용을 읽거나 쓰거나 옮기거나 지우는 함수를 막는다.
+# 목록 정보에 필요한 metadata와 read_dir은 막지 않는다.
+disallowed-types = [
+    { path = "std::fs::File", reason = "파일을 열지 않는다" },
+    { path = "std::fs::OpenOptions", reason = "파일을 열지 않는다" },
+]
+
+disallowed-methods = [
+    # 읽기
+    { path = "std::fs::read", reason = "파일 내용을 읽지 않는다" },
+    { path = "std::fs::read_to_string", reason = "파일 내용을 읽지 않는다" },
+    { path = "std::fs::File::open", reason = "파일을 열지 않는다" },
+    { path = "std::fs::File::options", reason = "파일을 열지 않는다" },
+    { path = "std::fs::OpenOptions::new", reason = "파일을 열지 않는다" },
+    { path = "std::fs::OpenOptions::open", reason = "파일을 열지 않는다" },
+    # 쓰기와 복사
+    { path = "std::fs::write", reason = "파일을 쓰지 않는다" },
+    { path = "std::fs::copy", reason = "파일을 복사하지 않는다" },
+    { path = "std::fs::hard_link", reason = "파일을 만들지 않는다" },
+    { path = "std::fs::File::create", reason = "파일을 쓰지 않는다" },
+    { path = "std::fs::File::create_new", reason = "파일을 쓰지 않는다" },
+    { path = "std::fs::File::set_len", reason = "파일 크기를 바꾸지 않는다" },
+    # 이동과 삭제
+    { path = "std::fs::rename", reason = "파일을 옮기지 않는다" },
+    { path = "std::fs::remove_file", reason = "파일을 지우지 않는다" },
+    { path = "std::fs::remove_dir", reason = "폴더를 지우지 않는다" },
+    { path = "std::fs::remove_dir_all", reason = "폴더를 지우지 않는다" },
+    # 권한과 시각
+    { path = "std::fs::set_permissions", reason = "권한을 바꾸지 않는다" },
+    { path = "std::fs::File::set_permissions", reason = "권한을 바꾸지 않는다" },
+    { path = "std::fs::set_times", reason = "시각을 바꾸지 않는다" },
+    { path = "std::fs::set_times_nofollow", reason = "시각을 바꾸지 않는다" },
+    { path = "std::fs::File::set_times", reason = "시각을 바꾸지 않는다" },
+    { path = "std::fs::File::set_modified", reason = "시각을 바꾸지 않는다" },
+]
