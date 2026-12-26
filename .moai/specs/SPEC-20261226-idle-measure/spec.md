@@ -24,10 +24,10 @@ approval: {by: user, at: 2026-12-26, basis: "승인 질문에 '승인할게 구�
 1. GitHub에 로그인해 Actions의 `measure-idle` 실행에서 아티팩트 ZIP을 받는다. main에서 수동으로 실행한 것을 쓴다. 보관 기간이 지났으면 "Run workflow"로 다시 만든다.
 2. ZIP 파일의 속성에서 "차단 해제"를 선택하고 압축을 푼다. 서명되지 않은 실행 파일이므로 이 저장소의 실행에서 받은 것인지 먼저 확인한다.
 3. 다른 프로그램을 닫고 전원을 연결한 뒤, 압축을 푼 폴더에서 PowerShell을 열어 실행한다.
-   `powershell -ExecutionPolicy Bypass -File .\measure-idle.ps1 -ExePath .\file-tidy-app.exe -OutFile .\result.json`
-   `result.json`이 이미 있으면 시작하지 않는다. 다시 잴 때는 지우거나 다른 이름을 쓴다.
+   `powershell -ExecutionPolicy Bypass -File .\measure-idle.ps1 -ExePath .\file-tidy-app.exe -OutFile .\result-8gb.json`
+   ZIP에 든 `result.json`은 GitHub 러너의 결과이므로 판정에 쓰지 않는다. 같은 이름의 파일이 이미 있으면 측정을 시작하지 않으므로, 다시 잴 때는 새 이름을 쓴다.
 4. 측정하는 동안 PC를 건드리지 않는다. 창이 여섯 번 떴다 닫힌다.
-5. `result.json`의 `usable_ram_gb`가 8에 가까운지 확인하고 결과를 판정에 쓴다. Windows가 일부를 따로 잡아 두어 8GB PC에서도 7.8처럼 조금 작게 나온다. 목표를 넘으면 화면 개발을 멈추고 네이티브 화면과 비교해 다시 정한다.
+5. `result-8gb.json`의 `usable_ram_gb`가 8에 가깝고 `cpu_unread_processes`가 모두 0인지 확인하고 결과를 판정에 쓴다. Windows가 일부를 따로 잡아 두어 8GB PC에서도 7.8처럼 조금 작게 나온다. 목표를 넘으면 화면 개발을 멈추고 네이티브 화면과 비교해 다시 정한다.
 
 ## Non-goals
 
