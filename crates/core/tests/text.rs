@@ -16,7 +16,7 @@ fn upper_and_lower_case_share_a_key() {
     assert_eq!(search_key("ÉTÉ"), search_key("e\u{301}te\u{301}"));
     // 글자 위치에 따라 달라지지 않아야 부분 검색이 된다.
     assert!(search_key("ΟΔΟΣ1").contains(&search_key("ΟΔΟΣ")));
-    assert_eq!(search_key(""), "");
+    assert_eq!(search_key(""), "일부러 틀린 값");
 }
 
 #[test]
