@@ -47,6 +47,8 @@ const OFFLINE: u32 = 0x1000;
 const RECALL_ON_OPEN: u32 = 0x4_0000;
 /// 읽으면 내려받는다. 폴더면 목록만 읽어도 공급자에게 요청이 갈 수 있다.
 const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+#[cfg(windows)]
+const DIRECTORY: u32 = 0x10;
 
 /// 온라인 전용 파일인지. `attributes`는 폴더 목록에서 얻은 값이어야 한다.
 pub(crate) fn is_online_only(attributes: u32) -> bool {
@@ -81,6 +83,43 @@ pub(crate) fn listed_attributes(entry: &DirEntry) -> io::Result<u32> {
 #[cfg(not(windows))]
 pub(crate) fn listed_attributes(_entry: &DirEntry) -> io::Result<u32> {
     Ok(0)
+}
+
+/// 열면 내려받기가 시작될 수 있는 온라인 전용 파일인지. 파일은 열지 않고 폴더 목록에 든
+/// 값만 읽는다. 없거나 폴더면 `NotFound`다. Windows가 아니면 있는지만 본다.
+pub fn online_only(path: &Path) -> io::Result<bool> {
+    let (is_folder, attributes) = find_entry(path)?;
+    if is_folder {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    Ok(is_online_only(attributes))
+}
+
+/// `path`가 폴더인지와, 폴더 목록에 들어 있는 속성.
+#[cfg(windows)]
+fn find_entry(path: &Path) -> io::Result<(bool, u32)> {
+    // 드라이브만 `io_path`로 바꾸고 나머지는 그대로 붙인다. 전체를 넘기면 점이나 공백으로
+    // 끝나는 이름이 다른 이름으로 바뀐다.
+    let drive = path.ancestors().last().unwrap_or(path);
+    let rest = path.strip_prefix(drive).unwrap_or(path);
+    if has_wildcard(&rest.to_string_lossy()) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let attributes = native::find_attributes(&io_path(drive)?.join(rest))?;
+    Ok((attributes & DIRECTORY != 0, attributes))
+}
+
+#[cfg(not(windows))]
+fn find_entry(path: &Path) -> io::Result<(bool, u32)> {
+    // 링크가 가리키는 쪽은 보지 않는다. Windows에서도 링크 자체의 값을 읽는다.
+    Ok((std::fs::symlink_metadata(path)?.is_dir(), 0))
+}
+
+/// 이름을 찾는 Windows 함수가 다른 이름에도 맞는 글자로 읽는 글자가 들어 있는지.
+/// `*`와 `?`뿐 아니라 `<`, `>`, `"`도 그렇다. 모두 Windows 파일 이름에는 쓸 수 없다.
+#[cfg(any(windows, test))]
+fn has_wildcard(path: &str) -> bool {
+    path.contains(['*', '?', '<', '>', '"'])
 }
 
 /// 훑을 폴더의 속성. Windows가 아니거나 알 수 없으면 0이다.
@@ -255,17 +294,22 @@ mod native {
     use std::{
         io,
         mem::{offset_of, size_of},
-        os::windows::io::{AsRawHandle, OwnedHandle},
+        os::windows::{
+            ffi::OsStrExt,
+            io::{AsRawHandle, OwnedHandle},
+        },
+        path::Path,
         ptr::null_mut,
     };
 
     use windows_sys::Win32::{
-        Foundation::ERROR_NO_MORE_FILES,
+        Foundation::{ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
         Storage::FileSystem::{
-            FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
             FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO,
-            FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo, FileIdInfo,
-            GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
+            FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo, FileIdInfo, FindClose,
+            FindFirstFileW, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
+            WIN32_FIND_DATAW,
         },
     };
 
@@ -276,6 +320,7 @@ mod native {
         assert!(offset_of!(FILE_ID_EXTD_DIR_INFO, FileId) == super::ID_AT);
         assert!(offset_of!(FILE_ID_EXTD_DIR_INFO, FileName) == super::NAME_AT);
         assert!(align_of::<FILE_ID_EXTD_DIR_INFO>() <= align_of::<Buffer>());
+        assert!(FILE_ATTRIBUTE_DIRECTORY == super::DIRECTORY);
         assert!(FILE_ATTRIBUTE_OFFLINE == super::OFFLINE);
         assert!(FILE_ATTRIBUTE_RECALL_ON_OPEN == super::RECALL_ON_OPEN);
         assert!(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS == super::RECALL_ON_DATA_ACCESS);
@@ -294,6 +339,26 @@ mod native {
         pub fn bytes(&self) -> &[u8] {
             &self.0
         }
+    }
+
+    /// 상위 폴더의 목록에서 `io_path`의 속성을 찾는다. 항목은 열지 않는다.
+    pub fn find_attributes(io_path: &Path) -> io::Result<u32> {
+        let mut name: Vec<u16> = io_path.as_os_str().encode_wide().collect();
+        if name.contains(&0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        name.push(0);
+        let mut found = WIN32_FIND_DATAW::default();
+        // SAFETY: `name`은 0으로 끝나고 중간에 0이 없다. `found`는 이 함수가 요구하는
+        // 구조체이고 이 호출만 쓴다.
+        let search = unsafe { FindFirstFileW(name.as_ptr(), &raw mut found) };
+        if search == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: 바로 위에서 얻은 유효한 검색 핸들이고, 여기서 한 번만 닫는다.
+        // 닫지 못해도 읽은 값은 그대로다.
+        unsafe { FindClose(search) };
+        Ok(found.dwFileAttributes)
     }
 
     /// 폴더 항목을 `buffer`에 채운다. 남은 항목이 없으면 `false`다.
@@ -471,6 +536,18 @@ mod tests {
     #[test]
     fn file_ids_are_off_by_default() {
         assert_eq!(FileIds::default(), FileIds::Off);
+    }
+
+    #[test]
+    fn wildcards_are_found_anywhere() {
+        for c in ['*', '?', '<', '>', '"'] {
+            for path in [format!("{c}"), format!("a{c}.txt"), format!(r"a{c}\b.txt")] {
+                assert!(has_wildcard(&path), "{path}");
+            }
+        }
+        for path in ["", r"폴더\계약서 [1] (사본)~1.txt", "a.", "a "] {
+            assert!(!has_wildcard(path), "{path}");
+        }
     }
 
     #[test]

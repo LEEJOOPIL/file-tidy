@@ -1,7 +1,8 @@
 use file_tidy_core::{
+    Error,
     annotate::{add_tag, remove_tag, set_memo},
     db, roots,
-    search::{FileRow, Found, search},
+    search::{FileRow, Found, file, search},
     text::search_key,
 };
 use rusqlite::{
@@ -335,6 +336,34 @@ fn missing_files_are_marked_and_last() {
         // 개수를 제한해도 있는 파일이 먼저다.
         assert_eq!(fx.search(query, &[], 1).files, files[..1]);
     }
+}
+
+#[test]
+fn file_is_found_by_id() {
+    let fx = Fixture::new();
+    let (here, gone) = (fx.file("/자료/가.txt"), fx.file("/자료/나.txt"));
+    fx.mark_missing(gone);
+    let rows = [here, gone].map(|id| file(&fx.conn, id).unwrap());
+    assert_eq!(rows.to_vec(), fx.search("", &[], 2).files);
+    assert_eq!((rows[0].id, rows[0].missing), (here, false));
+    assert_eq!((rows[1].id, rows[1].missing), (gone, true));
+}
+
+#[test]
+fn file_of_a_removed_root_is_not_found() {
+    let mut fx = Fixture::new();
+    let root = fx.add_root("뺀 폴더");
+    let (kept, removed) = (fx.file("/가.txt"), fx.file_in(root, "/나.txt"));
+    file(&fx.conn, removed).unwrap();
+    roots::remove(&fx.conn, root).unwrap();
+    for unknown in [removed, removed + 1, 0, -1] {
+        let result = file(&fx.conn, unknown);
+        assert!(
+            matches!(result, Err(Error::FileNotFound(id)) if id == unknown),
+            "{unknown}: {result:?}"
+        );
+    }
+    assert_eq!(file(&fx.conn, kept).unwrap().id, kept);
 }
 
 #[test]

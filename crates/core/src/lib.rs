@@ -17,3 +17,5 @@ pub mod text;
 pub mod walk;
 
 pub use error::{Error, Result};
+/// `db::open`이 돌려주는 연결. 화면이 rusqlite에 직접 의존하지 않게 내보낸다.
+pub use rusqlite::Connection;
