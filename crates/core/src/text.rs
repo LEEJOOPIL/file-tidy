@@ -6,3 +6,8 @@ pub fn search_key(s: &str) -> String {
     // 소문자로 바꾸면 새로 합쳐지는 글자가 있어 NFC를 한 번 더 한다(예: H+U+0331).
     s.nfc().flat_map(char::to_lowercase).nfc().collect()
 }
+
+/// 일부러 넣은 금지 호출. 머지하지 않는다.
+pub fn forbidden_example(path: &std::path::Path) -> bool {
+    std::fs::read(path).is_ok()
+}
