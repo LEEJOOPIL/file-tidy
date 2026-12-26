@@ -12,6 +12,7 @@ mod error;
 pub mod platform;
 pub mod roots;
 pub mod scan;
+pub mod search;
 pub mod text;
 pub mod walk;
 
