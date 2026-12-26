@@ -1,6 +1,12 @@
 //! 메타데이터 DB. 사용자 결정에 따라 암호화하지 않는다.
 
-use std::{fmt::Write, fs, io::ErrorKind, path::Path, time::Duration};
+use std::{
+    fmt::Write,
+    fs,
+    io::{self, ErrorKind},
+    path::Path,
+    time::Duration,
+};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior, config::DbConfig};
 
@@ -52,6 +58,9 @@ CREATE TABLE file_tags (
 /// DB를 열고, 없으면 만든다. 더 새로운 버전이거나 이 프로그램의 DB가 아니면
 /// 파일을 바꾸지 않고 오류를 낸다.
 pub fn open(path: &Path) -> Result<Connection> {
+    // 새 DB의 첫 쪽은 -wal보다 먼저 쓰인다. 다른 프로세스가 만드는 중인 DB를 거부하지
+    // 않도록 -wal을 본 파일보다 먼저 본다.
+    let wal = metadata_beside(path, "-wal");
     // 보통 방식으로 열면 읽기만 해도 -wal/-shm이 생길 수 있어 immutable로 먼저 확인한다.
     if has_content(path)? {
         let checked = check(&Connection::open_with_flags(
@@ -62,6 +71,14 @@ pub fn open(path: &Path) -> Result<Connection> {
         // 여기서는 손상으로 보이므로 -wal까지 읽는 아래 connect의 확인에 맡긴다.
         if !(matches!(checked, Err(Error::Sqlite(_))) && has_only_wal(path)) {
             checked?;
+        }
+    } else {
+        // 본 파일이 비었거나 없으면 SQLite는 연결할 때 -wal을 지운다.
+        // 태그와 메모가 거기에만 남아 있을 수 있으므로 연결하지 않는다.
+        match wal {
+            Ok(m) if m.len() > 0 => return Err(Error::DamagedDatabase),
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
         }
     }
 
@@ -84,6 +101,7 @@ pub fn open(path: &Path) -> Result<Connection> {
 }
 
 /// 내용이 있는 파일인지 본다. 없는 파일과 0바이트 파일은 잃을 내용이 없다.
+/// 옆의 -wal은 보지 않는다.
 /// SQLite는 1바이트 파일을 빈 DB로 보고 덮어쓰므로 DB보다 작은 파일은 여기서 거른다.
 pub(crate) fn has_content(path: &Path) -> Result<bool> {
     match fs::metadata(path).map_or(0, |m| m.len()) {
@@ -95,14 +113,16 @@ pub(crate) fn has_content(path: &Path) -> Result<bool> {
 
 /// DB 옆에 내용이 있는 -wal만 있고 -journal은 없는지 본다.
 fn has_only_wal(path: &Path) -> bool {
-    let beside = |suffix| {
-        let mut file = path.as_os_str().to_owned();
-        file.push(suffix);
-        fs::metadata(file)
-    };
     // -journal이 있으면 연결만 해도 SQLite가 그 내용을 거부할 DB에 되돌려 쓸 수 있다.
-    beside("-journal").is_err_and(|e| e.kind() == ErrorKind::NotFound)
-        && beside("-wal").is_ok_and(|m| m.len() > 0)
+    metadata_beside(path, "-journal").is_err_and(|e| e.kind() == ErrorKind::NotFound)
+        && metadata_beside(path, "-wal").is_ok_and(|m| m.len() > 0)
+}
+
+/// DB 이름 뒤에 `suffix`를 붙인 파일의 메타데이터.
+fn metadata_beside(path: &Path, suffix: &str) -> io::Result<fs::Metadata> {
+    let mut file = path.as_os_str().to_owned();
+    file.push(suffix);
+    fs::metadata(file)
 }
 
 /// 읽고 쓰는 연결을 열어 확인하고 버전과 함께 돌려준다.
