@@ -1,0 +1,26 @@
+name: windows
+
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # 버전과 구성 요소는 rust-toolchain.toml에서 읽는다.
+      - name: toolchain
+        run: rustup toolchain install --no-self-update
+      - name: rust version
+        run: rustc --version
+      # 한 단계에 명령 하나만 둔다. PowerShell은 앞 명령의 실패를 넘길 수 있다.
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: test
+        run: cargo test --workspace --locked
