@@ -1,4 +1,4 @@
-//! 화면에 보이는 문구. index.html에 고정된 제목 말고는 모두 여기에 둔다.
+//! 화면에 보이는 문구. 화면 파일에 고정된 제목과 단추 이름 말고는 모두 여기에 둔다.
 
 use std::{io::ErrorKind, path::Path};
 
@@ -9,7 +9,19 @@ pub const ALREADY_RUNNING: &str =
     "file-tidy가 이미 켜져 있습니다. 작업 표시줄에서 창을 선택하세요.";
 pub const OPENING: &str = "파일 목록을 여는 중입니다…";
 pub const CHECKING_BACKUP: &str = "태그와 메모의 백업을 확인하는 중입니다…";
-pub const READY: &str = "파일 목록을 열었습니다. 폴더 추가와 검색은 아직 쓸 수 없습니다.";
+pub const READY: &str = "폴더를 추가하거나 다시 훑을 수 있습니다. 검색은 아직 쓸 수 없습니다.";
+pub const NO_FOLDERS: &str = "아직 등록한 폴더가 없습니다. [폴더 추가]를 눌러 정리할 폴더를 고르세요. 파일은 옮기거나 고치지 않고, 내용도 읽지 않습니다.";
+pub const ADDING: &str = "폴더를 추가하는 중입니다…";
+pub const REMOVING: &str = "폴더를 목록에서 빼는 중입니다…";
+pub const SCANNING: &str = "폴더를 훑는 중입니다…";
+/// 훑은 것을 목록에 반영하는 동안에는 취소되지 않는다. 그때인지 화면은 알 수 없다.
+pub const CANCELLING: &str = "취소하는 중입니다. 느린 드라이브에서는 시간이 걸릴 수 있습니다. 이미 목록에 반영하고 있으면 취소되지 않고 훑기를 마칩니다.";
+pub const REMOVE_DETAIL: &str =
+    "파일은 지워지지 않고 태그와 메모도 남습니다. 다시 추가하면 이어서 쓸 수 있습니다.";
+
+// 명령을 거부한 이유.
+pub const WORKING: &str = "다른 작업을 하고 있습니다. 끝난 뒤에 다시 해 주세요.";
+pub const NOT_READY: &str = "지금은 파일 목록을 쓸 수 없습니다.";
 
 const OPEN_FOLDER_STEP: &str = "[데이터 폴더 열기]를 누릅니다.";
 const CLOSE_STEP: &str =
@@ -27,6 +39,33 @@ pub struct Message {
     pub open_folder: bool,
 }
 
+/// 마지막으로 한 폴더 작업이나 훑기의 결과.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Told {
+    pub text: String,
+    /// 문장 뒤에 보일 경로. 글자 방향이 문장에 섞이지 않게 따로 보낸다.
+    pub path: Option<String>,
+    pub failed: bool,
+}
+
+impl Told {
+    fn done(text: &str) -> Self {
+        Self {
+            text: text.into(),
+            path: None,
+            failed: false,
+        }
+    }
+
+    fn failed(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            path: None,
+            failed: true,
+        }
+    }
+}
+
 /// `db::open`이나 데이터 폴더 만들기가 실패했을 때.
 pub fn open_failed(error: &Error, has_backup: bool) -> Message {
     if error.is_damaged_db() {
@@ -38,6 +77,7 @@ pub fn open_failed(error: &Error, has_backup: bool) -> Message {
             has_backup,
         );
     }
+    let read_only = sqlite_code(error) == Some(READ_ONLY);
     let (title, body) = match error {
         Error::NewerVersion { .. } => (
             "더 새로운 버전의 목록입니다",
@@ -46,6 +86,13 @@ pub fn open_failed(error: &Error, has_backup: bool) -> Message {
         Error::ForeignDatabase => (
             "파일 목록을 열지 못했습니다",
             "데이터 폴더의 meta.db가 손상되었거나 file-tidy의 파일이 아니어서 열지 않았습니다. 데이터 폴더의 파일은 옮기거나 지우지 마세요.".into(),
+        ),
+        _ if read_only => (
+            "파일 목록을 열지 못했습니다",
+            format!(
+                "{} 데이터 폴더와 meta.db가 읽기 전용이면 푼 뒤 앱을 다시 켜 주세요. {NOT_READ_ONLY}",
+                reason(error)
+            ),
         ),
         _ => (
             "파일 목록을 열지 못했습니다",
@@ -58,6 +105,26 @@ pub fn open_failed(error: &Error, has_backup: bool) -> Message {
     Message {
         title,
         body: vec![body],
+        steps: vec![],
+        open_folder: read_only,
+    }
+}
+
+/// 켠 뒤에 DB의 내용을 읽거나 쓸 수 없게 되었을 때.
+pub fn db_failed(error: &Error, has_backup: bool) -> Message {
+    if error.is_damaged_db() {
+        return open_failed(error, has_backup);
+    }
+    // 손상되었다고 확인한 것이 아니므로 DB를 옮기라고 하지 않는다.
+    Message {
+        title: "파일 목록을 쓰다가 멈췄습니다",
+        body: vec![
+            format!(
+                "태그와 메모가 든 파일에 문제가 있을 수 있어 멈췄습니다. 정리하는 파일들은 그대로입니다. {}",
+                reason(error)
+            ),
+            "데이터 폴더의 파일은 옮기거나 지우지 마세요. 앱을 닫고 다시 켜 주세요.".into(),
+        ],
         steps: vec![],
         open_folder: false,
     }
@@ -97,7 +164,7 @@ fn move_db(title: &'static str, mut body: Vec<String>, has_backup: bool) -> Mess
         ]
     } else {
         body.push(
-            "백업 파일을 찾지 못했습니다. 데이터 폴더의 파일을 옮기거나 지우지 말고 그대로 두세요."
+            "쓸 수 있는 백업 파일을 확인하지 못했습니다. 데이터 폴더의 파일을 옮기거나 지우지 말고 그대로 두세요."
                 .into(),
         );
         vec![]
@@ -150,12 +217,13 @@ pub fn backup_outcome(outcome: Outcome) -> Option<Message> {
         title: "백업이 멈춰 있습니다",
         body,
         steps: vec![],
-        open_folder: false,
+        open_folder: !marked,
     })
 }
 
 /// 백업은 못 했지만 계속 써도 되는 오류.
 pub fn backup_failed(error: &Error) -> Message {
+    let retry = fix_first(error);
     // 사본에서 멈춰 지금 DB는 확인하지 않았으므로 태그와 메모가 멀쩡하다고 말하지 않는다.
     let (title, body) = match error {
         Error::DamagedBackup => (
@@ -173,7 +241,7 @@ pub fn backup_failed(error: &Error) -> Message {
         ),
         _ => (
             "백업을 마치지 못했습니다",
-            format!("{} {}", reason(error), retry(error)),
+            format!("{} {}", reason(error), retry.unwrap_or(RETRY)),
         ),
     };
     let move_copy = matches!(error, Error::DamagedBackup | Error::ForeignDatabase);
@@ -191,24 +259,136 @@ pub fn backup_failed(error: &Error) -> Message {
         title,
         body: vec![body],
         steps,
-        open_folder: move_copy,
+        open_folder: move_copy || retry.is_some(),
     }
 }
 
-/// 다시 백업하려면 할 일. 다시 켜기만 해서는 풀리지 않는 것은 먼저 풀게 한다.
-fn retry(error: &Error) -> &'static str {
+const RETRY: &str = "앱을 다시 켜면 다시 백업해 봅니다.";
+
+/// 다시 켜기만 해서는 풀리지 않는 백업 오류에서 데이터 폴더를 열어 먼저 할 일.
+fn fix_first(error: &Error) -> Option<&'static str> {
     let no_permission = matches!(error, Error::Io(e) if e.kind() == ErrorKind::PermissionDenied);
     match sqlite_code(error) {
-        Some(READ_ONLY) => {
-            "데이터 폴더와 meta-backup.db의 읽기 전용을 푼 뒤 앱을 다시 켜면 다시 백업합니다."
-        }
-        Some(PERMISSION | CANT_OPEN) => ASK_PERMISSION,
-        _ if no_permission => ASK_PERMISSION,
-        _ => "앱을 다시 켜면 다시 백업해 봅니다.",
+        // 머리말이 깨진 파일도 읽기 전용이라는 오류를 낸다.
+        Some(READ_ONLY) => Some(
+            "데이터 폴더와 meta-backup.db가 읽기 전용이면 읽기 전용을 푼 뒤 앱을 다시 켜 주세요. 읽기 전용이 아닌데도 이 안내가 계속 나오면 백업 파일이 손상되었을 수 있습니다. 데이터 폴더의 파일은 옮기거나 지우지 말고 그대로 두세요.",
+        ),
+        Some(PERMISSION | CANT_OPEN) => Some(ASK_PERMISSION),
+        _ if no_permission => Some(ASK_PERMISSION),
+        _ => None,
     }
 }
 
 const ASK_PERMISSION: &str = "데이터 폴더와 meta-backup.db를 읽고 쓸 권한이 있는지 확인한 뒤 앱을 다시 켜면 다시 백업해 봅니다.";
+
+/// 머리말이 깨진 DB도 읽기 전용이라는 오류를 낸다.
+const NOT_READ_ONLY: &str = "읽기 전용이 아닌데도 이 안내가 계속 나오면 meta.db가 손상되었을 수 있습니다. 데이터 폴더의 파일은 옮기거나 지우지 말고 그대로 두세요.";
+
+pub fn scan_done(cancelled_late: bool) -> Told {
+    Told::done(if cancelled_late {
+        "취소하기 전에 이미 다 훑어서 훑기를 마쳤습니다."
+    } else {
+        "훑기를 마쳤습니다."
+    })
+}
+
+pub fn folder_removed() -> Told {
+    Told::done("폴더를 목록에서 뺐습니다.")
+}
+
+/// 폴더를 고르거나 등록하지 못했을 때.
+pub fn add_failed(error: &Error) -> Told {
+    match error {
+        Error::Overlaps(path) => Told {
+            path: Some(path.clone()),
+            ..Told::failed("이미 등록한 폴더와 겹칩니다:")
+        },
+        Error::Io(e) if e.kind() == ErrorKind::Unsupported => {
+            Told::failed("폴더 추가는 Windows에서만 됩니다.")
+        }
+        _ => Told::failed(format!(
+            "폴더를 추가하지 못했습니다. ({})",
+            place_reason(error)
+        )),
+    }
+}
+
+pub fn remove_failed(error: &Error) -> Told {
+    Told::failed(match error {
+        Error::RootNotFound(_) => "폴더 목록이 바뀌었습니다. 목록을 다시 확인해 주세요.".into(),
+        _ => format!("폴더를 빼지 못했습니다. ({})", reason(error)),
+    })
+}
+
+/// 취소했거나 실패해서 DB에 반영하지 않았을 때.
+pub fn scan_failed(error: &Error) -> Told {
+    match error {
+        Error::Cancelled => Told::done("훑기를 취소했습니다. 목록은 훑기 전과 같습니다."),
+        _ => Told::failed(format!(
+            "훑지 못했습니다. 목록은 훑기 전과 같습니다. ({})",
+            reason(error)
+        )),
+    }
+}
+
+/// 켠 뒤의 작업이 패닉했을 때.
+pub fn job_crashed() -> Told {
+    Told::failed(
+        "예상하지 못한 오류로 작업을 마치지 못했습니다. 앱을 닫고 다시 켠 뒤 다시 해 주세요.",
+    )
+}
+
+/// 폴더와 항목마다 세므로 안쪽 폴더는 두 번 센다. 그래서 정확한 수라고 하지 않는다.
+pub fn scan_count(count: u64) -> String {
+    format!("항목 약 {}개를 확인했습니다.", number(count))
+}
+
+/// 확인하지 못한 곳이 있을 때.
+pub fn unseen(count: usize) -> Option<String> {
+    (count > 0).then(|| {
+        format!(
+            "확인하지 못한 곳이 {}곳 있습니다. 이곳의 파일은 이전 목록 그대로 둡니다.",
+            number(count as u64)
+        )
+    })
+}
+
+/// 사용자가 직접 확인할 파일이 있을 때. DB에 남지 않아 다음 훑기에서는 나오지 않는다.
+pub fn unsure(count: usize) -> Option<String> {
+    (count > 0).then(|| {
+        format!(
+            "파일 {}개는 태그와 메모가 다른 파일의 것일 수 있습니다. 직접 확인해 주세요. 이 목록은 다시 훑거나 앱을 끄면 사라집니다.",
+            number(count as u64)
+        )
+    })
+}
+
+/// 폴더나 파일을 확인하지 못한 이유.
+pub fn place_reason(error: &Error) -> String {
+    match error {
+        Error::OnlineOnlyFolder => "온라인 전용 폴더라서 들어가지 않았습니다.".into(),
+        Error::NonUnicodePath => "이름에 유니코드로 나타낼 수 없는 글자가 있습니다.".into(),
+        Error::Io(e) if e.kind() == ErrorKind::NotFound => match e.raw_os_error() {
+            Some(_) => "찾을 수 없습니다. 드라이브가 연결되어 있는지 확인하세요.".into(),
+            // 등록한 폴더가 비어 있다고 훑기가 스스로 낸 오류에는 운영체제의 번호가 없다.
+            None => "폴더가 비어 있습니다. 드라이브가 연결되어 있는지 확인하세요.".into(),
+        },
+        _ => reason(error),
+    }
+}
+
+/// 세 자리마다 쉼표를 넣은 수.
+fn number(value: u64) -> String {
+    let digits = value.to_string();
+    let mut text = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
+}
 
 pub fn folder_not_opened(folder: &Path) -> String {
     format!(
@@ -235,7 +415,7 @@ fn reason(error: &Error) -> String {
             Some(PERMISSION) => "접근 권한이 없습니다.",
             Some(NO_MEMORY) => "메모리가 부족합니다.",
             Some(IO) => "파일을 읽거나 쓰지 못했습니다.",
-            Some(READ_ONLY) => "파일이 읽기 전용입니다.",
+            Some(READ_ONLY) => "데이터 폴더의 파일에 쓸 수 없습니다.",
             Some(CANT_OPEN) => "파일을 열 수 없습니다.",
             Some(FULL) => "디스크에 남은 공간이 없습니다.",
             Some(code) => return format!("DB 오류가 났습니다(오류 번호 {code})."),
@@ -428,17 +608,98 @@ mod tests {
         }
     }
 
+    fn read_only() -> Error {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA query_only = 1; CREATE TABLE t (a)")
+            .unwrap_err()
+            .into()
+    }
+
     #[test]
     fn read_only_or_forbidden_backup_is_fixed_first() {
-        let read_only = Connection::open_in_memory()
-            .unwrap()
-            .execute_batch("PRAGMA query_only = 1; CREATE TABLE t (a)")
-            .unwrap_err();
-        let text = all_text(&backup_failed(&read_only.into()));
-        assert!(text.contains("읽기 전용을 푼 뒤"), "{text}");
-        let denied = Error::Io(ErrorKind::PermissionDenied.into());
-        let text = all_text(&backup_failed(&denied));
-        assert!(text.contains("권한이 있는지 확인한 뒤"), "{text}");
+        let m = backup_failed(&read_only());
+        assert!(all_text(&m).contains("읽기 전용을 푼 뒤"), "{m:?}");
+        assert!(m.open_folder);
+        let m = backup_failed(&Error::Io(ErrorKind::PermissionDenied.into()));
+        assert!(all_text(&m).contains("권한이 있는지 확인한 뒤"), "{m:?}");
+        assert!(m.open_folder);
+        // 폴더를 열어도 할 일이 없으면 단추를 내지 않는다.
+        assert!(!backup_failed(&Error::Io(ErrorKind::StorageFull.into())).open_folder);
+        let (lost, total) = (3, 4);
+        let unmarked = backup_outcome(Outcome::KeptUnmarked { lost, total });
+        assert!(unmarked.unwrap().open_folder);
+        let kept = backup_outcome(Outcome::Kept { lost, total });
+        assert!(!kept.unwrap().open_folder);
+    }
+
+    /// 머리말이 깨져도 읽기 전용이라는 오류가 난다. 읽기 전용이라고 단정하지 않는다.
+    #[test]
+    fn read_only_error_may_be_damage_and_nothing_is_moved() {
+        for m in [open_failed(&read_only(), true), backup_failed(&read_only())] {
+            let text = all_text(&m);
+            assert!(!text.contains("읽기 전용입니다"), "{text}");
+            assert!(text.contains("읽기 전용이 아닌데도"), "{text}");
+            assert!(text.contains("손상되었을 수"), "{text}");
+            assert!(text.contains("옮기거나 지우지 말고"), "{text}");
+            assert!(m.steps.is_empty() && m.open_folder, "{m:?}");
+        }
+    }
+
+    #[test]
+    fn every_job_error_has_korean_text() {
+        for error in every_error() {
+            for told in [
+                add_failed(&error),
+                remove_failed(&error),
+                scan_failed(&error),
+                Told::failed(place_reason(&error)),
+            ] {
+                assert!(has_korean(&told.text), "{error:?}: {told:?}");
+                assert!(!told.text.contains("english"), "{told:?}");
+                assert!(!told.text.contains("no_such_table"), "{told:?}");
+            }
+        }
+        assert!(!scan_failed(&Error::Cancelled).failed);
+    }
+
+    /// 켠 뒤의 오류도 손상되었다고 확인했고 백업이 있을 때만 DB를 옮기게 한다.
+    #[test]
+    fn db_is_moved_while_running_only_when_damaged() {
+        for error in every_error() {
+            for has_backup in [true, false] {
+                let m = db_failed(&error, has_backup);
+                let moves = error.is_damaged_db() && has_backup;
+                assert_eq!(!m.steps.is_empty(), moves, "{error:?}: {m:?}");
+                if !moves {
+                    assert!(all_text(&m).contains("옮기거나 지우지"), "{m:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_folder_is_told_apart_from_a_missing_one() {
+        let empty = io::Error::new(ErrorKind::NotFound, "비었다");
+        assert!(place_reason(&empty.into()).contains("비어 있습니다"));
+        // 유닉스와 Windows에서 모두 2번이 없는 파일이다.
+        let missing = io::Error::from_raw_os_error(2);
+        assert!(place_reason(&missing.into()).contains("찾을 수 없습니다"));
+    }
+
+    #[test]
+    fn counts_have_commas_and_zero_says_nothing() {
+        for (value, text) in [
+            (0, "0"),
+            (999, "999"),
+            (1_000, "1,000"),
+            (12_345, "12,345"),
+            (1_234_567, "1,234,567"),
+        ] {
+            assert_eq!(number(value), text);
+        }
+        assert_eq!((unseen(0), unsure(0)), (None, None));
+        assert!(unseen(1).unwrap().contains(" 1곳"));
+        assert!(unsure(1_000).unwrap().contains(" 1,000개"));
     }
 
     /// 사본에서 멈춰 DB는 확인하지 않았다.

@@ -1,26 +1,44 @@
-//! 앱의 상태와 시작 순서. 창을 쓰지 않아서 폴더만 있으면 테스트할 수 있다.
+//! 앱의 상태와 작업. 창을 쓰지 않아서 폴더만 있으면 테스트할 수 있다.
 
 use std::{
-    fs, mem,
+    fs, io, mem,
     panic::{AssertUnwindSafe, catch_unwind},
-    path::Path,
-    sync::{Mutex, MutexGuard, PoisonError},
+    path::{Path, PathBuf},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    },
 };
 
 use file_tidy_core::{
     Connection, Error,
     backup::{self, Outcome},
     db,
+    platform::FileIds,
+    roots::{self, Root},
+    scan::{self, Report},
 };
 use serde::Serialize;
 
-use crate::message::{self, Message, NOT_CONTENT};
+use crate::message::{self, Message, NOT_CONTENT, Told};
 
 /// 한 번에 하나만 하는 작업.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Job {
     /// DB를 열고 백업한다.
     Startup,
+    /// 폴더를 고르고 등록한다. 등록하면 이어서 `Scan`이 된다.
+    AddFolder,
+    RemoveFolder,
+    Scan,
+}
+
+/// 시작한 뒤의 작업을 마치지 못한 이유.
+enum Failure {
+    /// 알리기만 하고 앱은 계속 쓴다.
+    Told(Told),
+    /// DB를 믿을 수 없어 전체 화면으로 막는다.
+    Blocked(Message),
 }
 
 enum Phase {
@@ -36,10 +54,36 @@ struct Inner {
     /// 이번에 켜서 백업한 결과. `KeptUnmarked`면 답을 받을 때까지 태그와 메모를 고치게
     /// 하면 안 되므로 문구로 바꾸지 않고 그대로 둔다.
     backup: Option<Result<Outcome, Message>>,
+    /// 백업 사본의 경로.
+    copy: PathBuf,
+    /// 등록한 폴더. 화면이 물을 때마다 DB를 읽지 않도록 바꿀 때마다 새로 담는다.
+    folders: Vec<Root>,
+    /// 마지막 작업의 결과.
+    told: Option<Told>,
+    /// 마지막으로 마친 훑기의 결과. 취소하거나 실패한 훑기는 바꾸지 않는다.
+    report: ScanReport,
+}
+
+/// 훑고 나서 사용자가 알아야 할 곳. DB에 남지 않으므로 앱을 끄면 사라진다.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ScanReport {
+    /// 바뀔 때마다 늘어난다. 화면은 이것으로 펼쳐 둔 목록이 옛것인지 안다.
+    version: u64,
+    unseen: Vec<Place>,
+    unsure: Vec<Place>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct Place {
+    path: String,
+    reason: Option<String>,
 }
 
 pub struct AppState {
     inner: Mutex<Inner>,
+    /// 지금 하는 훑기를 멈추라는 표시와, 그 훑기가 지금까지 확인한 수.
+    cancel: AtomicBool,
+    checked: AtomicU64,
     /// 작업이 쓰는 연결. 작업하는 동안 잠겨 있다.
     writer: Mutex<Option<Connection>>,
     /// 작업하는 동안에도 읽을 수 있는 연결.
@@ -54,8 +98,30 @@ pub struct Status {
     /// 곧 바뀌므로 화면이 다시 물어야 하는지.
     busy: bool,
     progress: &'static str,
+    /// 훑는 동안 확인한 수.
+    count: Option<String>,
+    scanning: bool,
+    can_cancel: bool,
+    told: Option<Told>,
+    folders: Vec<Folder>,
+    remove_detail: &'static str,
+    report: ReportSummary,
     notice: Option<Message>,
     problem: Option<Message>,
+}
+
+#[derive(Serialize)]
+struct Folder {
+    id: i64,
+    path: String,
+}
+
+/// 훑은 결과의 수만 알리는 문장. 목록은 길 수 있어 화면이 펼칠 때 따로 묻는다.
+#[derive(Serialize)]
+struct ReportSummary {
+    version: u64,
+    unseen: Option<String>,
+    unsure: Option<String>,
 }
 
 impl AppState {
@@ -65,7 +131,13 @@ impl AppState {
                 phase: Phase::Opening,
                 job: None,
                 backup: None,
+                copy: PathBuf::new(),
+                folders: Vec::new(),
+                told: None,
+                report: ScanReport::default(),
             }),
+            cancel: AtomicBool::new(false),
+            checked: AtomicU64::new(0),
             writer: Mutex::new(None),
             reader: Mutex::new(None),
         }
@@ -73,9 +145,16 @@ impl AppState {
 
     pub fn status(&self) -> Status {
         let inner = lock(&self.inner);
+        let scanning = inner.job == Some(Job::Scan);
+        let cancelled = self.cancel.load(Relaxed);
         let (phase, progress) = match (&inner.phase, inner.job) {
             (Phase::Opening, _) => ("opening", message::OPENING),
             (Phase::Ready, Some(Job::Startup)) => ("ready", message::CHECKING_BACKUP),
+            (Phase::Ready, Some(Job::AddFolder)) => ("ready", message::ADDING),
+            (Phase::Ready, Some(Job::RemoveFolder)) => ("ready", message::REMOVING),
+            (Phase::Ready, Some(Job::Scan)) if cancelled => ("ready", message::CANCELLING),
+            (Phase::Ready, Some(Job::Scan)) => ("ready", message::SCANNING),
+            (Phase::Ready, None) if inner.folders.is_empty() => ("ready", message::NO_FOLDERS),
             (Phase::Ready, None) => ("ready", message::READY),
             (Phase::Blocked(_), _) => ("blocked", ""),
         };
@@ -84,17 +163,147 @@ impl AppState {
             _ => None,
         };
         let notice = match &inner.backup {
+            // 막힌 뒤에는 할 일이 전체 화면 안내와 어긋날 수 있다.
+            _ if problem.is_some() => None,
             Some(Ok(outcome)) => message::backup_outcome(*outcome),
             Some(Err(m)) => Some(m.clone()),
             None => None,
+        };
+        let folder = |root: &Root| Folder {
+            id: root.id,
+            path: root.path.clone(),
         };
         Status {
             phase,
             busy: phase == "opening" || inner.job.is_some(),
             progress,
+            count: scanning.then(|| message::scan_count(self.checked.load(Relaxed))),
+            scanning,
+            can_cancel: scanning && !cancelled,
+            told: inner.told.clone(),
+            folders: inner.folders.iter().map(folder).collect(),
+            remove_detail: message::REMOVE_DETAIL,
+            report: ReportSummary {
+                version: inner.report.version,
+                unseen: message::unseen(inner.report.unseen.len()),
+                unsure: message::unsure(inner.report.unsure.len()),
+            },
             notice,
             problem,
         }
+    }
+
+    pub fn scan_report(&self) -> ScanReport {
+        lock(&self.inner).report.clone()
+    }
+
+    /// `pick`으로 고른 폴더를 등록하고 이어서 훑는다. 고르지 않으면 아무것도 바꾸지 않는다.
+    pub fn add_folder(
+        &self,
+        pick: impl FnOnce() -> io::Result<Option<PathBuf>>,
+    ) -> Result<(), &'static str> {
+        self.work(Job::AddFolder, || {
+            let failed = |e: Error| self.failure(&e, message::add_failed);
+            let Some(folder) = pick().map_err(|e| failed(e.into()))? else {
+                return Ok(None);
+            };
+            self.with_writer(|conn| {
+                roots::add(conn, &folder)?;
+                self.reload_folders(conn)
+            })
+            .map_err(failed)?;
+            lock(&self.inner).job = Some(Job::Scan);
+            self.scan()
+        })
+    }
+
+    /// 폴더를 목록에서 뺀다. 파일과 태그, 메모는 그대로다.
+    pub fn remove_folder(&self, id: i64) -> Result<(), &'static str> {
+        self.work(Job::RemoveFolder, || {
+            let removed = {
+                let inner = lock(&self.inner);
+                inner.folders.iter().find(|root| root.id == id).cloned()
+            };
+            self.with_writer(|conn| {
+                roots::remove(conn, id)?;
+                self.reload_folders(conn)
+            })
+            .map_err(|e| self.failure(&e, message::remove_failed))?;
+            if let Some(root) = removed {
+                self.forget_unseen(&root);
+            }
+            Ok(Some(message::folder_removed()))
+        })
+    }
+
+    /// 등록한 폴더를 모두 훑는다. 끝날 때까지 돌아오지 않는다.
+    pub fn start_scan(&self) -> Result<(), &'static str> {
+        self.work(Job::Scan, || {
+            if lock(&self.inner).folders.is_empty() {
+                // 화면은 폴더가 없을 때의 안내를 그대로 보인다.
+                return Ok(None);
+            }
+            self.scan()
+        })
+    }
+
+    /// 지금 하는 훑기를 멈추게 한다. 훑는 중이 아니면 다음 훑기에 남지 않게 무시한다.
+    pub fn cancel_scan(&self) {
+        let inner = lock(&self.inner);
+        if inner.job == Some(Job::Scan) {
+            self.cancel.store(true, Relaxed);
+        }
+    }
+
+    fn scan(&self) -> Result<Option<Told>, Failure> {
+        let cancelled = || {
+            self.checked.fetch_add(1, Relaxed);
+            self.cancel.load(Relaxed)
+        };
+        let report = self
+            .with_writer(|conn| scan::rescan(conn, FileIds::default(), cancelled))
+            .map_err(|e| self.failure(&e, message::scan_failed))?;
+        let mut inner = lock(&self.inner);
+        inner.report = ScanReport::new(report, inner.report.version + 1);
+        Ok(Some(message::scan_done(self.cancel.load(Relaxed))))
+    }
+
+    /// 뺀 폴더에서 확인하지 못한 곳은 "이전 목록 그대로 둔다"는 말이 더는 맞지 않아 지운다.
+    /// 직접 확인할 파일은 태그와 메모가 그대로 남아 있고 다시 알려 주지 않으므로 남긴다.
+    fn forget_unseen(&self, root: &Root) {
+        let mut inner = lock(&self.inner);
+        let folder = Path::new(&root.path);
+        let report = &mut inner.report;
+        let before = report.unseen.len();
+        report
+            .unseen
+            .retain(|place| !roots::is_within(Path::new(&place.path), folder, cfg!(windows)));
+        if report.unseen.len() != before {
+            report.version += 1;
+        }
+    }
+
+    fn reload_folders(&self, conn: &Connection) -> file_tidy_core::Result<()> {
+        let folders = roots::list(conn)?;
+        lock(&self.inner).folders = folders;
+        Ok(())
+    }
+
+    fn with_writer<T>(&self, work: impl FnOnce(&mut Connection) -> T) -> T {
+        let mut writer = lock(&self.writer);
+        work(writer.as_mut().expect("Ready면 연결이 있다"))
+    }
+
+    /// DB의 손상일 수 있는 오류면 막고, 나머지는 `told`의 문구로 알린다.
+    fn failure(&self, error: &Error, told: fn(&Error) -> Told) -> Failure {
+        let is_db = error.is_damaged_db() || matches!(error, Error::Sqlite(_));
+        if !is_db || can_go_on(error) {
+            return Failure::Told(told(error));
+        }
+        // 이번에 백업하지 못했으면 사본이 쓸 만한지 모르므로 DB를 옮기라고 하지 않는다.
+        let inner = lock(&self.inner);
+        let has_backup = matches!(inner.backup, Some(Ok(_))) && has_backup(&inner.copy);
+        Failure::Blocked(message::db_failed(error, has_backup))
     }
 
     /// `folder`의 DB를 열고 하루에 한 번 백업한다. 오래 걸릴 수 있어 화면 스레드에서
@@ -110,28 +319,58 @@ impl AppState {
 
     /// 시작하는 작업을 하고, 실패하거나 패닉하면 막는다.
     fn run(&self, work: impl FnOnce() -> Result<(), Message>) {
-        let Some(_job) = self.begin(Job::Startup) else {
+        let Ok(_job) = self.begin(Job::Startup) else {
             return;
         };
         // 여는 중에 패닉해도 화면이 "여는 중"에 머물지 않게 한다.
         let result = catch_unwind(AssertUnwindSafe(work));
         if let Err(problem) = result.unwrap_or_else(|_| Err(message::crashed())) {
-            // 연결을 닫으면 SQLite가 -wal을 손상된 DB에 합칠 수 있어 일부러 닫지 않는다.
-            // 앱이 끝나면 운영체제가 파일을 놓는다.
-            mem::forget(lock(&self.reader).take());
-            mem::forget(lock(&self.writer).take());
-            self.block(problem);
+            self.stop(problem);
         }
     }
 
-    /// 다른 작업이 없으면 등록한다. 가드를 버리면 풀린다.
-    fn begin(&self, job: Job) -> Option<JobGuard<'_>> {
+    /// 시작을 마친 뒤의 작업을 하고 결과를 남긴다. 하지 못하면 이유를 돌려준다.
+    fn work(
+        &self,
+        job: Job,
+        work: impl FnOnce() -> Result<Option<Told>, Failure>,
+    ) -> Result<(), &'static str> {
+        let _job = self.begin(job)?;
+        let result = catch_unwind(AssertUnwindSafe(work));
+        // 패닉해도 하던 트랜잭션은 되돌려졌으므로 계속 쓸 수 있다.
+        let result = result.unwrap_or_else(|_| Err(Failure::Told(message::job_crashed())));
+        match result {
+            Ok(told) => lock(&self.inner).told = told,
+            Err(Failure::Told(told)) => lock(&self.inner).told = Some(told),
+            Err(Failure::Blocked(problem)) => self.stop(problem),
+        }
+        Ok(())
+    }
+
+    /// 두 연결을 더 쓰지 않고 막는다.
+    fn stop(&self, problem: Message) {
+        // 연결을 닫으면 SQLite가 -wal을 손상된 DB에 합칠 수 있어 일부러 닫지 않는다.
+        // 앱이 끝나면 운영체제가 파일을 놓는다.
+        mem::forget(lock(&self.reader).take());
+        mem::forget(lock(&self.writer).take());
+        self.block(problem);
+    }
+
+    /// 다른 작업이 없으면 등록한다. 가드를 버리면 풀린다. 시작이 아닌 작업은 DB를 연
+    /// 뒤에만 할 수 있다.
+    fn begin(&self, job: Job) -> Result<JobGuard<'_>, &'static str> {
         let mut inner = lock(&self.inner);
         if inner.job.is_some() {
-            return None;
+            return Err(message::WORKING);
+        }
+        if job != Job::Startup && !matches!(inner.phase, Phase::Ready) {
+            return Err(message::NOT_READY);
         }
         inner.job = Some(job);
-        Some(JobGuard(self))
+        inner.told = None;
+        self.cancel.store(false, Relaxed);
+        self.checked.store(0, Relaxed);
+        Ok(JobGuard(self))
     }
 
     fn open_and_back_up(&self, folder: &Path) -> Result<(), Message> {
@@ -143,6 +382,12 @@ impl AppState {
         let mut writer = lock(&self.writer);
         let writer = writer.insert(db::open(&path).map_err(failed)?);
         *lock(&self.reader) = Some(db::open(&path).map_err(failed)?);
+        lock(&self.inner).copy.clone_from(&copy);
+        self.reload_folders(writer)
+            .map_err(|e| match can_go_on(&e) {
+                true => failed(e),
+                false => message::check_failed(&e, has_backup(&copy)),
+            })?;
         lock(&self.inner).phase = Phase::Ready;
 
         let backup = match backup::daily(writer, &copy) {
@@ -152,6 +397,24 @@ impl AppState {
         };
         lock(&self.inner).backup = Some(backup);
         Ok(())
+    }
+}
+
+impl ScanReport {
+    fn new(report: Report, version: u64) -> Self {
+        let unseen = report.unseen.iter().map(|place| Place {
+            path: place.path.to_string_lossy().into_owned(),
+            reason: Some(message::place_reason(&place.reason)),
+        });
+        let unsure = report
+            .unsure
+            .into_iter()
+            .map(|path| Place { path, reason: None });
+        Self {
+            version,
+            unseen: unseen.collect(),
+            unsure: unsure.collect(),
+        }
     }
 }
 
@@ -173,7 +436,7 @@ fn has_backup(copy: &Path) -> bool {
     fs::metadata(copy).is_ok_and(|m| m.is_file() && m.len() > 0)
 }
 
-/// `backup::daily`의 오류 가운데 DB의 손상이 아니라서 계속 써도 되는 것.
+/// DB를 다루다 난 오류 가운데 DB의 손상이 아니라서 계속 써도 되는 것.
 /// 여기에 없는 오류는 지금 DB의 내용을 읽지 못했다는 뜻일 수 있다.
 fn can_go_on(error: &Error) -> bool {
     match error {
@@ -187,9 +450,9 @@ fn can_go_on(error: &Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{thread, time::Duration};
 
-    use file_tidy_core::annotate::set_memo;
+    use file_tidy_core::annotate::{add_tag, set_memo};
     use tempfile::TempDir;
 
     use super::*;
@@ -214,6 +477,11 @@ mod tests {
         #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(read_only);
         std::fs::set_permissions(path, permissions).unwrap();
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn remove_folder_with_files(path: &Path) {
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     struct Data(TempDir);
@@ -268,6 +536,16 @@ mod tests {
             state
         }
 
+        /// 빈 테스트 파일이 든 정리할 폴더를 만든다.
+        fn files(&self, folder: &str, names: &[&str]) -> PathBuf {
+            let folder = self.0.path().join(folder);
+            fs::create_dir_all(&folder).unwrap();
+            for name in names {
+                put(&folder.join(name), b"");
+            }
+            folder
+        }
+
         /// 첫 쪽만 남기고 망가뜨린다. 이런 파일도 열 수는 있다.
         fn damage_after_first_page(path: &Path) {
             let mut content = bytes(path);
@@ -286,9 +564,67 @@ mod tests {
     fn notice(state: &AppState) -> Option<Message> {
         let status = state.status();
         assert_eq!(status.phase, "ready");
-        assert_eq!(status.progress, message::READY);
+        let idle = match status.folders.is_empty() {
+            true => message::NO_FOLDERS,
+            false => message::READY,
+        };
+        assert_eq!(status.progress, idle);
         assert_eq!(status.problem, None);
         status.notice
+    }
+
+    /// 작업을 마친 뒤의 결과.
+    fn told(state: &AppState) -> Option<Told> {
+        let status = state.status();
+        assert_eq!((status.phase, status.busy), ("ready", false));
+        assert!(!status.scanning && !status.can_cancel && status.count.is_none());
+        status.told
+    }
+
+    fn add(state: &AppState, folder: &Path) -> Result<(), &'static str> {
+        state.add_folder(|| Ok(Some(folder.to_path_buf())))
+    }
+
+    fn folder_paths(state: &AppState) -> Vec<String> {
+        let folders = state.status().folders;
+        folders.into_iter().map(|folder| folder.path).collect()
+    }
+
+    /// DB에 있는 파일의 이름, 태그 수, 메모, 사라짐 표시.
+    fn rows(state: &AppState) -> Vec<(String, i64, String, bool)> {
+        let reader = lock(&state.reader);
+        let mut stmt = reader
+            .as_ref()
+            .unwrap()
+            .prepare(
+                "SELECT name, (SELECT count(*) FROM file_tags WHERE file_id = id), memo, missing
+                 FROM files ORDER BY name",
+            )
+            .unwrap();
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)));
+        rows.unwrap().map(|row| row.unwrap()).collect()
+    }
+
+    fn names(state: &AppState) -> Vec<String> {
+        rows(state).into_iter().map(|row| row.0).collect()
+    }
+
+    /// 훑기를 등록만 하고 첫 항목을 확인하기 전에 멈춰 둔 채 `during`을 한다.
+    fn while_scanning(state: &AppState, during: impl FnOnce()) {
+        // 훑기는 이 연결을 얻어야 시작한다.
+        let writer = lock(&state.writer);
+        thread::scope(|scope| {
+            let scan = scope.spawn(|| state.start_scan());
+            while !state.status().scanning {
+                assert!(!scan.is_finished(), "훑기를 시작하지 못했다");
+                thread::yield_now();
+            }
+            // 여기서 실패해도 훑기가 끝나야 테스트가 멈추지 않는다.
+            let result = catch_unwind(AssertUnwindSafe(during));
+            drop(writer);
+            assert_eq!(scan.join().unwrap(), Ok(()));
+            result.unwrap();
+        });
     }
 
     fn stored(state: &AppState) -> Option<Outcome> {
@@ -543,7 +879,7 @@ mod tests {
         let locked = {
             let other = data.open();
             other.execute_batch("BEGIN IMMEDIATE").unwrap();
-            conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+            conn.busy_timeout(Duration::ZERO).unwrap();
             fail("BEGIN IMMEDIATE")
         };
         let cant_open = Connection::open(data.folder().join("없음/a.db")).unwrap_err();
@@ -594,7 +930,7 @@ mod tests {
     fn panic_while_opening_is_shown_and_released() {
         let state = AppState::new();
         state.run(|| {
-            assert!(state.begin(Job::Startup).is_none());
+            assert!(state.begin(Job::Startup).is_err());
             let _writer = lock(&state.writer);
             let _inner = lock(&state.inner);
             panic!("테스트가 낸 패닉");
@@ -609,11 +945,409 @@ mod tests {
         let state = AppState::new();
         let result = catch_unwind(AssertUnwindSafe(|| {
             let _job = state.begin(Job::Startup).unwrap();
-            assert!(state.begin(Job::Startup).is_none());
+            assert!(state.begin(Job::Startup).is_err());
             panic!("테스트가 낸 패닉");
         }));
         assert!(result.is_err());
-        assert!(state.begin(Job::Startup).is_some());
+        assert!(state.begin(Job::Startup).is_ok());
+
+        // 켠 뒤의 작업은 알리고 나서 계속 쓸 수 있다.
+        let data = Data::new();
+        let state = data.start();
+        let panics = || -> io::Result<Option<PathBuf>> { panic!("테스트가 낸 패닉") };
+        assert_eq!(state.add_folder(panics), Ok(()));
+        assert_eq!(told(&state), Some(message::job_crashed()));
+        assert_eq!(add(&state, &data.files("문서", &["a.txt"])), Ok(()));
+        assert_eq!(told(&state), Some(message::scan_done(false)));
+    }
+
+    #[test]
+    fn add_then_list_and_remove_keeps_rows() {
+        let data = Data::new();
+        let state = data.start();
+        assert_eq!(state.status().progress, message::NO_FOLDERS);
+
+        let folder = data.files("문서", &["a.txt", "b.txt"]);
+        let path = folder.to_str().unwrap().to_string();
+        assert_eq!(add(&state, &folder), Ok(()));
+        assert_eq!(folder_paths(&state), [path.as_str()]);
+        let conn = &mut data.open();
+        add_tag(conn, 1, "계약").unwrap();
+        set_memo(conn, 1, "", "메모").unwrap();
+        let before = rows(&state);
+        assert_eq!(before.iter().map(|row| row.1).sum::<i64>(), 1);
+
+        let id = state.status().folders[0].id;
+        assert_eq!(state.remove_folder(id), Ok(()));
+        assert_eq!(told(&state), Some(message::folder_removed()));
+        assert!(folder_paths(&state).is_empty());
+        assert_eq!(rows(&state), before);
+        // 다시 켜도 뺀 채로 남는다.
+        drop(state);
+        let state = data.start();
+        assert!(folder_paths(&state).is_empty());
+
+        // 다시 추가하면 태그와 메모가 같은 파일에 이어진다.
+        assert_eq!(add(&state, &folder), Ok(()));
+        assert_eq!(told(&state), Some(message::scan_done(false)));
+        assert_eq!(folder_paths(&state), [path.as_str()]);
+        assert_eq!(rows(&state), before);
+        // 다시 켜면 등록한 폴더가 바로 보이고, 켤 때는 훑지 않는다.
+        drop(state);
+        data.files("문서", &["c.txt"]);
+        let state = data.start();
+        assert_eq!(folder_paths(&state).len(), 1);
+        assert_eq!(told(&state), None);
+        assert_eq!(rows(&state), before);
+    }
+
+    #[test]
+    fn unknown_folder_is_not_removed() {
+        let data = Data::new();
+        let state = data.start();
+        add(&state, &data.files("문서", &[])).unwrap();
+        assert_eq!(state.remove_folder(99), Ok(()));
+        let expected = message::remove_failed(&Error::RootNotFound(99));
+        assert_eq!(told(&state), Some(expected));
+        assert_eq!(folder_paths(&state).len(), 1);
+    }
+
+    /// 폴더 문제는 DB 문제와 구별해 알리기만 한다.
+    #[test]
+    fn overlapping_folder_is_explained() {
+        let data = Data::new();
+        let state = data.start();
+        let folder = data.files("문서", &["a.txt"]);
+        add(&state, &folder).unwrap();
+
+        let inside = data.files("문서/계약", &[]);
+        for other in [&folder, &inside, &data.0.path().to_path_buf()] {
+            assert_eq!(add(&state, other), Ok(()));
+            let told = told(&state).unwrap();
+            assert!(told.failed && told.text.contains("겹칩니다"), "{told:?}");
+            assert_eq!(told.path.as_deref(), folder.to_str());
+        }
+        for (other, reason) in [
+            (data.0.path().join("없음"), "찾을 수 없습니다"),
+            (folder.join("a.txt"), "폴더가 아닙니다"),
+        ] {
+            assert_eq!(add(&state, &other), Ok(()));
+            let told = told(&state).unwrap();
+            assert!(told.failed && told.text.contains(reason), "{told:?}");
+        }
+        assert_eq!(folder_paths(&state).len(), 1);
+    }
+
+    #[test]
+    fn cancelled_or_failed_choice_changes_nothing() {
+        let data = Data::new();
+        let state = data.start();
+        // 선택 창이 열린 동안에는 다시 열 수 없고, 화면은 계속 물을 수 있다.
+        let cancelled = state.add_folder(|| {
+            assert_eq!(state.status().progress, message::ADDING);
+            assert_eq!(
+                state.add_folder(|| panic!("선택 창이 두 번 열렸다")),
+                Err(message::WORKING)
+            );
+            assert_eq!(state.start_scan(), Err(message::WORKING));
+            assert_eq!(state.remove_folder(1), Err(message::WORKING));
+            Ok(None)
+        });
+        assert_eq!(cancelled, Ok(()));
+        assert_eq!(told(&state), None);
+
+        let unsupported = || Err(io::ErrorKind::Unsupported.into());
+        assert_eq!(state.add_folder(unsupported), Ok(()));
+        assert!(told(&state).unwrap().text.contains("Windows에서만"));
+        assert!(folder_paths(&state).is_empty());
+    }
+
+    #[test]
+    fn scan_fills_the_list() {
+        let data = Data::new();
+        let state = data.start();
+        // 등록한 폴더가 없으면 훑지 않는다.
+        assert_eq!(state.start_scan(), Ok(()));
+        assert_eq!(told(&state), None);
+        assert_eq!(state.scan_report().version, 0);
+
+        let folder = data.files("문서", &["a.txt"]);
+        data.files("문서/안쪽", &["b.txt"]);
+        assert_eq!(add(&state, &folder), Ok(()));
+        assert_eq!(names(&state), ["a.txt", "b.txt"]);
+        // 폴더 둘과 항목 셋을 확인했다.
+        assert_eq!(state.checked.load(Relaxed), 5);
+
+        data.files("문서", &["c.txt"]);
+        assert_eq!(state.start_scan(), Ok(()));
+        assert_eq!(told(&state), Some(message::scan_done(false)));
+        assert_eq!(names(&state), ["a.txt", "b.txt", "c.txt"]);
+        assert_eq!(state.scan_report().unseen, []);
+    }
+
+    #[test]
+    fn second_scan_is_refused() {
+        let data = Data::new();
+        let state = data.start();
+        let folder = data.files("문서", &["a.txt"]);
+        add(&state, &folder).unwrap();
+        while_scanning(&state, || {
+            assert_eq!(state.start_scan(), Err(message::WORKING));
+            assert_eq!(add(&state, &folder), Err(message::WORKING));
+            assert_eq!(state.remove_folder(1), Err(message::WORKING));
+            state.checked.store(12_345, Relaxed);
+            let status = state.status();
+            assert!(status.busy && status.can_cancel);
+            assert_eq!(status.progress, message::SCANNING);
+            assert!(status.count.unwrap().contains("12,345"));
+        });
+        assert_eq!(told(&state), Some(message::scan_done(false)));
+    }
+
+    #[test]
+    fn cancelled_scan_changes_nothing() {
+        let data = Data::new();
+        let state = data.start();
+        add(&state, &data.files("문서", &["a.txt"])).unwrap();
+        let (before, report) = (rows(&state), state.scan_report());
+        data.files("문서", &["b.txt"]);
+
+        // 훑지 않을 때 누른 취소는 다음 훑기에 남지 않는다. 아래에서 첫 상태로 확인한다.
+        state.cancel_scan();
+        while_scanning(&state, || {
+            assert!(state.status().can_cancel);
+            state.cancel_scan();
+            let status = state.status();
+            assert!(status.scanning && !status.can_cancel);
+            assert_eq!(status.progress, message::CANCELLING);
+        });
+        assert_eq!(told(&state), Some(message::scan_failed(&Error::Cancelled)));
+        assert_eq!(rows(&state), before);
+        assert_eq!(state.scan_report(), report);
+
+        // 취소한 다음 훑기는 끝까지 간다.
+        assert_eq!(state.start_scan(), Ok(()));
+        assert_eq!(told(&state), Some(message::scan_done(false)));
+        assert_eq!(names(&state), ["a.txt", "b.txt"]);
+
+        // 폴더를 고르는 동안 온 취소는 이어지는 훑기를 멈추지 않는다.
+        let other = data.files("다른 폴더", &["c.txt"]);
+        let added = state.add_folder(|| {
+            state.cancel_scan();
+            Ok(Some(other))
+        });
+        assert_eq!(added, Ok(()));
+        assert_eq!(told(&state), Some(message::scan_done(false)));
+        assert_eq!(names(&state), ["a.txt", "b.txt", "c.txt"]);
+    }
+
+    /// 확인하지 못한 곳이 하나 있는 상태. 등록한 폴더가 통째로 사라졌다.
+    fn with_unseen(data: &Data) -> (AppState, PathBuf) {
+        let state = data.start();
+        let gone = data.files("사라질 폴더", &["a.txt"]);
+        add(&state, &gone).unwrap();
+        remove_folder_with_files(&gone);
+        state.start_scan().unwrap();
+        assert_eq!(told(&state), Some(message::scan_done(false)));
+        (state, gone)
+    }
+
+    #[test]
+    fn report_survives_reload() {
+        let data = Data::new();
+        let (state, gone) = with_unseen(&data);
+        // 사라진 폴더의 파일은 이전 목록 그대로 둔다.
+        assert_eq!(rows(&state), [("a.txt".into(), 0, String::new(), false)]);
+        for _ in 0..2 {
+            let summary = state.status().report;
+            assert_eq!(summary.unseen, message::unseen(1));
+            assert_eq!(summary.unsure, None);
+            let report = state.scan_report();
+            assert_eq!(report.version, summary.version);
+            assert_eq!(report.unseen.len(), 1);
+            assert_eq!(report.unseen[0].path, gone.to_str().unwrap());
+            let reason = report.unseen[0].reason.as_ref().unwrap();
+            assert!(reason.contains("찾을 수 없습니다"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn removing_a_folder_drops_only_its_unseen_places() {
+        let data = Data::new();
+        let (state, gone) = with_unseen(&data);
+        add(&state, &data.files("문서", &["b.txt"])).unwrap();
+        let unsure = Place {
+            path: gone.join("a.txt").to_str().unwrap().into(),
+            reason: None,
+        };
+        lock(&state.inner).report.unsure.push(unsure.clone());
+        let before = state.scan_report();
+        assert_eq!(before.unseen.len(), 1);
+
+        let [first, second] = &state.status().folders[..] else {
+            panic!("폴더가 둘이어야 한다");
+        };
+        state.remove_folder(second.id).unwrap();
+        assert_eq!(state.scan_report(), before);
+        state.remove_folder(first.id).unwrap();
+        let after = state.scan_report();
+        assert_eq!(after.unseen, []);
+        assert_eq!(after.unsure, [unsure]);
+        assert!(after.version > before.version);
+        assert!(state.status().report.unsure.is_some());
+    }
+
+    /// 다른 프로그램이 DB를 쓰고 있어 실패한 훑기. DB의 손상이 아니라서 막지 않는다.
+    #[test]
+    fn failed_scan_keeps_last_report() {
+        let data = Data::new();
+        let (state, _) = with_unseen(&data);
+        data.files("사라질 폴더", &["b.txt"]);
+        let (before, report) = (rows(&state), state.scan_report());
+        let other = data.open();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        state
+            .with_writer(|conn| conn.busy_timeout(Duration::ZERO))
+            .unwrap();
+        assert_eq!(state.start_scan(), Ok(()));
+        let failed = told(&state).unwrap();
+        assert!(failed.failed, "{failed:?}");
+        assert!(failed.text.contains("다른 프로그램이"), "{failed:?}");
+        assert_eq!(rows(&state), before);
+        assert_eq!(state.scan_report(), report);
+
+        other.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(state.start_scan(), Ok(()));
+        assert_eq!(names(&state), ["a.txt", "b.txt"]);
+        assert_eq!(state.scan_report().unseen, []);
+    }
+
+    /// 켠 뒤에 DB가 손상되면 막고, 손상된 DB에 -wal을 합치지 않는다.
+    #[test]
+    fn damage_found_while_scanning_blocks() {
+        // 오늘 백업한 적이 있을 때와, 백업 사본도 쓸 수 없을 때.
+        for has_backup in [true, false] {
+            let data = Data::new();
+            let state = data.start();
+            add(&state, &data.files("문서", &["a.txt"])).unwrap();
+            state.with_writer(|conn| {
+                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+                    .unwrap()
+            });
+            drop(state);
+            if !has_backup {
+                Data::damage_after_first_page(&data.copy());
+            }
+            let state = data.start();
+            assert_eq!(notice(&state).is_none(), has_backup);
+            // 이 내용은 -wal에만 있다.
+            data.files("문서", &["b.txt"]);
+            state.with_writer(|conn| {
+                conn.execute("INSERT INTO roots (path, active) VALUES ('뺀 폴더', 0)", [])
+                    .unwrap();
+                conn.execute_batch("PRAGMA shrink_memory").unwrap();
+            });
+            Data::damage_after_first_page(&data.db());
+            let wal = data.folder().join("meta.db-wal");
+            let files = || [data.db(), wal.clone(), data.copy()].map(|path| bytes(&path));
+            let before = files();
+            assert!(!before[1].is_empty());
+
+            assert_eq!(state.start_scan(), Ok(()));
+            let shown = problem(&state);
+            let expected = message::open_failed(&Error::DamagedDatabase, has_backup);
+            assert_eq!(shown, expected);
+            assert_eq!(shown.steps.is_empty(), !has_backup);
+            // 사본을 옮기라는 안내가 함께 보이지 않는다.
+            assert_eq!(state.status().notice, None);
+            assert_eq!(state.start_scan(), Err(message::NOT_READY));
+            assert_eq!(state.remove_folder(1), Err(message::NOT_READY));
+            assert_eq!(files(), before);
+            drop(state);
+            assert_eq!(files(), before);
+        }
+    }
+
+    /// 손상되었다고 확인되지 않은 DB 오류는 막되, DB를 옮기라고 하지 않는다.
+    #[test]
+    fn unknown_db_error_blocks_without_moving_the_db() {
+        for break_and_run in [
+            (|state: &AppState, _: &Path| state.start_scan().unwrap()) as fn(&AppState, &Path),
+            |state, other| add(state, other).unwrap(),
+            |state, _| state.remove_folder(1).unwrap(),
+        ] {
+            let data = Data::new();
+            let state = data.start();
+            add(&state, &data.files("문서", &["a.txt"])).unwrap();
+            let other = data.files("다른 폴더", &[]);
+            data.open()
+                .execute_batch("ALTER TABLE roots RENAME TO gone")
+                .unwrap();
+            break_and_run(&state, &other);
+            let shown = problem(&state);
+            assert!(shown.steps.is_empty(), "{shown:?}");
+            let text = shown.body.concat();
+            assert!(text.contains("옮기거나 지우지 마세요"), "{text}");
+            assert!(!shown.title.contains("손상"), "{shown:?}");
+        }
+    }
+
+    #[test]
+    fn jobs_wait_for_the_backup() {
+        let state = AppState::new();
+        assert_eq!(state.start_scan(), Err(message::NOT_READY));
+        state.run(|| {
+            lock(&state.inner).phase = Phase::Ready;
+            assert_eq!(state.start_scan(), Err(message::WORKING));
+            assert_eq!(state.remove_folder(1), Err(message::WORKING));
+            assert_eq!(
+                state.add_folder(|| panic!("선택 창이 열렸다")),
+                Err(message::WORKING)
+            );
+            Ok(())
+        });
+    }
+
+    /// 훑기는 태그와 메모를 지우지 않으므로, 답을 기다리는 백업의 비교를 바꾸지 않는다.
+    #[test]
+    fn scan_does_not_change_the_kept_backup() {
+        for read_only in [false, true] {
+            let data = Data::new();
+            let state = data.start();
+            let folder = data.files("문서", &["a.txt", "b.txt", "c.txt"]);
+            add(&state, &folder).unwrap();
+            let conn = data.open();
+            for id in 1..=3 {
+                set_memo(&conn, id, "", "메모").unwrap();
+            }
+            backup::replace(&conn, &data.copy()).unwrap();
+            for id in 1..=2 {
+                set_memo(&conn, id, "메모", "").unwrap();
+            }
+            drop((conn, state));
+
+            set_read_only(&data.copy(), read_only);
+            let before = data.start();
+            let copy = bytes(&data.copy());
+            data.files("문서", &["d.txt"]);
+            before.start_scan().unwrap();
+            let id = before.status().folders[0].id;
+            before.remove_folder(id).unwrap();
+            add(&before, &folder).unwrap();
+            assert_eq!(names(&before).len(), 4);
+            let after = data.start();
+            // Windows에서는 읽기 전용 파일이 있으면 임시 폴더를 지울 수 없다.
+            set_read_only(&data.copy(), false);
+
+            let (lost, total) = (2, 3);
+            let expected = match read_only {
+                false => Outcome::Kept { lost, total },
+                true => Outcome::KeptUnmarked { lost, total },
+            };
+            assert_eq!(stored(&before), Some(expected));
+            assert_eq!(stored(&after), Some(expected));
+            assert_eq!(bytes(&data.copy()), copy);
+        }
     }
 
     /// 화면이 읽는 이름이 바뀌면 app.js도 함께 고쳐야 한다.
@@ -628,6 +1362,13 @@ mod tests {
                 "phase": "blocked",
                 "busy": false,
                 "progress": "",
+                "count": null,
+                "scanning": false,
+                "canCancel": false,
+                "told": null,
+                "folders": [],
+                "removeDetail": message::REMOVE_DETAIL,
+                "report": { "version": 0, "unseen": null, "unsure": null },
                 "notice": null,
                 "problem": {
                     "title": message::crashed().title,
@@ -637,5 +1378,22 @@ mod tests {
                 },
             })
         );
+
+        let data = Data::new();
+        let (state, gone) = with_unseen(&data);
+        let status = serde_json::to_value(state.status()).unwrap();
+        assert_eq!(
+            status["folders"],
+            serde_json::json!([{ "id": 1, "path": gone }])
+        );
+        assert_eq!(
+            status["told"],
+            serde_json::json!({ "text": "훑기를 마쳤습니다.", "path": null, "failed": false })
+        );
+        let report = serde_json::to_value(state.scan_report()).unwrap();
+        assert_eq!(report["version"], status["report"]["version"]);
+        assert_eq!(report["unseen"][0]["path"], serde_json::json!(gone));
+        assert!(report["unseen"][0]["reason"].is_string());
+        assert_eq!(report["unsure"], serde_json::json!([]));
     }
 }
