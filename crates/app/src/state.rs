@@ -5,7 +5,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
-        Mutex, MutexGuard, PoisonError,
+        Mutex, MutexGuard, PoisonError, TryLockError,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
 };
@@ -17,10 +17,17 @@ use file_tidy_core::{
     platform::FileIds,
     roots::{self, Root},
     scan::{self, Report},
+    search::{self, FileRow},
 };
 use serde::Serialize;
 
 use crate::message::{self, Message, NOT_CONTENT, Told};
+
+/// 화면에 한 번에 더 보이는 파일의 수와, 모두 합쳐 보이는 수의 한도.
+const PAGE: usize = 100;
+const MAX_FILES: usize = 1_000;
+/// 검색어의 한도. 화면의 `maxlength`처럼 UTF-16으로 센다.
+const MAX_QUERY: usize = 200;
 
 /// 한 번에 하나만 하는 작업.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,6 +65,8 @@ struct Inner {
     copy: PathBuf,
     /// 등록한 폴더. 화면이 물을 때마다 DB를 읽지 않도록 바꿀 때마다 새로 담는다.
     folders: Vec<Root>,
+    /// 검색 결과가 달라질 수 있을 때마다 늘어난다. 화면은 이것이 바뀌면 다시 찾는다.
+    list_version: u64,
     /// 마지막 작업의 결과.
     told: Option<Told>,
     /// 마지막으로 마친 훑기의 결과. 취소하거나 실패한 훑기는 바꾸지 않는다.
@@ -84,7 +93,7 @@ pub struct AppState {
     /// 지금 하는 훑기를 멈추라는 표시와, 그 훑기가 지금까지 확인한 수.
     cancel: AtomicBool,
     checked: AtomicU64,
-    /// 작업이 쓰는 연결. 작업하는 동안 잠겨 있다.
+    /// 작업이 쓰는 연결. 작업하는 동안 잠겨 있으므로 작업이 아닌 것은 기다리지 않는다.
     writer: Mutex<Option<Connection>>,
     /// 작업하는 동안에도 읽을 수 있는 연결.
     reader: Mutex<Option<Connection>>,
@@ -104,6 +113,7 @@ pub struct Status {
     can_cancel: bool,
     told: Option<Told>,
     folders: Vec<Folder>,
+    list_version: u64,
     remove_detail: &'static str,
     report: ReportSummary,
     notice: Option<Message>,
@@ -124,6 +134,34 @@ struct ReportSummary {
     unsure: Option<String>,
 }
 
+/// 검색 결과.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Found {
+    files: Vec<FoundFile>,
+    /// 찾은 수나, 찾지 못했다는 문장.
+    summary: String,
+    /// 검색어를 고치라는 도움말.
+    hint: Option<&'static str>,
+    /// [더 보기] 단추의 이름. 더 보일 것이 없으면 없다.
+    more: Option<String>,
+    /// 한도 때문에 다 보이지 못했다는 안내.
+    capped: Option<&'static str>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FoundFile {
+    id: i64,
+    name: String,
+    folder: String,
+    size: String,
+    /// 유닉스 시각(밀리초). 이 PC의 시간대는 화면이 안다.
+    modified_ms: i64,
+    /// 마지막으로 훑을 때 없던 파일이라는 표시.
+    missing: Option<&'static str>,
+}
+
 impl AppState {
     pub fn new() -> Self {
         Self {
@@ -133,6 +171,7 @@ impl AppState {
                 backup: None,
                 copy: PathBuf::new(),
                 folders: Vec::new(),
+                list_version: 0,
                 told: None,
                 report: ScanReport::default(),
             }),
@@ -182,6 +221,7 @@ impl AppState {
             can_cancel: scanning && !cancelled,
             told: inner.told.clone(),
             folders: inner.folders.iter().map(folder).collect(),
+            list_version: inner.list_version,
             remove_detail: message::REMOVE_DETAIL,
             report: ReportSummary {
                 version: inner.report.version,
@@ -197,21 +237,80 @@ impl AppState {
         lock(&self.inner).report.clone()
     }
 
+    /// 등록한 폴더의 파일을 찾는다. 검색어가 비었으면 모든 파일이 맞는다. 작업하는 동안에도
+    /// 기다리지 않는다.
+    pub fn search(&self, query: &str, limit: usize) -> Result<Found, String> {
+        if query.encode_utf16().count() > MAX_QUERY {
+            return Err(message::QUERY_TOO_LONG.into());
+        }
+        let limit = limit.clamp(1, MAX_FILES);
+        let found = self.read(
+            |conn| search::search(conn, query, &[], limit),
+            message::search_failed,
+        )?;
+        let (total, shown) = (found.total, found.files.len());
+        let next = (total - shown).min(PAGE).min(MAX_FILES - shown);
+        let summary = match total {
+            0 => {
+                let job = lock(&self.inner).job;
+                let scanning = matches!(job, Some(Job::AddFolder | Job::Scan));
+                message::none_found(query, scanning)
+            }
+            _ => message::found(total, shown),
+        };
+        Ok(Found {
+            files: found.files.into_iter().map(FoundFile::from).collect(),
+            summary,
+            hint: query.contains('/').then_some(message::SLASH),
+            more: (next > 0).then(|| message::more(next)),
+            capped: (total > shown && next == 0).then_some(message::CAPPED),
+        })
+    }
+
+    /// 화면이 준 번호로 파일의 경로를 찾는다. 등록한 폴더의 파일만 찾는다.
+    pub fn file_path(&self, id: i64) -> Result<String, String> {
+        let file = self.read(|conn| search::file(conn, id), message::lookup_failed)?;
+        Ok(file.path)
+    }
+
+    /// 작업과 상관없이 DB를 읽는다. DB를 믿을 수 없는 오류가 나면 막는다.
+    fn read<T>(
+        &self,
+        work: impl FnOnce(&Connection) -> file_tidy_core::Result<T>,
+        told: fn(&Error) -> Told,
+    ) -> Result<T, String> {
+        if !matches!(lock(&self.inner).phase, Phase::Ready) {
+            return Err(message::NOT_READY.into());
+        }
+        let result = {
+            let reader = lock(&self.reader);
+            // 기다리는 사이에 막혔을 수 있다.
+            work(reader.as_ref().ok_or(message::NOT_READY)?)
+        };
+        result.map_err(|e| match self.failure(&e, told) {
+            Failure::Told(told) => told.text,
+            Failure::Blocked(problem) => {
+                self.stop(problem);
+                message::NOT_READY.into()
+            }
+        })
+    }
+
     /// `pick`으로 고른 폴더를 등록하고 이어서 훑는다. 고르지 않으면 아무것도 바꾸지 않는다.
     pub fn add_folder(
         &self,
         pick: impl FnOnce() -> io::Result<Option<PathBuf>>,
     ) -> Result<(), &'static str> {
         self.work(Job::AddFolder, || {
-            let failed = |e: Error| self.failure(&e, message::add_failed);
-            let Some(folder) = pick().map_err(|e| failed(e.into()))? else {
+            let picked = pick().map_err(|e| Failure::Told(message::pick_failed(&e)))?;
+            let Some(folder) = picked else {
                 return Ok(None);
             };
-            self.with_writer(|conn| {
-                roots::add(conn, &folder)?;
-                self.reload_folders(conn)
-            })
-            .map_err(failed)?;
+            self.with_writer(|conn| roots::add(conn, &folder))
+                .map_err(|e| self.failure(&e, message::add_failed))?;
+            lock(&self.inner).list_version += 1;
+            self.reload_folders()
+                .map_err(|e| self.failure(&e, message::reload_failed))?;
             lock(&self.inner).job = Some(Job::Scan);
             self.scan()
         })
@@ -224,14 +323,14 @@ impl AppState {
                 let inner = lock(&self.inner);
                 inner.folders.iter().find(|root| root.id == id).cloned()
             };
-            self.with_writer(|conn| {
-                roots::remove(conn, id)?;
-                self.reload_folders(conn)
-            })
-            .map_err(|e| self.failure(&e, message::remove_failed))?;
+            self.with_writer(|conn| roots::remove(conn, id))
+                .map_err(|e| self.failure(&e, message::remove_failed))?;
+            lock(&self.inner).list_version += 1;
             if let Some(root) = removed {
                 self.forget_unseen(&root);
             }
+            self.reload_folders()
+                .map_err(|e| self.failure(&e, message::reload_failed))?;
             Ok(Some(message::folder_removed()))
         })
     }
@@ -264,6 +363,7 @@ impl AppState {
             .with_writer(|conn| scan::rescan(conn, FileIds::default(), cancelled))
             .map_err(|e| self.failure(&e, message::scan_failed))?;
         let mut inner = lock(&self.inner);
+        inner.list_version += 1;
         inner.report = ScanReport::new(report, inner.report.version + 1);
         Ok(Some(message::scan_done(self.cancel.load(Relaxed))))
     }
@@ -283,15 +383,30 @@ impl AppState {
         }
     }
 
-    fn reload_folders(&self, conn: &Connection) -> file_tidy_core::Result<()> {
-        let folders = roots::list(conn)?;
+    fn reload_folders(&self) -> file_tidy_core::Result<()> {
+        let folders = match lock(&self.reader).as_ref() {
+            Some(conn) => roots::list(conn)?,
+            None => return Err(Error::Cancelled),
+        };
         lock(&self.inner).folders = folders;
         Ok(())
     }
 
-    fn with_writer<T>(&self, work: impl FnOnce(&mut Connection) -> T) -> T {
+    /// 작업하는 사이에 검색이 DB의 손상을 찾아 막았으면 더 쓰지 않고 `Cancelled`를 낸다.
+    /// 그때는 화면이 전체 화면 안내만 보이므로 작업의 결과는 보이지 않는다.
+    fn with_writer<T>(
+        &self,
+        work: impl FnOnce(&mut Connection) -> file_tidy_core::Result<T>,
+    ) -> file_tidy_core::Result<T> {
         let mut writer = lock(&self.writer);
-        work(writer.as_mut().expect("Ready면 연결이 있다"))
+        match writer.as_mut() {
+            Some(conn) if !self.is_blocked() => work(conn),
+            _ => Err(Error::Cancelled),
+        }
+    }
+
+    fn is_blocked(&self) -> bool {
+        matches!(lock(&self.inner).phase, Phase::Blocked(_))
     }
 
     /// DB의 손상일 수 있는 오류면 막고, 나머지는 `told`의 문구로 알린다.
@@ -312,9 +427,11 @@ impl AppState {
         self.run(|| self.open_and_back_up(folder));
     }
 
-    /// DB를 쓰지 못하게 하고 전체 화면 안내를 보인다.
+    /// DB를 쓰지 못하게 하고 전체 화면 안내를 보인다. 훑는 중이면 훑기도 멈추게 한다.
     pub fn block(&self, problem: Message) {
-        lock(&self.inner).phase = Phase::Blocked(problem);
+        let mut inner = lock(&self.inner);
+        inner.phase = Phase::Blocked(problem);
+        self.cancel.store(true, Relaxed);
     }
 
     /// 시작하는 작업을 하고, 실패하거나 패닉하면 막는다.
@@ -347,13 +464,19 @@ impl AppState {
         Ok(())
     }
 
-    /// 두 연결을 더 쓰지 않고 막는다.
+    /// 두 연결을 더 쓰지 않고 막는다. 작업하는 중에 검색이 불러도 작업을 기다리지 않는다.
     fn stop(&self, problem: Message) {
+        // 먼저 막아야, 아래에서 비켜 간 작업이 끝날 때 막힌 것을 알고 연결을 버린다.
+        self.block(problem);
         // 연결을 닫으면 SQLite가 -wal을 손상된 DB에 합칠 수 있어 일부러 닫지 않는다.
         // 앱이 끝나면 운영체제가 파일을 놓는다.
         mem::forget(lock(&self.reader).take());
-        mem::forget(lock(&self.writer).take());
-        self.block(problem);
+        match self.writer.try_lock() {
+            Ok(mut writer) => mem::forget(writer.take()),
+            Err(TryLockError::Poisoned(e)) => mem::forget(e.into_inner().take()),
+            // 작업이 쓰고 있다. `JobGuard`가 버린다.
+            Err(TryLockError::WouldBlock) => {}
+        }
     }
 
     /// 다른 작업이 없으면 등록한다. 가드를 버리면 풀린다. 시작이 아닌 작업은 DB를 연
@@ -383,11 +506,10 @@ impl AppState {
         let writer = writer.insert(db::open(&path).map_err(failed)?);
         *lock(&self.reader) = Some(db::open(&path).map_err(failed)?);
         lock(&self.inner).copy.clone_from(&copy);
-        self.reload_folders(writer)
-            .map_err(|e| match can_go_on(&e) {
-                true => failed(e),
-                false => message::check_failed(&e, has_backup(&copy)),
-            })?;
+        self.reload_folders().map_err(|e| match can_go_on(&e) {
+            true => failed(e),
+            false => message::check_failed(&e, has_backup(&copy)),
+        })?;
         lock(&self.inner).phase = Phase::Ready;
 
         let backup = match backup::daily(writer, &copy) {
@@ -418,10 +540,36 @@ impl ScanReport {
     }
 }
 
+impl From<FileRow> for FoundFile {
+    fn from(file: FileRow) -> Self {
+        Self {
+            id: file.id,
+            folder: folder_of(&file.path, &file.name).into(),
+            size: message::size(file.size),
+            modified_ms: file.modified_ms,
+            missing: file.missing.then_some(message::FILE_GONE),
+            name: file.name,
+        }
+    }
+}
+
+/// 파일이 있는 폴더의 경로. `C:\`처럼 드라이브만 남으면 끝의 구분자를 떼지 않는다.
+fn folder_of<'a>(path: &'a str, name: &str) -> &'a str {
+    let folder = path.strip_suffix(name).unwrap_or(path);
+    match folder.strip_suffix(['\\', '/']) {
+        Some(rest) if !rest.is_empty() && !rest.ends_with(':') => rest,
+        _ => folder,
+    }
+}
+
 struct JobGuard<'a>(&'a AppState);
 
 impl Drop for JobGuard<'_> {
     fn drop(&mut self) {
+        // 작업하는 동안 막혔으면 `stop`이 비켜 간 연결을 닫지 않고 버린다.
+        if self.0.is_blocked() {
+            mem::forget(lock(&self.0.writer).take());
+        }
         lock(&self.0.inner).job = None;
     }
 }
@@ -450,7 +598,11 @@ fn can_go_on(error: &Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::{thread, time::Duration};
+    use std::{
+        sync::{Arc, mpsc},
+        thread,
+        time::{Duration, Instant},
+    };
 
     use file_tidy_core::annotate::{add_tag, set_memo};
     use tempfile::TempDir;
@@ -607,6 +759,32 @@ mod tests {
 
     fn names(state: &AppState) -> Vec<String> {
         rows(state).into_iter().map(|row| row.0).collect()
+    }
+
+    /// 다른 스레드가 할 일을 기다리는 한도. 되지 않을 때만 여기까지 기다린다.
+    const LIMIT: Duration = Duration::from_secs(20);
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < LIMIT, "기다려도 되지 않았다: {what}");
+            thread::yield_now();
+        }
+    }
+
+    /// `call`이 막히면 테스트가 멈추지 않고 실패하게 다른 스레드에서 부른다.
+    fn in_time<T: Send + 'static>(
+        state: &Arc<AppState>,
+        call: impl FnOnce(&AppState) -> T + Send + 'static,
+    ) -> T {
+        let (state, (send, receive)) = (Arc::clone(state), mpsc::channel());
+        thread::spawn(move || send.send(call(&state)));
+        receive.recv_timeout(LIMIT).expect("끝나지 않았다")
+    }
+
+    fn found_names(state: &AppState, query: &str) -> Vec<String> {
+        let found = state.search(query, MAX_FILES).unwrap();
+        found.files.into_iter().map(|file| file.name).collect()
     }
 
     /// 훑기를 등록만 하고 첫 항목을 확인하기 전에 멈춰 둔 채 `during`을 한다.
@@ -1059,7 +1237,83 @@ mod tests {
         let unsupported = || Err(io::ErrorKind::Unsupported.into());
         assert_eq!(state.add_folder(unsupported), Ok(()));
         assert!(told(&state).unwrap().text.contains("Windows에서만"));
+        let broken = || Err(io::Error::other("선택 창이 고장 났다"));
+        assert_eq!(state.add_folder(broken), Ok(()));
+        assert_eq!(
+            told(&state),
+            Some(message::pick_failed(&io::Error::other("")))
+        );
         assert!(folder_paths(&state).is_empty());
+    }
+
+    /// 폴더를 추가한 뒤 이어지는 훑기도 진행이 보이고 취소된다.
+    #[test]
+    fn scan_after_adding_shows_progress_and_is_cancelled() {
+        let data = Data::new();
+        let state = Arc::new(data.start());
+        let folder = data.files("문서", &["a.txt"]);
+        // 등록한 뒤 목록을 다시 읽을 때 멈춰 둔다.
+        let reader = lock(&state.reader);
+        let (send, added) = mpsc::channel();
+        let adding = Arc::clone(&state);
+        thread::spawn(move || send.send(add(&adding, &folder)));
+        let db = data.open();
+        wait_until("폴더 등록", || roots::list(&db).unwrap().len() == 1);
+        // 이제 훑기를 시작하지 못하게 하고 목록을 읽게 둔다.
+        let writer = lock(&state.writer);
+        assert_eq!(state.status().progress, message::ADDING);
+        assert!(!state.status().can_cancel);
+        drop(reader);
+        wait_until("훑기 시작", || state.status().scanning);
+        let status = state.status();
+        assert!(status.busy && status.can_cancel);
+        assert_eq!(status.progress, message::SCANNING);
+        assert_eq!(status.count, Some(message::scan_count(0)));
+        assert_eq!(folder_paths(&state).len(), 1);
+        state.cancel_scan();
+        assert_eq!(state.status().progress, message::CANCELLING);
+        drop(writer);
+
+        assert_eq!(added.recv_timeout(LIMIT), Ok(Ok(())));
+        assert_eq!(told(&state), Some(message::scan_failed(&Error::Cancelled)));
+        assert_eq!(folder_paths(&state).len(), 1);
+        assert_eq!(names(&state), [""; 0]);
+    }
+
+    /// DB에 반영한 뒤에 목록만 읽지 못하면 추가하거나 빼지 못했다고 하지 않는다.
+    #[test]
+    fn unread_folder_list_is_not_called_a_failed_change() {
+        let data = Data::new();
+        let state = data.start();
+        // 다른 프로그램이 잠근 DB. 읽을 때 손상이 아닌 오류가 난다.
+        let path = data.0.path().join("잠긴.db");
+        let owner = Connection::open(&path).unwrap();
+        owner
+            .execute_batch("CREATE TABLE t (a); BEGIN EXCLUSIVE")
+            .unwrap();
+        let locked = Connection::open(&path).unwrap();
+        locked.busy_timeout(Duration::ZERO).unwrap();
+        let folder = data.files("문서", &["a.txt"]);
+
+        let reader = lock(&state.reader).replace(locked);
+        for change in [
+            (|state: &AppState, folder: &Path| add(state, folder)) as fn(&AppState, &Path) -> _,
+            |state, _| state.remove_folder(1),
+        ] {
+            let before = state.status().list_version;
+            assert_eq!(change(&state, &folder), Ok(()));
+            let told = told(&state).unwrap();
+            assert!(told.failed, "{told:?}");
+            assert!(told.text.contains("목록은 바꿨지만"), "{told:?}");
+            assert!(state.status().list_version > before);
+        }
+        // 추가와 빼기는 모두 DB에 반영되었다.
+        *lock(&state.reader) = reader;
+        let active: i64 = data
+            .open()
+            .query_row("SELECT active FROM roots", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(active, 0);
     }
 
     #[test]
@@ -1088,13 +1342,16 @@ mod tests {
     #[test]
     fn second_scan_is_refused() {
         let data = Data::new();
-        let state = data.start();
+        let state = Arc::new(data.start());
         let folder = data.files("문서", &["a.txt"]);
         add(&state, &folder).unwrap();
         while_scanning(&state, || {
-            assert_eq!(state.start_scan(), Err(message::WORKING));
-            assert_eq!(add(&state, &folder), Err(message::WORKING));
-            assert_eq!(state.remove_folder(1), Err(message::WORKING));
+            // 거부하지 않으면 훑기가 쓰는 연결을 기다린다.
+            assert_eq!(in_time(&state, |s| s.start_scan()), Err(message::WORKING));
+            let add_again = move |state: &AppState| add(state, &folder);
+            assert_eq!(in_time(&state, add_again), Err(message::WORKING));
+            let removed = in_time(&state, |s| s.remove_folder(1));
+            assert_eq!(removed, Err(message::WORKING));
             state.checked.store(12_345, Relaxed);
             let status = state.status();
             assert!(status.busy && status.can_cancel);
@@ -1102,6 +1359,378 @@ mod tests {
             assert!(status.count.unwrap().contains("12,345"));
         });
         assert_eq!(told(&state), Some(message::scan_done(false)));
+    }
+
+    /// 새 작업을 시작하면 이전 작업의 결과와 확인한 수가 남아 있지 않다.
+    #[test]
+    fn new_job_starts_without_old_results() {
+        let data = Data::new();
+        let state = data.start();
+        add(&state, &data.files("문서", &["a.txt"])).unwrap();
+        assert_eq!(told(&state), Some(message::scan_done(false)));
+        assert_ne!(state.checked.load(Relaxed), 0);
+        while_scanning(&state, || {
+            let status = state.status();
+            assert_eq!(status.told, None);
+            assert_eq!(status.count, Some(message::scan_count(0)));
+        });
+        // 화면은 버전이 바뀌어야 새 결과를 그리고 목록을 다시 찾는다.
+        let versions = || (state.status().report.version, state.status().list_version);
+        let before = versions();
+        state.start_scan().unwrap();
+        let after = versions();
+        assert!(after.0 > before.0 && after.1 > before.1);
+    }
+
+    /// 다 훑고 목록에 반영하는 동안 누른 취소는 듣지 않고, 그렇게 알린다.
+    #[test]
+    fn late_cancel_is_explained() {
+        let data = Data::new();
+        let state = data.start();
+        add(&state, &data.files("문서", &["a.txt"])).unwrap();
+        data.files("문서", &["b.txt"]);
+        // 다른 연결이 쓰는 중이면 훑기는 반영하기 직전에 이 함수를 부르며 기다린다.
+        let other = data.open();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (send, waiting) = mpsc::channel();
+        state
+            .with_writer(|conn| {
+                Ok(conn.busy_handler(Some(move |_| {
+                    let _ = send.send(());
+                    thread::yield_now();
+                    true
+                }))?)
+            })
+            .unwrap();
+        thread::scope(|scope| {
+            let scan = scope.spawn(|| state.start_scan());
+            let applying = waiting.recv_timeout(LIMIT);
+            state.cancel_scan();
+            let cancelling = state.status().progress;
+            other.execute_batch("ROLLBACK").unwrap();
+            assert_eq!(scan.join().unwrap(), Ok(()));
+            assert_eq!((applying, cancelling), (Ok(()), message::CANCELLING));
+        });
+        assert_eq!(told(&state), Some(message::scan_done(true)));
+        assert_ne!(message::scan_done(true), message::scan_done(false));
+        assert_eq!(names(&state), ["a.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn search_finds_what_the_scan_listed() {
+        let data = Data::new();
+        let state = data.start();
+        // 폴더가 없어도 오류가 아니다.
+        assert_eq!(state.search("", PAGE).unwrap().files, []);
+
+        let folder = data.files("문서", &["계약서 2026.txt", "b.txt"]);
+        data.files("문서/안쪽", &["&lt;b&gt;.txt"]);
+        add(&state, &folder).unwrap();
+        assert_eq!(
+            found_names(&state, " "),
+            ["&lt;b&gt;.txt", "b.txt", "계약서 2026.txt"]
+        );
+        assert_eq!(found_names(&state, "2026 계약"), ["계약서 2026.txt"]);
+
+        let found = state.search("안쪽", PAGE).unwrap();
+        assert_eq!(found.summary, message::found(1, 1));
+        assert_eq!((found.hint, found.more, found.capped), (None, None, None));
+        let [file] = &found.files[..] else {
+            panic!("{:?}", found.files);
+        };
+        assert_eq!(file.folder, folder.join("안쪽").to_str().unwrap());
+        assert_eq!(file.size, message::size(0));
+        assert_eq!(file.missing, None);
+        let path = folder.join("안쪽").join("&lt;b&gt;.txt");
+        assert_eq!(
+            state.file_path(file.id).as_deref(),
+            Ok(path.to_str().unwrap())
+        );
+
+        let none = state.search("없는/것", PAGE).unwrap();
+        assert_eq!(none.summary, message::none_found("없는/것", false));
+        assert_eq!(none.hint, Some(message::SLASH));
+
+        // 뺀 폴더의 파일은 찾거나 열 수 없다.
+        let id = file.id;
+        state.remove_folder(1).unwrap();
+        assert_eq!(found_names(&state, ""), [""; 0]);
+        for id in [id, 99] {
+            assert_eq!(state.file_path(id), Err(message::LIST_CHANGED.into()));
+        }
+    }
+
+    #[test]
+    fn missing_file_is_marked() {
+        let data = Data::new();
+        let state = data.start();
+        add(&state, &data.files("문서", &["a.txt", "b.txt"])).unwrap();
+        data.open()
+            .execute("UPDATE files SET missing = 1 WHERE name = 'a.txt'", [])
+            .unwrap();
+        let files = state.search("", PAGE).unwrap().files;
+        let marks: Vec<_> = files.iter().map(|f| (f.name.as_str(), f.missing)).collect();
+        assert_eq!(
+            marks,
+            [("b.txt", None), ("a.txt", Some(message::FILE_GONE))]
+        );
+    }
+
+    #[test]
+    fn limit_is_clamped() {
+        let data = Data::new();
+        let state = data.start();
+        add(&state, &data.files("문서", &[])).unwrap();
+        let conn = data.open();
+        let put_files = |ids: std::ops::RangeInclusive<usize>| {
+            conn.execute_batch(&format!(
+                "WITH RECURSIVE n(i) AS (SELECT {} UNION ALL SELECT i + 1 FROM n WHERE i < {})
+                 INSERT INTO files (root_id, path, name, name_key, path_key, size, modified_ms)
+                 SELECT 1, i, i, i, i, 1, 1 FROM n",
+                ids.start(),
+                ids.end()
+            ))
+            .unwrap();
+        };
+        put_files(1..=1_000);
+        let shown = |limit| {
+            let found = state.search("", limit).unwrap();
+            (found.files.len(), found.more, found.capped)
+        };
+        let more = |count| Some(message::more(count));
+        assert_eq!(shown(0), (1, more(100), None));
+        assert_eq!(shown(100), (100, more(100), None));
+        assert_eq!(shown(950), (950, more(50), None));
+        assert_eq!(shown(usize::MAX), (1_000, None, None));
+        // 하나만 넘어도 한도 때문에 보이지 않는 것이 있다고 알린다.
+        put_files(1_001..=1_001);
+        assert_eq!(shown(usize::MAX), (1_000, None, Some(message::CAPPED)));
+        assert_eq!(shown(1_001), (1_000, None, Some(message::CAPPED)));
+        assert_eq!(
+            state.search("", 1_000).unwrap().summary,
+            message::found(1_001, 1_000)
+        );
+        assert!(message::CAPPED.starts_with("1,000개"));
+    }
+
+    #[test]
+    fn long_query_is_refused() {
+        let data = Data::new();
+        let state = data.start();
+        // 이 이모지는 UTF-16으로 두 자다.
+        for (query, fits) in [
+            ("가".repeat(MAX_QUERY), true),
+            ("가".repeat(MAX_QUERY + 1), false),
+            ("😀".repeat(MAX_QUERY / 2), true),
+            ("😀".repeat(MAX_QUERY / 2) + "a", false),
+        ] {
+            match state.search(&query, PAGE) {
+                Ok(_) => assert!(fits, "{query}"),
+                Err(text) => assert!(!fits && text == message::QUERY_TOO_LONG, "{text}"),
+            }
+        }
+        assert!(message::QUERY_TOO_LONG.contains("200자"));
+    }
+
+    /// 항목을 확인하던 훑기를 멈춰 둔 채 `during`을 한다. 훑기는 `writer`를 쥐고 있다.
+    fn in_the_middle_of_a_scan(state: &AppState, during: impl FnOnce()) {
+        let (reached, middle) = mpsc::channel();
+        let (go_on, wait) = mpsc::channel::<()>();
+        thread::scope(|scope| {
+            let scan = scope.spawn(move || {
+                state.work(Job::Scan, || {
+                    let mut stops = Some((reached, wait));
+                    let cancelled = || {
+                        if let Some((reached, wait)) = stops.take() {
+                            let _ = reached.send(());
+                            // `go_on`을 버리면 이어 간다.
+                            let _ = wait.recv();
+                        }
+                        state.cancel.load(Relaxed)
+                    };
+                    state
+                        .with_writer(|conn| scan::rescan(conn, FileIds::default(), cancelled))
+                        .map_err(|e| state.failure(&e, message::scan_failed))?;
+                    Ok(Some(message::scan_done(false)))
+                })
+            });
+            let in_middle = middle.recv_timeout(LIMIT);
+            let result = catch_unwind(AssertUnwindSafe(during));
+            drop(go_on);
+            assert_eq!(scan.join().unwrap(), Ok(()));
+            assert_eq!(in_middle, Ok(()));
+            result.unwrap();
+        });
+    }
+
+    #[test]
+    fn search_works_while_a_scan_is_running() {
+        let data = Data::new();
+        let state = Arc::new(data.start());
+        add(&state, &data.files("문서", &["a.txt"])).unwrap();
+        data.files("문서", &["b.txt"]);
+        in_the_middle_of_a_scan(&state, || {
+            assert!(state.writer.try_lock().is_err());
+            assert_eq!(in_time(&state, |s| found_names(s, "txt")), ["a.txt"]);
+            assert!(in_time(&state, |s| s.file_path(1)).is_ok());
+            let empty = in_time(&state, |s| s.search("", PAGE));
+            assert_eq!(empty.unwrap().files.len(), 1);
+            // 이 검색이 막히지 않아야 훑는 동안의 안내가 맞다.
+            assert!(message::SCANNING.contains("검색할 수 있습니다"));
+        });
+        assert_eq!(told(&state), Some(message::scan_done(false)));
+        assert_eq!(found_names(&state, "txt"), ["a.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn empty_list_during_a_scan_says_to_wait() {
+        let data = Data::new();
+        let state = Arc::new(data.start());
+        add(&state, &data.files("문서", &[])).unwrap();
+        let summary = || in_time(&state, |s| s.search("", PAGE).unwrap().summary);
+        assert_eq!(summary(), message::none_found("", false));
+        while_scanning(&state, || {
+            assert_eq!(summary(), message::none_found("", true));
+        });
+    }
+
+    /// 파일 하나가 든 폴더를 훑은 뒤 다시 켜서, -wal에만 있는 내용을 두고 DB를 망가뜨린
+    /// 상태. 망가뜨린 뒤의 DB, -wal, 사본의 내용도 돌려준다.
+    fn damaged_while_running(data: &Data) -> (Arc<AppState>, [Vec<u8>; 3]) {
+        let state = data.start();
+        add(&state, &data.files("문서", &["a.txt"])).unwrap();
+        state
+            .with_writer(|conn| Ok(conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?))
+            .unwrap();
+        drop(state);
+        let state = data.start();
+        state
+            .with_writer(|conn| {
+                conn.execute("INSERT INTO roots (path, active) VALUES ('뺀 폴더', 0)", [])?;
+                Ok(())
+            })
+            .unwrap();
+        Data::damage_after_first_page(&data.db());
+        let files = files_of(data);
+        assert!(!files[1].is_empty());
+        (Arc::new(state), files)
+    }
+
+    fn files_of(data: &Data) -> [Vec<u8>; 3] {
+        let wal = data.folder().join("meta.db-wal");
+        [data.db(), wal, data.copy()].map(|path| bytes(&path))
+    }
+
+    #[test]
+    fn damage_found_by_a_search_blocks() {
+        for read in [
+            (|state: &AppState| state.search("a", PAGE).map(drop)) as fn(&AppState) -> _,
+            |state| state.file_path(1).map(drop),
+        ] {
+            let data = Data::new();
+            let (state, before) = damaged_while_running(&data);
+            assert_eq!(read(&state), Err(message::NOT_READY.into()));
+            let expected = message::open_failed(&Error::DamagedDatabase, true);
+            assert_eq!(problem(&state), expected);
+            assert!(!state.status().busy);
+            assert_eq!(read(&state), Err(message::NOT_READY.into()));
+            assert_eq!(state.start_scan(), Err(message::NOT_READY));
+            assert!(lock(&state.reader).is_none() && lock(&state.writer).is_none());
+            drop(state);
+            // 연결을 닫지 않아 손상된 DB에 -wal이 합쳐지지 않는다.
+            assert_eq!(files_of(&data), before);
+        }
+    }
+
+    /// 훑는 중에 검색이 손상을 찾으면 훑기를 기다리지 않고 막고, 훑기는 반영하지 않고
+    /// 끝난다.
+    #[test]
+    fn damage_found_by_a_search_stops_the_scan() {
+        // 항목을 확인하는 중일 때와, 연결을 얻기 전일 때.
+        for pause in
+            [in_the_middle_of_a_scan, while_scanning] as [fn(&AppState, Box<dyn FnOnce()>); 2]
+        {
+            let data = Data::new();
+            let (state, before) = damaged_while_running(&data);
+            let searching = Arc::clone(&state);
+            pause(
+                &state,
+                Box::new(move || {
+                    let found = in_time(&searching, |s| s.search("a", PAGE).map(drop));
+                    assert_eq!(found, Err(message::NOT_READY.into()));
+                    let status = in_time(&searching, |s| s.status());
+                    assert_eq!((status.phase, status.busy), ("blocked", true));
+                    assert!(status.problem.is_some());
+                }),
+            );
+            let expected = message::open_failed(&Error::DamagedDatabase, true);
+            assert_eq!(problem(&state), expected);
+            assert!(!state.status().busy);
+            assert!(lock(&state.reader).is_none() && lock(&state.writer).is_none());
+            drop(state);
+            assert_eq!(files_of(&data), before);
+        }
+    }
+
+    /// 백업하는 중에 검색이 막아도 백업이 끝날 때 연결을 닫지 않는다.
+    #[test]
+    fn block_during_the_backup_drops_the_writer() {
+        let data = Data::new();
+        let state = Arc::new(AppState::new());
+        // `run`은 패닉도 잡으므로 안에서 본 것을 밖에서 확인한다.
+        let mut seen = None;
+        state.run(|| {
+            state.open_and_back_up(&data.folder())?;
+            let writer = lock(&state.writer);
+            in_time(&state, |s| s.stop(message::crashed()));
+            let kept = writer.is_some();
+            drop(writer);
+            // 연결이 아직 남아 있어도 막힌 뒤에는 쓰지 않는다.
+            let used = state.with_writer(|_| Ok(()));
+            seen = Some((kept, matches!(used, Err(Error::Cancelled))));
+            Ok(())
+        });
+        assert_eq!(seen, Some((true, true)));
+        assert_eq!(problem(&state), message::crashed());
+        assert!(lock(&state.writer).is_none());
+    }
+
+    /// 막힌 뒤에는 훑던 것도 DB에 반영하지 않는다.
+    #[test]
+    fn blocked_scan_writes_nothing() {
+        let data = Data::new();
+        let state = Arc::new(data.start());
+        add(&state, &data.files("문서", &["a.txt"])).unwrap();
+        data.files("문서", &["b.txt"]);
+        in_the_middle_of_a_scan(&state, || {
+            in_time(&state, |s| s.stop(message::crashed()));
+        });
+        assert_eq!(problem(&state), message::crashed());
+        let files: i64 = data
+            .open()
+            .query_row("SELECT count(*) FROM files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(files, 1);
+    }
+
+    #[test]
+    fn search_waits_for_the_db() {
+        let state = AppState::new();
+        assert_eq!(state.search("", PAGE), Err(message::NOT_READY.into()));
+        assert_eq!(state.file_path(1), Err(message::NOT_READY.into()));
+    }
+
+    #[test]
+    fn folder_of_windows_paths() {
+        for (path, name, folder) in [
+            (r"C:\문서\a.pdf", "a.pdf", r"C:\문서"),
+            (r"C:\a.pdf", "a.pdf", r"C:\"),
+            (r"\\서버\공유\a.pdf", "a.pdf", r"\\서버\공유"),
+            ("/문서/a.pdf", "a.pdf", "/문서"),
+            ("/a.pdf", "a.pdf", "/"),
+        ] {
+            assert_eq!(folder_of(path, name), folder);
+        }
     }
 
     #[test]
@@ -1207,7 +1836,7 @@ mod tests {
         let other = data.open();
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
         state
-            .with_writer(|conn| conn.busy_timeout(Duration::ZERO))
+            .with_writer(|conn| Ok(conn.busy_timeout(Duration::ZERO)?))
             .unwrap();
         assert_eq!(state.start_scan(), Ok(()));
         let failed = told(&state).unwrap();
@@ -1230,10 +1859,9 @@ mod tests {
             let data = Data::new();
             let state = data.start();
             add(&state, &data.files("문서", &["a.txt"])).unwrap();
-            state.with_writer(|conn| {
-                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
-                    .unwrap()
-            });
+            state
+                .with_writer(|conn| Ok(conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?))
+                .unwrap();
             drop(state);
             if !has_backup {
                 Data::damage_after_first_page(&data.copy());
@@ -1242,11 +1870,12 @@ mod tests {
             assert_eq!(notice(&state).is_none(), has_backup);
             // 이 내용은 -wal에만 있다.
             data.files("문서", &["b.txt"]);
-            state.with_writer(|conn| {
-                conn.execute("INSERT INTO roots (path, active) VALUES ('뺀 폴더', 0)", [])
-                    .unwrap();
-                conn.execute_batch("PRAGMA shrink_memory").unwrap();
-            });
+            state
+                .with_writer(|conn| {
+                    conn.execute("INSERT INTO roots (path, active) VALUES ('뺀 폴더', 0)", [])?;
+                    Ok(conn.execute_batch("PRAGMA shrink_memory")?)
+                })
+                .unwrap();
             Data::damage_after_first_page(&data.db());
             let wal = data.folder().join("meta.db-wal");
             let files = || [data.db(), wal.clone(), data.copy()].map(|path| bytes(&path));
@@ -1306,6 +1935,8 @@ mod tests {
             );
             Ok(())
         });
+        // `run`은 패닉도 잡으므로, 위에서 하나라도 어긋나면 막힌다.
+        assert_eq!(state.status().phase, "ready");
     }
 
     /// 훑기는 태그와 메모를 지우지 않으므로, 답을 기다리는 백업의 비교를 바꾸지 않는다.
@@ -1367,6 +1998,7 @@ mod tests {
                 "canCancel": false,
                 "told": null,
                 "folders": [],
+                "listVersion": 0,
                 "removeDetail": message::REMOVE_DETAIL,
                 "report": { "version": 0, "unseen": null, "unsure": null },
                 "notice": null,
@@ -1395,5 +2027,30 @@ mod tests {
         assert_eq!(report["unseen"][0]["path"], serde_json::json!(gone));
         assert!(report["unseen"][0]["reason"].is_string());
         assert_eq!(report["unsure"], serde_json::json!([]));
+
+        // 이름은 화면이 요소로 만들 때까지 글자 그대로다.
+        lock(&state.reader)
+            .as_ref()
+            .unwrap()
+            .execute("UPDATE files SET name = '<i>.txt', modified_ms = 5", [])
+            .unwrap();
+        let found = serde_json::to_value(state.search("", PAGE).unwrap()).unwrap();
+        assert_eq!(
+            found,
+            serde_json::json!({
+                "files": [{
+                    "id": 1,
+                    "name": "<i>.txt",
+                    "folder": gone.join("a.txt"),
+                    "size": "0바이트",
+                    "modifiedMs": 5,
+                    "missing": null,
+                }],
+                "summary": "파일 1개",
+                "hint": null,
+                "more": null,
+                "capped": null,
+            })
+        );
     }
 }

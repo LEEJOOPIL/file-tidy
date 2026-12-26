@@ -10,6 +10,7 @@ mod commands;
 mod message;
 #[allow(unsafe_code)]
 mod native;
+mod open;
 mod state;
 
 use state::AppState;
@@ -30,6 +31,9 @@ fn main() -> tauri::Result<()> {
             commands::remove_folder,
             commands::start_scan,
             commands::cancel_scan,
+            commands::search,
+            commands::open_file,
+            commands::show_in_folder,
             commands::open_data_folder
         ])
         .setup(|app| {

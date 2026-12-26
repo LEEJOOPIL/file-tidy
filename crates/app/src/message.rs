@@ -1,6 +1,10 @@
-//! 화면에 보이는 문구. 화면 파일에 고정된 제목과 단추 이름 말고는 모두 여기에 둔다.
+//! 화면에 보이는 문구. 화면 파일에 고정된 제목과 단추 이름, 검색칸의 설명 말고는 모두
+//! 여기에 둔다.
 
-use std::{io::ErrorKind, path::Path};
+use std::{
+    io::{self, ErrorKind},
+    path::Path,
+};
 
 use file_tidy_core::{Error, backup::Outcome};
 use serde::Serialize;
@@ -9,19 +13,40 @@ pub const ALREADY_RUNNING: &str =
     "file-tidy가 이미 켜져 있습니다. 작업 표시줄에서 창을 선택하세요.";
 pub const OPENING: &str = "파일 목록을 여는 중입니다…";
 pub const CHECKING_BACKUP: &str = "태그와 메모의 백업을 확인하는 중입니다…";
-pub const READY: &str = "폴더를 추가하거나 다시 훑을 수 있습니다. 검색은 아직 쓸 수 없습니다.";
+pub const READY: &str = "마지막으로 훑은 목록에서 찾습니다. 그 뒤에 바뀐 파일은 [다시 훑기]를 눌러야 목록에 반영됩니다.";
 pub const NO_FOLDERS: &str = "아직 등록한 폴더가 없습니다. [폴더 추가]를 눌러 정리할 폴더를 고르세요. 파일은 옮기거나 고치지 않고, 내용도 읽지 않습니다.";
 pub const ADDING: &str = "폴더를 추가하는 중입니다…";
 pub const REMOVING: &str = "폴더를 목록에서 빼는 중입니다…";
-pub const SCANNING: &str = "폴더를 훑는 중입니다…";
+pub const SCANNING: &str = "폴더를 훑는 중입니다… 그동안에도 검색할 수 있습니다.";
 /// 훑은 것을 목록에 반영하는 동안에는 취소되지 않는다. 그때인지 화면은 알 수 없다.
 pub const CANCELLING: &str = "취소하는 중입니다. 느린 드라이브에서는 시간이 걸릴 수 있습니다. 이미 목록에 반영하고 있으면 취소되지 않고 훑기를 마칩니다.";
-pub const REMOVE_DETAIL: &str =
-    "파일은 지워지지 않고 태그와 메모도 남습니다. 다시 추가하면 이어서 쓸 수 있습니다.";
+pub const REMOVE_DETAIL: &str = "파일은 지워지지 않고 태그와 메모도 남습니다. 같은 위치에서 다시 추가하면 이어서 쓸 수 있습니다.";
 
 // 명령을 거부한 이유.
 pub const WORKING: &str = "다른 작업을 하고 있습니다. 끝난 뒤에 다시 해 주세요.";
 pub const NOT_READY: &str = "지금은 파일 목록을 쓸 수 없습니다.";
+
+// 검색.
+pub const QUERY_TOO_LONG: &str = "검색어는 200자까지 쓸 수 있습니다.";
+pub const SLASH: &str = "폴더를 구분할 때는 / 대신 \\(₩)를 쓰세요.";
+pub const CAPPED: &str = "1,000개까지만 보여 줍니다. 검색어를 더 입력해 범위를 좁혀 주세요.";
+pub const FILE_GONE: &str = "마지막으로 훑을 때 없었음";
+const NO_FILES: &str = "등록한 폴더에서 찾은 파일이 없습니다. [다시 훑기]를 눌러 보세요.";
+const NO_FILES_YET: &str = "아직 목록에 파일이 없습니다. 훑기를 마치면 여기에 나옵니다.";
+
+// 파일 열기와 폴더에서 보기.
+pub const ONLY_WINDOWS: &str = "파일 열기와 폴더에서 보기는 Windows에서만 됩니다.";
+pub const LIST_CHANGED: &str = "목록이 바뀌었습니다. 다시 검색해 주세요.";
+pub const FILE_MISSING: &str = "파일을 찾을 수 없습니다. 옮겼거나 지웠거나 드라이브가 빠졌을 수 있습니다. 드라이브를 확인하고 [다시 훑기]를 눌러 주세요.";
+pub const ONLINE_ONLY: &str = "이 파일은 PC가 아니라 온라인에 있습니다. 열면 OneDrive 같은 프로그램이 인터넷에서 내려받습니다.";
+pub const PROGRAM: &str = "프로그램을 실행할 수 있는 파일이나 바로 가기라서 여기서는 열지 않습니다. 필요하면 [폴더에서 보기]로 찾아 직접 여세요.";
+pub const NO_PROGRAM: &str =
+    "이 파일을 열 프로그램이 정해져 있지 않습니다. [폴더에서 보기]에서 프로그램을 골라 여세요.";
+pub const ENDS_WITH_DOT_OR_SPACE: &str = "파일이나 폴더의 이름이 점이나 공백으로 끝나 Windows가 다른 파일로 착각할 수 있어 열지 않았습니다.";
+pub const ODD_PATH: &str =
+    "Windows가 파일이 아닌 것이나 다른 파일로 읽을 수 있는 경로라서 열지 않았습니다.";
+const PATH_TOO_LONG: &str = "경로가 너무 길어 Windows가 열지 못했습니다.";
+const FILE_FORBIDDEN: &str = "이 파일이나 폴더를 열 권한이 없습니다.";
 
 const OPEN_FOLDER_STEP: &str = "[데이터 폴더 열기]를 누릅니다.";
 const CLOSE_STEP: &str =
@@ -303,14 +328,27 @@ pub fn add_failed(error: &Error) -> Told {
             path: Some(path.clone()),
             ..Told::failed("이미 등록한 폴더와 겹칩니다:")
         },
-        Error::Io(e) if e.kind() == ErrorKind::Unsupported => {
-            Told::failed("폴더 추가는 Windows에서만 됩니다.")
-        }
         _ => Told::failed(format!(
             "폴더를 추가하지 못했습니다. ({})",
             place_reason(error)
         )),
     }
+}
+
+/// 폴더 선택 창을 띄우지 못했을 때. 고른 폴더나 파일 시스템의 문제가 아니다.
+pub fn pick_failed(error: &io::Error) -> Told {
+    Told::failed(match error.kind() {
+        ErrorKind::Unsupported => "폴더 추가는 Windows에서만 됩니다.".into(),
+        _ => format!("폴더 선택 창을 열지 못했습니다.{}", code_text(error)),
+    })
+}
+
+/// 폴더를 추가하거나 뺀 것은 DB에 반영했지만 바뀐 목록을 읽지 못했을 때.
+pub fn reload_failed(error: &Error) -> Told {
+    Told::failed(format!(
+        "폴더 목록은 바꿨지만 바뀐 목록을 읽지 못했습니다. 앱을 닫고 다시 켜면 보입니다. ({})",
+        reason(error)
+    ))
 }
 
 pub fn remove_failed(error: &Error) -> Told {
@@ -374,6 +412,121 @@ pub fn place_reason(error: &Error) -> String {
             None => "폴더가 비어 있습니다. 드라이브가 연결되어 있는지 확인하세요.".into(),
         },
         _ => reason(error),
+    }
+}
+
+pub fn search_failed(error: &Error) -> Told {
+    Told::failed(format!("찾지 못했습니다. ({})", reason(error)))
+}
+
+/// 번호로 파일의 경로를 찾지 못했을 때.
+pub fn lookup_failed(error: &Error) -> Told {
+    match error {
+        Error::FileNotFound(_) => Told::failed(LIST_CHANGED),
+        _ => Told::failed(format!("파일을 열지 못했습니다. ({})", reason(error))),
+    }
+}
+
+/// 찾은 파일의 수.
+pub fn found(total: usize, shown: usize) -> String {
+    match total == shown {
+        true => format!("파일 {}개", number(total as u64)),
+        false => format!(
+            "{}개 중 {}개 표시",
+            number(total as u64),
+            number(shown as u64)
+        ),
+    }
+}
+
+/// 맞는 파일이 없을 때. `query`가 비었으면 등록한 폴더에 파일이 없는 것이다.
+pub fn none_found(query: &str, scanning: bool) -> String {
+    match query.trim() {
+        "" if scanning => NO_FILES_YET.into(),
+        "" => NO_FILES.into(),
+        // 앞뒤의 글자는 검색어의 글자 방향이 문장에 섞이지 않게 한다.
+        query => format!(
+            "'\u{2068}{query}\u{2069}'에 맞는 파일이 없습니다. 띄어 쓴 단어가 모두 들어 있는 파일만 나옵니다."
+        ),
+    }
+}
+
+pub fn more(count: usize) -> String {
+    format!("{count}개 더 보기")
+}
+
+/// 1,024배마다 단위를 바꾼 크기. 10보다 작으면 소수점 아래 한 자리까지 보인다.
+pub fn size(bytes: i64) -> String {
+    let bytes = u64::try_from(bytes).unwrap_or(0);
+    if bytes < 1024 {
+        return format!("{bytes}바이트");
+    }
+    let mut unit = 1024;
+    let mut names = ["KB", "MB", "GB", "TB"].into_iter();
+    let mut name = names.next().unwrap_or_default();
+    for larger in names {
+        // 반올림해서 1,024가 되면 다음 단위로 보인다.
+        if bytes < unit * 1024 - unit / 2 {
+            break;
+        }
+        (unit, name) = (unit * 1024, larger);
+    }
+    let tenths = (u128::from(bytes) * 10 + u128::from(unit / 2)) / u128::from(unit);
+    match tenths < 100 {
+        true => format!("{}.{}{name}", tenths / 10, tenths % 10),
+        false => format!("{}{name}", number((bytes + unit / 2) / unit)),
+    }
+}
+
+// Windows의 오류 번호.
+pub const USER_CANCELLED: i32 = 1223;
+const ACCESS_DENIED: i32 = 5;
+const NO_ASSOCIATION: i32 = 1155;
+/// 파일, 폴더, 드라이브, 서버를 찾을 수 없다는 오류.
+const NOT_THERE: [i32; 9] = [2, 3, 15, 21, 53, 64, 67, 1203, 1231];
+
+/// 확장된 길이가 아닌 Windows 경로의 한도. 끝에 붙는 0까지 센다.
+const MAX_PATH: usize = 260;
+
+/// Windows의 오류 번호. COM이 `0x8007`을 앞에 붙인 것이면 뗀다.
+pub fn windows_code(error: &io::Error) -> Option<i32> {
+    let code = error.raw_os_error()?;
+    let is_wrapped = code.cast_unsigned() >> 16 == 0x8007;
+    Some(if is_wrapped { code & 0xffff } else { code })
+}
+
+fn code_text(error: &io::Error) -> String {
+    match windows_code(error) {
+        // COM의 나머지 오류는 음수라서 16진수로 적어야 찾아볼 수 있다.
+        Some(code) if code < 0 => format!(" (Windows 오류 번호 {code:#x})"),
+        Some(code) => format!(" (Windows 오류 번호 {code})"),
+        None => String::new(),
+    }
+}
+
+/// 파일이 있는지 보거나 여는 데 실패했을 때.
+pub fn file_failed(error: &io::Error) -> String {
+    let (kind, code) = (error.kind(), windows_code(error));
+    let is = |known: i32| code == Some(known);
+    if is(NO_ASSOCIATION) {
+        NO_PROGRAM.into()
+    } else if is(ACCESS_DENIED) || kind == ErrorKind::PermissionDenied {
+        FILE_FORBIDDEN.into()
+    } else if NOT_THERE.into_iter().any(is) || kind == ErrorKind::NotFound {
+        FILE_MISSING.into()
+    } else {
+        format!("파일을 열지 못했습니다.{}", code_text(error))
+    }
+}
+
+/// Windows가 `path`를 열지 못했을 때. 이 앞에서 파일이 있는 것은 확인했다.
+pub fn shell_failed(error: &io::Error, path: &str) -> String {
+    let text = file_failed(error);
+    // 긴 경로는 Windows가 여러 가지 오류로 거부한다.
+    let is_known = text == NO_PROGRAM || text == FILE_FORBIDDEN;
+    match !is_known && path.encode_utf16().count() >= MAX_PATH {
+        true => PATH_TOO_LONG.into(),
+        false => text,
     }
 }
 
@@ -652,6 +805,9 @@ mod tests {
                 add_failed(&error),
                 remove_failed(&error),
                 scan_failed(&error),
+                reload_failed(&error),
+                search_failed(&error),
+                lookup_failed(&error),
                 Told::failed(place_reason(&error)),
             ] {
                 assert!(has_korean(&told.text), "{error:?}: {told:?}");
@@ -660,6 +816,99 @@ mod tests {
             }
         }
         assert!(!scan_failed(&Error::Cancelled).failed);
+        // DB에는 이미 반영했으므로 추가하거나 빼지 못했다고 하지 않는다.
+        for error in every_error() {
+            let text = reload_failed(&error).text;
+            assert!(text.starts_with("폴더 목록은 바꿨지만"), "{text}");
+        }
+    }
+
+    #[test]
+    fn failed_picker_is_not_a_file_system_error() {
+        let told = pick_failed(&io::Error::from_raw_os_error(0x8007_0008_u32.cast_signed()));
+        assert_eq!(
+            told.text,
+            "폴더 선택 창을 열지 못했습니다. (Windows 오류 번호 8)"
+        );
+        let told = pick_failed(&io::Error::from_raw_os_error(0x8000_4005_u32.cast_signed()));
+        assert!(told.text.ends_with("0x80004005)"), "{told:?}");
+        let told = pick_failed(&io::Error::other("english"));
+        assert_eq!(told.text, "폴더 선택 창을 열지 못했습니다.");
+        assert!(told.failed);
+        let told = pick_failed(&ErrorKind::Unsupported.into());
+        assert!(told.text.contains("Windows에서만"), "{told:?}");
+    }
+
+    #[test]
+    fn missing_file_is_explained() {
+        for code in NOT_THERE {
+            let wrapped = code | 0x8007_0000_u32.cast_signed();
+            for code in [code, wrapped] {
+                let error = io::Error::from_raw_os_error(code);
+                assert_eq!(file_failed(&error), FILE_MISSING, "{code}");
+            }
+        }
+        assert_eq!(file_failed(&ErrorKind::NotFound.into()), FILE_MISSING);
+        for part in ["찾을 수 없습니다", "드라이브", "[다시 훑기]"] {
+            assert!(FILE_MISSING.contains(part), "{part}");
+        }
+        assert_eq!(lookup_failed(&Error::FileNotFound(1)).text, LIST_CHANGED);
+    }
+
+    #[test]
+    fn why_windows_did_not_open_is_explained() {
+        let short = r"C:\a.pdf";
+        // 끝에 붙는 0까지 260자가 한도다. UTF-16으로 센다.
+        let fits = format!(r"C:\{}.pdf", "가".repeat(252));
+        let long = format!(r"C:\{}.pdf", "가".repeat(253));
+        assert_eq!(fits.encode_utf16().count(), MAX_PATH - 1);
+        let failed = |code, path| shell_failed(&io::Error::from_raw_os_error(code), path);
+        for (code, text) in [
+            (ACCESS_DENIED, FILE_FORBIDDEN),
+            (NO_ASSOCIATION, NO_PROGRAM),
+        ] {
+            for path in [short, &fits, &long] {
+                assert_eq!(failed(code, path), text);
+            }
+        }
+        assert_eq!(failed(2, short), FILE_MISSING);
+        assert_eq!(
+            failed(32, short),
+            "파일을 열지 못했습니다. (Windows 오류 번호 32)"
+        );
+        for code in [2, 32] {
+            assert_ne!(failed(code, &fits), PATH_TOO_LONG);
+            assert_eq!(failed(code, &long), PATH_TOO_LONG);
+        }
+    }
+
+    #[test]
+    fn sizes_are_easy_to_read() {
+        for (bytes, text) in [
+            (-1, "0바이트"),
+            (0, "0바이트"),
+            (1023, "1023바이트"),
+            (1024, "1.0KB"),
+            (1536, "1.5KB"),
+            (10_188, "9.9KB"),
+            (10_189, "10KB"),
+            (1_048_063, "1,023KB"),
+            (1_048_064, "1.0MB"),
+            (5 << 30, "5.0GB"),
+            (3 << 50, "3,072TB"),
+            (i64::MAX, "8,388,608TB"),
+        ] {
+            assert_eq!(size(bytes), text, "{bytes}");
+        }
+    }
+
+    #[test]
+    fn found_files_are_counted() {
+        assert_eq!(found(1_234, 1_234), "파일 1,234개");
+        assert_eq!(found(1_234, 100), "1,234개 중 100개 표시");
+        assert!(none_found(" 계약 ", false).starts_with("'\u{2068}계약\u{2069}'에"));
+        assert_eq!(none_found(" ", false), NO_FILES);
+        assert_eq!(none_found("", true), NO_FILES_YET);
     }
 
     /// 켠 뒤의 오류도 손상되었다고 확인했고 백업이 있을 때만 DB를 옮기게 한다.
