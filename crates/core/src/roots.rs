@@ -1,9 +1,10 @@
 //! 정리 대상 폴더 등록. 폴더 자체의 메타데이터만 보고 안의 파일은 건드리지 않는다.
 
 use std::{
+    cell::OnceCell,
     ffi::OsStr,
     fs,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 
 use rusqlite::{Connection, TransactionBehavior};
@@ -18,9 +19,11 @@ pub struct Root {
 }
 
 /// 폴더를 등록하고 id를 돌려준다. 뺐던 폴더면 같은 행을 다시 켠다.
+/// 링크나 네트워크 드라이브처럼 표기가 달라도 같은 폴더로 보고, 저장된 경로는 바꾸지 않는다.
 ///
 /// 뺀 폴더와 겹치는 것은 허용한다. 이때 뺀 폴더에 속한 파일 중 새 폴더 안에 있는
-/// 것만 새 폴더 소속으로 바꾼다. 파일 행과 태그, 메모는 그대로다.
+/// 것만 새 폴더 소속으로 바꾼다. 실제 위치만 겹치고 경로의 글자가 다르면 바꾸지 않는다.
+/// 파일 행과 태그, 메모는 그대로다.
 pub fn add(conn: &mut Connection, path: &Path) -> Result<i64> {
     let text = path.to_str().ok_or(Error::NonUnicodePath)?;
     // `..`가 있으면 구성 요소 비교로 겹침을 알 수 없다.
@@ -32,39 +35,77 @@ pub fn add(conn: &mut Connection, path: &Path) -> Result<i64> {
     }
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // 실제 경로를 구하려면 폴더에 접근해야 한다. 글자만으로 알 수 없을 때만 구한다.
+    let real = OnceCell::new();
+    let by_real_path = |stored: &Path| {
+        let path = real.get_or_init(|| real_path(path));
+        Overlap::of(path, &real_path(stored))
+    };
     let mut same = None;
     let mut inactive = Vec::new();
     for (root, active) in all(&tx)? {
-        let inside = within(path, Path::new(&root.path));
-        let contains = within(Path::new(&root.path), path);
-        if !inside && !contains {
+        let stored = Path::new(&root.path);
+        let by_text = Overlap::of(path, stored);
+        if active {
+            if by_text.any() || by_real_path(stored).any() {
+                return Err(Error::Overlaps(root.path));
+            }
             continue;
         }
-        if active {
-            return Err(Error::Overlaps(root.path));
+        // 철자까지 같은 폴더를 먼저 고른다. 한쪽 방향은 글자로, 다른 쪽은 실제 경로로
+        // 겹치는 것은 같은 폴더가 아니다. 안쪽 링크가 상위 폴더를 가리킬 때 그렇다.
+        if by_text.same() || same.is_none() && by_real_path(stored).same() {
+            same = Some(inactive.len());
         }
-        if inside && contains {
-            same = Some(root.id);
-        } else {
-            inactive.push(root.id);
-        }
+        inactive.push(root);
     }
 
-    let id = match same {
-        Some(id) => {
-            tx.execute("UPDATE roots SET active = 1 WHERE id = ?1", [id])?;
-            id
+    let (id, folder) = match same.map(|i| &inactive[i]) {
+        Some(root) => {
+            tx.execute("UPDATE roots SET active = 1 WHERE id = ?1", [root.id])?;
+            (root.id, Path::new(&root.path))
         }
         None => {
             tx.execute("INSERT INTO roots (path) VALUES (?1)", [text])?;
-            tx.last_insert_rowid()
+            (tx.last_insert_rowid(), path)
         }
     };
-    for old in inactive {
-        take_over_files(&tx, old, id, path)?;
+    // 파일 행의 경로는 소속 폴더에 저장된 철자로 시작해야 하므로 글자로만 비교한다.
+    for old in &inactive {
+        if old.id != id && Overlap::of(folder, Path::new(&old.path)).any() {
+            take_over_files(&tx, old.id, id, folder)?;
+        }
     }
     tx.commit()?;
     Ok(id)
+}
+
+/// 링크, 드라이브 문자, `\\?\` 표기를 모두 푼 경로. 구하지 못하면 받은 경로 그대로다.
+fn real_path(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// 두 폴더가 겹치는 방향.
+struct Overlap {
+    inside: bool,
+    contains: bool,
+}
+
+impl Overlap {
+    fn of(path: &Path, other: &Path) -> Self {
+        Self {
+            inside: within(path, other),
+            contains: within(other, path),
+        }
+    }
+
+    fn any(&self) -> bool {
+        self.inside || self.contains
+    }
+
+    fn same(&self) -> bool {
+        self.inside && self.contains
+    }
 }
 
 /// 폴더를 뺀다. 파일·태그·메모 행은 남긴다.

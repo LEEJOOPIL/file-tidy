@@ -8,5 +8,8 @@ publish = false
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 unicode-normalization = "0.1.26"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 tempfile = "3.27.0"

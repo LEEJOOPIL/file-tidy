@@ -7,6 +7,7 @@ use std::{
 
 use file_tidy_core::{
     Error,
+    platform::FileIds,
     walk::{Walk, walk},
 };
 use tempfile::{TempDir, tempdir};
@@ -99,7 +100,7 @@ impl Drop for Denied {
 }
 
 fn walk_all(root: &Path) -> Walk {
-    walk(root, || false).unwrap()
+    walk(root, FileIds::Off, || false).unwrap()
 }
 
 /// 찾은 파일의 경로. 순서는 정해져 있지 않으므로 정렬한다.
@@ -216,26 +217,72 @@ fn does_not_follow_symlinks() {
 }
 
 #[cfg(windows)]
+fn junction(target: &Path, link: &Path) {
+    let output = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    // 정션이 실제로 대상 폴더로 이어지는지 확인한다.
+    assert!(std::fs::read_dir(link).unwrap().next().is_some());
+}
+
+#[cfg(windows)]
 #[test]
 fn does_not_follow_junctions() {
     let (_dir, root, outside, file) = tree_with_outside();
-    for (target, link) in [
-        (&root, root.join("sub").join("cycle")),
-        (&outside, root.join("outside")),
-    ] {
-        let output = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(&link)
-            .arg(target)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        // 정션이 실제로 대상 폴더로 이어지는지 확인한다.
-        assert!(std::fs::read_dir(&link).unwrap().next().is_some());
-    }
+    junction(&root, &root.join("sub").join("cycle"));
+    junction(&outside, &root.join("outside"));
 
     let walk = walk_all(&root);
     assert_eq!(found(&walk), [file]);
+    assert!(walk.unseen.is_empty(), "{:?}", walk.unseen);
+}
+
+/// `\\?\` 경로의 임시 폴더와 같은 폴더의 보통 경로.
+/// 점이나 공백으로 끝나는 이름은 `\\?\` 경로로만 만들고 지울 수 있다.
+#[cfg(windows)]
+fn verbatim_tempdir() -> (TempDir, PathBuf) {
+    let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let dir = tempfile::tempdir_in(base).unwrap();
+    let plain = dir.path().to_str().unwrap().strip_prefix(r"\\?\").unwrap();
+    let plain = PathBuf::from(plain);
+    (dir, plain)
+}
+
+#[cfg(windows)]
+#[test]
+fn tells_names_with_trailing_dot_or_space_apart() {
+    let (dir, plain) = verbatim_tempdir();
+    let names = ["foo", "foo ", "foo."];
+    for (i, name) in names.iter().enumerate() {
+        let folder = mkdir(dir.path().join(name));
+        put(&folder.join(format!("{i}.txt")), b"x");
+    }
+    for root in [plain.as_path(), dir.path()] {
+        let walk = walk_all(root);
+        let expected = [0, 1, 2].map(|i| root.join(names[i]).join(format!("{i}.txt")));
+        assert_eq!(found(&walk), expected);
+        assert!(walk.unseen.is_empty(), "{:?}", walk.unseen);
+    }
+}
+
+/// `bar.`를 보통 경로로 읽으면 옆의 정션 `bar`를 거쳐 바깥으로 나간다.
+#[cfg(windows)]
+#[test]
+fn does_not_leave_through_a_name_with_trailing_dot() {
+    let (dir, plain) = verbatim_tempdir();
+    let outside = mkdir(plain.join("outside"));
+    put(&outside.join("out.txt"), b"out");
+    let root = mkdir(plain.join("root"));
+    let folder = mkdir(dir.path().join("root").join("bar."));
+    put(&folder.join("in.txt"), b"in");
+    junction(&outside, &root.join("bar"));
+
+    let walk = walk_all(&root);
+    assert_eq!(found(&walk), [root.join("bar.").join("in.txt")]);
     assert!(walk.unseen.is_empty(), "{:?}", walk.unseen);
 }
 
@@ -316,7 +363,9 @@ fn records_missing_root() {
     let missing = dir.path().join("missing");
     let walk = walk_all(&missing);
     assert!(walk.files.is_empty(), "{:?}", walk.files);
-    assert_eq!(unseen_paths(&walk), [missing]);
+    // `Path`의 비교는 끝의 구분자를 무시한다. 넘겨받은 철자 그대로인지 본다.
+    assert_eq!(walk.unseen.len(), 1);
+    assert_eq!(walk.unseen[0].path.as_os_str(), missing.as_os_str());
     assert_all_unseen_are(&walk, ErrorKind::NotFound);
 }
 
@@ -359,7 +408,7 @@ fn stops_when_cancelled() {
     }
 
     let mut total = 0;
-    let full = walk(dir.path(), || {
+    let full = walk(dir.path(), FileIds::Off, || {
         total += 1;
         false
     })
@@ -369,7 +418,7 @@ fn stops_when_cancelled() {
 
     for k in 1..=total {
         let mut calls = 0;
-        let result = walk(dir.path(), || {
+        let result = walk(dir.path(), FileIds::Off, || {
             calls += 1;
             calls == k
         });
@@ -423,6 +472,38 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, (Option<Vec<u8>>, SystemTime)> {
     entries
 }
 
+/// 표시만 한 것이라 실제로 내려받을 파일은 아니다.
+#[cfg(windows)]
+#[test]
+fn marks_offline_files() {
+    use std::os::windows::fs::MetadataExt;
+    let dir = tempdir().unwrap();
+    let (local, offline) = (dir.path().join("local.txt"), dir.path().join("offline.txt"));
+    put(&local, b"1");
+    put(&offline, b"22");
+    let before = snapshot(dir.path());
+    let output = std::process::Command::new("attrib")
+        .arg("+O")
+        .arg(&offline)
+        .output()
+        .unwrap();
+    // attrib는 실패해도 0으로 끝날 수 있어 속성도 확인한다.
+    assert!(output.status.success(), "{output:?}");
+    let attributes = std::fs::metadata(&offline).unwrap().file_attributes();
+    assert_ne!(attributes & 0x1000, 0, "{output:?}");
+
+    let walk = walk_all(dir.path());
+    let mut marks: Vec<_> = walk
+        .files
+        .iter()
+        .map(|f| (PathBuf::from(&f.path), f.online_only))
+        .collect();
+    marks.sort();
+    assert_eq!(marks, [(local, false), (offline, true)]);
+    assert!(walk.unseen.is_empty(), "{:?}", walk.unseen);
+    assert_eq!(snapshot(dir.path()), before);
+}
+
 #[test]
 fn leaves_files_unchanged() {
     let dir = tempdir().unwrap();
@@ -433,6 +514,121 @@ fn leaves_files_unchanged() {
     let before = snapshot(dir.path());
     assert_eq!(before.len(), 5);
 
-    assert_eq!(walk_all(dir.path()).files.len(), 3);
-    assert_eq!(snapshot(dir.path()), before);
+    for ids in [FileIds::Off, FileIds::On] {
+        let walk = walk(dir.path(), ids, || false).unwrap();
+        assert_eq!(walk.files.len(), 3);
+        // 끄면 어디서나, 켜도 Windows가 아니면 모두 `None`이다.
+        let expected = cfg!(windows) && ids == FileIds::On;
+        for file in &walk.files {
+            assert_eq!(file.file_id.is_some(), expected, "{ids:?}: {file:?}");
+        }
+        assert_eq!(snapshot(dir.path()), before);
+    }
+}
+
+#[cfg(windows)]
+mod file_ids {
+    use file_tidy_core::platform::FileId;
+
+    use super::*;
+
+    /// 켜고 훑어 파일마다 ID를 돌려준다.
+    fn ids(root: &Path) -> BTreeMap<PathBuf, Option<FileId>> {
+        let walk = walk(root, FileIds::On, || false).unwrap();
+        assert!(walk.unseen.is_empty(), "{:?}", walk.unseen);
+        walk.files
+            .iter()
+            .map(|f| (PathBuf::from(&f.path), f.file_id))
+            .collect()
+    }
+
+    // 임시 폴더의 파일만 옮긴다. 사용자 파일이 아니므로 허용한다.
+    #[allow(clippy::disallowed_methods)]
+    fn rename(from: &Path, to: &Path) {
+        std::fs::rename(from, to).unwrap();
+    }
+
+    /// Windows에 들어 있는 도구가 알려 주는 ID. 안내문은 언어마다 달라 숫자만 찾는다.
+    fn fsutil_id(path: &Path) -> u128 {
+        let output = std::process::Command::new("fsutil")
+            .args(["file", "queryFileID"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        let (_, hex) = text.split_once("0x").unwrap();
+        let end = hex.find(|c: char| !c.is_ascii_hexdigit());
+        u128::from_str_radix(&hex[..end.unwrap_or(hex.len())], 16).unwrap()
+    }
+
+    #[test]
+    fn file_id_survives_rename_and_move() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let (old, other) = (root.join("old.txt"), root.join("other.txt"));
+        put(&old, b"1");
+        put(&other, b"1");
+        let before = ids(root);
+        let id = before[&old].unwrap();
+        let other_id = before[&other].unwrap();
+        assert_ne!(id.id, other_id.id);
+        assert_eq!(id.volume_serial, other_id.volume_serial);
+        assert_eq!(u128::from_le_bytes(id.id), fsutil_id(&old));
+
+        let renamed = root.join("새 이름.txt");
+        rename(&old, &renamed);
+        assert_eq!(ids(root)[&renamed], Some(id));
+
+        let moved = mkdir(root.join("하위")).join("moved.txt");
+        rename(&renamed, &moved);
+        let after = ids(root);
+        assert_eq!(after[&moved], Some(id));
+        assert_eq!(after[&other], Some(other_id));
+    }
+
+    #[test]
+    fn gives_ids_on_long_paths() {
+        let dir = tempdir().unwrap();
+        let mut deep = dir.path().to_path_buf();
+        deep.extend(std::iter::repeat_n("d", 300));
+        let file = mkdir(deep).join("f");
+        assert!(file.as_os_str().len() > 260);
+        put(&file, b"");
+        assert!(ids(dir.path())[&file].is_some());
+    }
+
+    #[test]
+    fn gives_each_similar_name_its_own_id() {
+        let (dir, plain) = verbatim_tempdir();
+        for folder in ["foo", "foo ", "foo."] {
+            put(&mkdir(dir.path().join(folder)).join("same.txt"), b"x");
+        }
+        let ids: Vec<_> = ids(&plain).into_values().map(Option::unwrap).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2]);
+    }
+
+    /// 파일을 열지 않으므로 읽을 수 없는 파일의 ID도 나온다.
+    #[test]
+    fn gives_id_of_a_file_that_cannot_be_read() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("secret.bin");
+        put(&file, b"12345");
+        let _guard = Denied::new(&file);
+        let err = read(&file).expect_err("거부되어야 한다");
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert!(ids(dir.path())[&file].is_some());
+    }
+
+    /// 네트워크 경로에서는 켜도 ID를 얻지 않고 파일만 찾는다.
+    #[test]
+    fn network_paths_have_no_ids() {
+        let (dir, plain) = verbatim_tempdir();
+        put(&dir.path().join("f.txt"), b"x");
+        let plain = plain.to_str().unwrap();
+        let (drive, rest) = plain.split_once(':').unwrap();
+        let share = PathBuf::from(format!(r"\\localhost\{drive}${rest}"));
+        assert_eq!(ids(&share), BTreeMap::from([(share.join("f.txt"), None)]));
+    }
 }
