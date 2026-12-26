@@ -1,0 +1,117 @@
+{
+  "schema_version": 1,
+  "profile_digest": "sha256:9ac12ed8ddb4f7e759ee22f5b098e1acdebe393ab6c96c6def2c1d28c1f969b3",
+  "profile": {
+    "schema_version": 2,
+    "project_id": "file-tidy",
+    "purpose": "컴퓨터에 있는 파일들에 메타데이터를 넣고 연결해서 필요할 때 파일 검색을 빠르고 효과적으로 할 수 있게 하는  파일 정리 검색 프로그램",
+    "tools": [
+      "unspecified"
+    ],
+    "development_methods": [
+      "TDD"
+    ],
+    "hosts": [
+      "claude"
+    ],
+    "decisions": [
+      {
+        "id": "auto-init-tools",
+        "topic": "tools",
+        "value": "unspecified",
+        "source": "default",
+        "scope": "project"
+      },
+      {
+        "id": "purpose",
+        "topic": "purpose",
+        "value": "컴퓨터에 있는 파일들에 메타데이터를 넣고 연결해서 필요할 때 파일 검색을 빠르고 효과적으로 할 수 있게 하는  파일 정리 검색 프로그램",
+        "source": "user",
+        "scope": "project"
+      },
+      {
+        "id": "run_check",
+        "topic": "run_check",
+        "value": "none",
+        "source": "user",
+        "scope": "project"
+      },
+      {
+        "id": "method",
+        "topic": "method",
+        "value": "테스트 먼저 작성(TDD)",
+        "source": "user",
+        "scope": "project"
+      },
+      {
+        "id": "hosts",
+        "topic": "hosts",
+        "value": "claude",
+        "source": "user",
+        "scope": "project"
+      },
+      {
+        "id": "versioning",
+        "topic": "versioning",
+        "value": "SemVer",
+        "source": "user",
+        "scope": "project"
+      },
+      {
+        "id": "work_flow",
+        "topic": "work_flow",
+        "value": "GitHub flow",
+        "source": "user",
+        "scope": "project"
+      },
+      {
+        "id": "protected",
+        "topic": "protected",
+        "value": "비밀 정보와 키 파일은 수정하거나 커밋하지 않는다",
+        "source": "default",
+        "scope": "project"
+      },
+      {
+        "id": "review_blocks",
+        "topic": "review_blocks",
+        "value": "코드나 로그에 노출된 비밀 정보; 테스트 없는 변경; 작업 범위를 벗어난 변경",
+        "source": "default",
+        "scope": "project"
+      },
+      {
+        "id": "autonomy",
+        "topic": "autonomy",
+        "value": "작업 범위 안의 읽기·테스트·수정은 묻지 않고 진행하고, 되돌리기 어렵거나 돈·비밀 정보·삭제와 관련된 일은 먼저 묻는다",
+        "source": "default",
+        "scope": "project"
+      },
+      {
+        "id": "done",
+        "topic": "done",
+        "value": "프로젝트의 테스트가 통과한다",
+        "source": "default",
+        "scope": "project"
+      }
+    ],
+    "language": {
+      "commit_messages": "ko",
+      "documents": "ko",
+      "instruction_files": "ko",
+      "user_chat": "ko"
+    },
+    "detected": {
+      "project_kind": "new",
+      "manifests": [],
+      "languages": [],
+      "lsp": [],
+      "mcp_servers": [],
+      "databases": []
+    },
+    "versioning": {
+      "scheme": "semver"
+    },
+    "work_flow": {
+      "flow": "github-flow"
+    }
+  }
+}

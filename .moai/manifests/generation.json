@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "generator_version": "4.2652.2",
+  "template_version": "rc1",
+  "project_id": "file-tidy",
+  "profile_sha256": "sha256:8661962880ae48b2a4eda03226e053e5f89deb8678aceb85594604b7dfdde4a3",
+  "interview_revision": null,
+  "workflow_id": "moai",
+  "workflow_reference": ".moai/workflows/moai/",
+  "source_kind": "generated",
+  "sources": [],
+  "canonical_sha256": null,
+  "projections": [
+    "claude"
+  ],
+  "owned_files": [
+    {
+      "path": ".gitignore",
+      "section_id": "moai-local",
+      "baseline_sha256": "sha256:861746f9343ba8625fd8a11430b287d2fcdc61f87bf53af3c29f8b2a4e6ad930",
+      "kind": "agents:ignore-state"
+    },
+    {
+      "path": "CLAUDE.md",
+      "section_id": "moai-workflow",
+      "baseline_sha256": "sha256:8fe59854a22b9f32ad406a46c8484541ad980675fc7ea22788a4e3b40eef2bc3"
+    },
+    {
+      "path": "REVIEW.md",
+      "section_id": "moai-review",
+      "baseline_sha256": "sha256:dbf4a0f4ae7c663d3e3fc10448bb179ab6290f64017731d8e204c9c966de6b43"
+    }
+  ],
+  "created_once": [],
+  "activation_status": "pending-validation"
+}
