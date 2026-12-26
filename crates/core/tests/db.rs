@@ -4,7 +4,7 @@ use file_tidy_core::{
     Error,
     db::{self, SCHEMA_VERSION},
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 use tempfile::TempDir;
 
 // 임시 폴더의 DB 파일만 다룬다. 사용자 파일이 아니므로 허용한다.
@@ -163,6 +163,219 @@ fn newer_version_only_in_wal_is_refused() {
     let err = db::open(&copy).expect_err("열리면 안 된다");
     assert!(matches!(err, Error::NewerVersion { .. }), "{err:?}");
     assert_eq!((bytes(&copy), bytes(&copy_wal)), before);
+}
+
+fn wal_of(path: &Path) -> PathBuf {
+    let mut wal = path.to_owned().into_os_string();
+    wal.push("-wal");
+    wal.into()
+}
+
+/// `-wal`에만 내용이 있는 DB를 닫고, 체크포인트가 절반만 끝난 상태로 바꾼다.
+/// 체크포인트는 앞 페이지부터 복사하므로 새 DB의 앞 절반과 `-wal` 전체가 남는다.
+fn stop_in_checkpoint(conn: Connection, path: &Path) {
+    let page: usize = pragma(&conn, "page_size").parse().unwrap();
+    let (old, wal) = (bytes(path), bytes(&wal_of(path)));
+    conn.close().unwrap();
+    let new = bytes(path);
+    let half = new.len() / page / 2 * page;
+    assert!(old.len() < half, "파일이 늘어나는 중이어야 한다");
+    put(path, &new[..half]);
+    put(&wal_of(path), &wal);
+
+    // -wal 없이 읽으면 손상된 파일로 보이는 상태여야 한다.
+    let hex: String = path
+        .to_str()
+        .unwrap()
+        .bytes()
+        .map(|b| format!("%{b:02X}"))
+        .collect();
+    let err = Connection::open_with_flags(
+        format!("file:{hex}?immutable=1"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )
+    .unwrap()
+    .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+    .expect_err("읽히면 안 된다");
+    assert_eq!(err.sqlite_error_code(), Some(ErrorCode::DatabaseCorrupt));
+}
+
+const ANNOTATED: i64 = 500;
+
+/// 모두 태그와 메모가 달린 파일 `ANNOTATED`개를 넣는다.
+fn annotate_files(conn: &Connection) {
+    conn.execute_batch(&format!(
+        "BEGIN;
+         INSERT INTO roots (id, path) VALUES (1, 'r');
+         INSERT INTO tags (id, name, name_key) VALUES (1, '계약', '계약');
+         WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {ANNOTATED})
+         INSERT INTO files (id, root_id, path, name, name_key, path_key, size, modified_ms, memo)
+         SELECT i, 1, printf('%0200d', i), 'n', 'n', 'p', 1, 1, '메모 ' || i FROM n;
+         INSERT INTO file_tags (file_id, tag_id) SELECT id, 1 FROM files;
+         COMMIT;"
+    ))
+    .unwrap();
+}
+
+/// 체크포인트 도중 강제 종료되면 DB는 `-wal`과 함께 봐야만 온전하다.
+#[test]
+fn half_checkpointed_db_keeps_tags_and_memos() {
+    let (_dir, path) = temp_db();
+    let conn = db::open(&path).unwrap();
+    annotate_files(&conn);
+    stop_in_checkpoint(conn, &path);
+
+    // 두 번째는 닫을 때 체크포인트까지 마친 DB를 여는 경우다.
+    for _ in 0..2 {
+        let conn = db::open(&path).unwrap();
+        let kept: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM files f
+                 JOIN file_tags ft ON ft.file_id = f.id JOIN tags t ON t.id = ft.tag_id
+                 WHERE f.memo = '메모 ' || f.id AND t.name = '계약'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, ANNOTATED);
+        assert_eq!(pragma(&conn, "integrity_check"), "ok");
+        conn.close().unwrap();
+    }
+}
+
+/// 체크포인트 도중 멈춘 DB도 이 프로그램이 다룰 수 없으면 바꾸지 않고 거부한다.
+#[test]
+fn half_checkpointed_db_of_others_is_refused() {
+    let refused = |conn: Connection, path: &Path| {
+        stop_in_checkpoint(conn, path);
+        let before = (bytes(path), bytes(&wal_of(path)));
+        let err = db::open(path).expect_err("열리면 안 된다");
+        assert_eq!((bytes(path), bytes(&wal_of(path))), before);
+        err
+    };
+
+    let (_dir, path) = temp_db();
+    let conn = db::open(&path).unwrap();
+    annotate_files(&conn);
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+        .unwrap();
+    let err = refused(conn, &path);
+    assert!(matches!(err, Error::NewerVersion { .. }), "{err:?}");
+
+    for version in [0, SCHEMA_VERSION] {
+        let (_dir, path) = temp_db();
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "journal_mode", "wal").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE other (x);
+             INSERT INTO other VALUES (zeroblob(100000));",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", version).unwrap();
+        let err = refused(conn, &path);
+        assert!(matches!(err, Error::ForeignDatabase), "{version}: {err:?}");
+    }
+}
+
+/// 연결하면 SQLite가 `-journal`의 내용을 DB에 되돌려 쓰므로 연결하기 전에 거부해야 한다.
+#[test]
+fn half_checkpointed_db_with_journal_is_refused_without_connecting() {
+    let (dir, path) = temp_db();
+    let conn = Connection::open(&path).unwrap();
+    conn.pragma_update(None, "journal_mode", "wal").unwrap();
+    conn.execute_batch(
+        "CREATE TABLE other (x);
+         INSERT INTO other VALUES (zeroblob(100000));",
+    )
+    .unwrap();
+    let page: usize = pragma(&conn, "page_size").parse().unwrap();
+    stop_in_checkpoint(conn, &path);
+
+    // 2페이지를 0xAA로 되돌리는 저널. 머리말은 표식, 레코드 수, 검사합의 시작값,
+    // 원래 쪽수, 섹터 크기, 페이지 크기이고 한 섹터를 채운다.
+    let (nonce, sector) = (7, 512);
+    let pages = bytes(&path).len() / page;
+    let mut content = vec![0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+    for n in [1, nonce, pages, sector, page] {
+        content.extend((n as u32).to_be_bytes());
+    }
+    content.resize(sector, 0);
+    // 검사합은 페이지 끝에서부터 200바이트마다 한 바이트씩 더한 값이다.
+    let sum = nonce + (page - 1) / 200 * 0xAA;
+    content.extend(2u32.to_be_bytes());
+    content.extend(vec![0xAA; page]);
+    content.extend((sum as u32).to_be_bytes());
+    let mut journal = path.clone().into_os_string();
+    journal.push("-journal");
+    let journal = PathBuf::from(journal);
+
+    let wal = bytes(&wal_of(&path));
+    // 되돌릴 내용이 없는 빈 저널이 있어도 똑같이 거부한다.
+    for content in [content, vec![]] {
+        put(&journal, &content);
+        let err = assert_refused_untouched(&dir, &path);
+        assert!(
+            matches!(&err, Error::Sqlite(e)
+                if e.sqlite_error_code() == Some(ErrorCode::DatabaseCorrupt)),
+            "{err:?}"
+        );
+        assert_eq!(bytes(&wal_of(&path)), wal);
+        assert_eq!(bytes(&journal), content);
+    }
+}
+
+/// 파일만 보고 거부할 수 있으면 `-wal`이 있어도 연결하지 않으므로 `-shm`이 생기지 않는다.
+#[test]
+fn readable_db_of_others_with_wal_is_refused_without_connecting() {
+    for (table, version) in [("roots", SCHEMA_VERSION + 1), ("other", 0)] {
+        let (dir, path) = temp_db();
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "journal_mode", "wal").unwrap();
+        conn.execute_batch(&format!("CREATE TABLE {table} (x)"))
+            .unwrap();
+        conn.pragma_update(None, "user_version", version).unwrap();
+        let wal = bytes(&wal_of(&path));
+        conn.close().unwrap();
+        put(&wal_of(&path), &wal);
+
+        let err = assert_refused_untouched(&dir, &path);
+        assert!(
+            matches!(err, Error::NewerVersion { .. } | Error::ForeignDatabase),
+            "{err:?}"
+        );
+        assert_eq!(bytes(&wal_of(&path)), wal);
+    }
+}
+
+/// `-wal`이 있어도 되살릴 수 없는 DB는 바꾸지 않고 거부한다.
+#[test]
+fn damaged_db_with_useless_wal_is_refused() {
+    let (dir, path) = temp_db();
+    let conn = db::open(&path).unwrap();
+    annotate_files(&conn);
+    stop_in_checkpoint(conn, &path);
+    let corrupt = |err: Error| {
+        assert!(
+            matches!(&err, Error::Sqlite(e)
+                if e.sqlite_error_code() == Some(ErrorCode::DatabaseCorrupt)),
+            "{err:?}"
+        );
+    };
+
+    // -wal이 비어 있으면 연결하지 않으므로 -shm도 생기지 않는다.
+    let wal = bytes(&wal_of(&path));
+    put(&wal_of(&path), b"");
+    corrupt(assert_refused_untouched(&dir, &path));
+
+    // 머리말(32바이트)이나 첫 프레임이 깨진 -wal에서는 아무것도 읽을 수 없다.
+    for broken in [0, 100] {
+        let mut wal = wal.clone();
+        wal[broken] ^= 0xff;
+        put(&wal_of(&path), &wal);
+        let before = bytes(&path);
+        corrupt(db::open(&path).expect_err("열리면 안 된다"));
+        assert_eq!((bytes(&path), bytes(&wal_of(&path))), (before, wal));
+    }
 }
 
 #[test]

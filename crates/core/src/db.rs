@@ -1,6 +1,6 @@
 //! 메타데이터 DB. 사용자 결정에 따라 암호화하지 않는다.
 
-use std::{fmt::Write, fs, path::Path, time::Duration};
+use std::{fmt::Write, fs, io::ErrorKind, path::Path, time::Duration};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior, config::DbConfig};
 
@@ -54,10 +54,15 @@ CREATE TABLE file_tags (
 pub fn open(path: &Path) -> Result<Connection> {
     // 보통 방식으로 열면 읽기만 해도 -wal/-shm이 생길 수 있어 immutable로 먼저 확인한다.
     if has_content(path)? {
-        check(&Connection::open_with_flags(
+        let checked = check(&Connection::open_with_flags(
             immutable_uri(path)?,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-        )?)?;
+        )?);
+        // 체크포인트 도중 강제 종료된 DB는 -wal과 함께 봐야만 온전하다.
+        // 여기서는 손상으로 보이므로 -wal까지 읽는 아래 connect의 확인에 맡긴다.
+        if !(matches!(checked, Err(Error::Sqlite(_))) && has_only_wal(path)) {
+            checked?;
+        }
     }
 
     let (mut conn, _) = connect(path, OpenFlags::SQLITE_OPEN_CREATE)?;
@@ -82,6 +87,18 @@ pub(crate) fn has_content(path: &Path) -> Result<bool> {
         1..MIN_DB_BYTES => Err(Error::NotADatabase),
         _ => Ok(true),
     }
+}
+
+/// DB 옆에 내용이 있는 -wal만 있고 -journal은 없는지 본다.
+fn has_only_wal(path: &Path) -> bool {
+    let beside = |suffix| {
+        let mut file = path.as_os_str().to_owned();
+        file.push(suffix);
+        fs::metadata(file)
+    };
+    // -journal이 있으면 연결만 해도 SQLite가 그 내용을 거부할 DB에 되돌려 쓸 수 있다.
+    beside("-journal").is_err_and(|e| e.kind() == ErrorKind::NotFound)
+        && beside("-wal").is_ok_and(|m| m.len() > 0)
 }
 
 /// 읽고 쓰는 연결을 열어 확인하고 버전과 함께 돌려준다.
