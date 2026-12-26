@@ -1,0 +1,115 @@
+/* 글자와 배경의 대비는 밝은 화면과 어두운 화면 모두 4.5:1을 넘긴다. */
+:root {
+  color-scheme: light dark;
+  --back: #ffffff;
+  --text: #1f2328;
+  --quiet: #57606a;
+  --line: #d0d7de;
+  --notice-back: #fff8e1;
+  --notice-line: #9a6700;
+  --button-back: #f6f8fa;
+  --button-line: #6e7781;
+  --focus: #0b5cad;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --back: #1c1f24;
+    --text: #e6e8eb;
+    --quiet: #a9b1ba;
+    --line: #3a4048;
+    --notice-back: #33290f;
+    --notice-line: #d9a93a;
+    --button-back: #2b3037;
+    --button-line: #8b949e;
+    --focus: #7db8ff;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--back);
+  color: var(--text);
+  font: 16px/1.6 "Malgun Gothic", "Apple SD Gothic Neo", system-ui, sans-serif;
+  /* 띄어쓰기에서 줄을 바꾸고, 긴 경로는 중간에서도 끊는다. */
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+
+header {
+  padding: 12px 24px;
+  border-bottom: 1px solid var(--line);
+}
+
+h1 {
+  margin: 0;
+  font-size: 1.125rem;
+}
+
+h2 {
+  margin: 0 0 8px;
+  font-size: 1.25rem;
+  line-height: 1.4;
+}
+
+p {
+  margin: 0 0 8px;
+}
+
+ol {
+  margin: 0 0 16px;
+  padding-left: 24px;
+}
+
+li {
+  margin-bottom: 4px;
+}
+
+main {
+  max-width: 720px;
+  padding: 24px;
+}
+
+#progress {
+  color: var(--quiet);
+}
+
+#notice:not(:empty) {
+  padding: 16px 24px;
+  border-bottom: 1px solid var(--line);
+  border-left: 6px solid var(--notice-line);
+  background: var(--notice-back);
+}
+
+#notice h2 {
+  font-size: 1rem;
+}
+
+#notice > * {
+  max-width: 720px;
+}
+
+button {
+  max-width: 100%;
+  margin-bottom: 8px;
+  padding: 8px 16px;
+  border: 1px solid var(--button-line);
+  border-radius: 6px;
+  background: var(--button-back);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+button:hover {
+  border-color: var(--text);
+}
+
+:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
+}

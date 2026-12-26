@@ -7,8 +7,9 @@ use serde_json::{Value, json};
 
 const CONFIG: &str = include_str!("../tauri.conf.json");
 
-// SPEC의 Plan 2에 정해 둔 값이다.
-const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+// SPEC의 Plan 2에 정해 둔 값에, 화면이 명령을 부를 때 쓰는 Tauri 내부 주소만 더했다.
+// WebView가 가로채는 주소라서 네트워크로 나가지 않는다.
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src ipc: http://ipc.localhost; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 fn config() -> Value {
     serde_json::from_str(CONFIG).unwrap()
@@ -30,14 +31,16 @@ fn no_capability_is_granted() {
     );
 }
 
+// 화면은 이 앱이 등록한 명령만 부른다. 플러그인 명령은 쓰지 않는다.
 #[test]
-fn tauri_api_is_not_exposed_to_the_page() {
-    assert_ne!(config()["app"]["withGlobalTauri"], true);
+fn page_calls_commands_without_plugins() {
+    assert_eq!(config()["app"]["withGlobalTauri"], true);
+    assert_eq!(config().get("plugins"), None);
 }
 
 #[test]
 fn page_is_local_only() {
     assert_eq!(config()["build"]["devUrl"], Value::Null);
     assert_eq!(config()["build"]["frontendDist"], "ui");
-    assert!(!CONFIG.contains("://"));
+    assert!(!CONFIG.replace("http://ipc.localhost", "").contains("://"));
 }

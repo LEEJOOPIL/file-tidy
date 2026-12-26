@@ -792,6 +792,98 @@ fn damage_in_the_db_is_not_blamed_on_the_copy() {
     assert_eq!(bytes(&copy), before);
 }
 
+/// 손상되었지만 SQLite가 손상이라고 알려 주지 않는 내용.
+const BROKEN: [&str; 5] = [
+    "UPDATE files SET path_key = CAST(x'ff' AS TEXT)",
+    "UPDATE tags SET name_key = CAST(x'ff' AS TEXT)",
+    "DROP TABLE file_tags",
+    "ALTER TABLE files DROP COLUMN volume_serial",
+    "ALTER TABLE files DROP COLUMN memo",
+];
+
+#[test]
+fn unreadable_copy_is_reported_as_damaged_and_kept() {
+    let only_in_a_copy = [
+        "DROP TABLE backup; CREATE TABLE backup (other)",
+        "DROP TABLE backup; CREATE TABLE backup (day); INSERT INTO backup VALUES (x'00')",
+        "CREATE TABLE kept (other)",
+        "CREATE TABLE kept (lost, total); INSERT INTO kept VALUES ('a', 'b')",
+        "CREATE TABLE kept (lost, total); INSERT INTO kept VALUES (-1, 2)",
+    ];
+    for sql in BROKEN.into_iter().chain(only_in_a_copy) {
+        let f = Fixture::with_old_copy();
+        open_copy(&f.copy()).execute_batch(sql).unwrap();
+        let before = bytes(&f.copy());
+        let result = daily(&f.conn, &f.copy());
+        assert!(
+            matches!(result, Err(Error::DamagedBackup)),
+            "{sql}: {result:?}"
+        );
+        assert_eq!(bytes(&f.copy()), before, "{sql}");
+    }
+
+    let (old, new) = (Fixture::with_old_copy(), Fixture::new());
+    let kept = Outcome::Kept { lost: 2, total: 2 };
+    assert_eq!(daily(&new.conn, &old.copy()).unwrap(), kept);
+    damage(&old.copy(), "kept");
+    let before = bytes(&old.copy());
+    let result = daily(&new.conn, &old.copy());
+    assert!(matches!(result, Err(Error::DamagedBackup)), "{result:?}");
+    assert_eq!(bytes(&old.copy()), before);
+}
+
+#[test]
+fn unreadable_db_is_not_blamed_on_the_copy() {
+    for sql in BROKEN {
+        let f = Fixture::with_old_copy();
+        f.conn.execute_batch(sql).unwrap();
+        let before = bytes(&f.copy());
+        let result = daily(&f.conn, &f.copy());
+        assert!(
+            matches!(result, Err(Error::Sqlite(_) | Error::DamagedDatabase)),
+            "{sql}: {result:?}"
+        );
+        assert_eq!(bytes(&f.copy()), before, "{sql}");
+    }
+}
+
+/// 지금 DB의 검사를 마친 뒤 사본에 쓰다 난 오류는 지금 DB의 손상으로 보이면 안 된다.
+#[test]
+fn error_after_copying_is_not_blamed_on_the_db() {
+    let f = Fixture::with_old_copy();
+    // 복사된 표에 날짜를 쓸 열이 없다.
+    f.conn.execute_batch("CREATE TABLE backup (other)").unwrap();
+    let result = daily(&f.conn, &f.copy());
+    assert!(matches!(result, Err(Error::DamagedBackup)), "{result:?}");
+    assert_eq!(f.copy_content(), f.content());
+}
+
+/// 잠긴 사본은 읽을 수 있지만 답을 기다린다고 표시할 수 없다.
+#[test]
+fn locked_copy_is_still_reported() {
+    let (old, new) = (Fixture::with_old_copy(), Fixture::new());
+    let before = bytes(&old.copy());
+    let other = open_copy(&old.copy());
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let outcome = daily(&new.conn, &old.copy()).unwrap();
+    assert_eq!(outcome, Outcome::KeptUnmarked { lost: 2, total: 2 });
+    other.close().unwrap();
+    assert_eq!(bytes(&old.copy()), before);
+    let kept = Outcome::Kept { lost: 2, total: 2 };
+    assert_eq!(daily(&new.conn, &old.copy()).unwrap(), kept);
+}
+
+/// 버전 번호가 깨져 음수가 된 사본도 비교하지 않고 덮어쓰면 안 된다.
+#[test]
+fn copy_with_a_negative_version_is_still_compared() {
+    let (old, new) = (Fixture::with_old_copy(), Fixture::new());
+    open_copy(&old.copy())
+        .pragma_update(None, "user_version", -1)
+        .unwrap();
+    let kept = Outcome::Kept { lost: 2, total: 2 };
+    assert_eq!(daily(&new.conn, &old.copy()).unwrap(), kept);
+}
+
 /// 모든 표의 모든 값.
 fn dump(conn: &Connection) -> Vec<String> {
     let mut rows = Vec::new();

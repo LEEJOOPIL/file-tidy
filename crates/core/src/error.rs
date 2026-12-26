@@ -38,7 +38,8 @@ pub enum Error {
     BackupIsDatabase,
     /// 내용이 손상된 DB나 사본. 손상된 내용으로 성한 쪽을 덮어쓰지 않았다.
     DamagedDatabase,
-    /// `backup::daily`가 비교할 사본이 손상되었다. 지금 쓰는 DB의 손상이 아니다.
+    /// `backup::daily`가 사본의 내용을 읽거나 쓸 수 없었다. 표가 없거나 글자가 깨진 것도
+    /// 든다. 지금 쓰는 DB의 손상이 아니고, 그 DB가 멀쩡하다는 뜻도 아니다.
     DamagedBackup,
     NoBackup,
     /// 지금 DB에 태그나 메모가 있어, 덮어쓰지 않으려고 복구하지 않았다.

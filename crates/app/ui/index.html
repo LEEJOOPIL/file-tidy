@@ -2,8 +2,20 @@
 <html lang="ko">
   <head>
     <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>file-tidy</title>
+    <link rel="stylesheet" href="style.css">
     <script src="app.js" defer></script>
   </head>
-  <body></body>
+  <body>
+    <header><h1>file-tidy</h1></header>
+    <!-- 내용이 바뀔 때 화면 낭독기가 읽도록 빈 채로 미리 둔다. -->
+    <section id="notice" role="alert"></section>
+    <main>
+      <p id="progress" role="status"></p>
+      <!-- 제목으로 초점을 옮겨 읽게 하므로 role을 함께 쓰지 않는다. 두 번 읽힌다. -->
+      <section id="problem"></section>
+      <p id="disconnected" role="alert" hidden>프로그램에서 답이 없습니다. 앱을 닫고 다시 켜 주세요.</p>
+    </main>
+  </body>
 </html>

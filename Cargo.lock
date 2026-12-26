@@ -748,9 +748,13 @@ dependencies = [
 name = "file-tidy-app"
 version = "0.1.0"
 dependencies = [
+ "file-tidy-core",
+ "serde",
  "serde_json",
  "tauri",
  "tauri-build",
+ "tempfile",
+ "windows",
 ]
 
 [[package]]
