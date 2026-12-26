@@ -66,6 +66,9 @@ pub fn open(path: &Path) -> Result<Connection> {
     }
 
     let (mut conn, _) = connect(path, OpenFlags::SQLITE_OPEN_CREATE)?;
+    // connect는 스키마를 읽지 않아 스키마가 깨진 DB는 아래에서 거부한다.
+    // 이때도 닫으면서 -wal이 DB에 합쳐지지 않게 끝까지 성공할 때까지 체크포인트를 끈다.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     conn.pragma_update(None, "foreign_keys", true)?;
     conn.pragma_update(None, "journal_mode", "wal")?;
     // 두 프로세스가 동시에 만들 수 있으므로 쓰기 잠금을 잡은 뒤 버전을 다시 본다.
@@ -76,6 +79,7 @@ pub fn open(path: &Path) -> Result<Connection> {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     tx.commit()?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
     Ok(conn)
 }
 

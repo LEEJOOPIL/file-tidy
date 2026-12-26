@@ -378,6 +378,90 @@ fn damaged_db_with_useless_wal_is_refused() {
     }
 }
 
+/// 버전은 읽히지만 스키마가 깨진 DB는 연결한 뒤에야 거부한다. 이때도 닫으면서
+/// `-wal`을 DB에 합치면 안 된다.
+#[test]
+fn db_with_broken_schema_and_wal_is_refused_untouched() {
+    let (_dir, path) = temp_db();
+    let conn = db::open(&path).unwrap();
+    // DB가 크면 SQLite가 잘린 파일에 체크포인트하지 않으므로 파일 하나만 넣는다.
+    conn.execute_batch(
+        "INSERT INTO roots (id, path) VALUES (1, 'r');
+         INSERT INTO files (id, root_id, path, name, name_key, path_key, size, modified_ms)
+         VALUES (1, 1, 'f', 'f', 'f', 'f', 0, 0);",
+    )
+    .unwrap();
+    conn.close().unwrap();
+    let conn = db::open(&path).unwrap();
+    let page: usize = pragma(&conn, "page_size").parse().unwrap();
+    conn.execute("UPDATE files SET memo = '고친 메모' WHERE id = 1", [])
+        .unwrap();
+    let (main, wal) = (bytes(&path), bytes(&wal_of(&path)));
+    conn.close().unwrap();
+    // -wal은 머리말 32바이트 뒤에 프레임이 이어지고, 프레임은 쪽 번호로 시작하는
+    // 24바이트 머리말과 페이지다. 1페이지가 없어야 깨진 스키마가 그대로 보인다.
+    let mut frames = wal[32..].chunks(24 + page).peekable();
+    assert!(frames.peek().is_some());
+    assert!(frames.all(|f| f[..4] != 1u32.to_be_bytes()));
+
+    let mut broken = main.clone();
+    broken[100..page].fill(0xff);
+    let mut changed = vec![];
+    for (state, content) in [
+        ("1페이지 안에서 잘림(512)", &main[..512]),
+        ("1페이지 안에서 잘림(3000)", &main[..3000]),
+        ("1페이지 손상, 끝 없음", &broken[..main.len() - page]),
+        ("1페이지 손상", &broken[..]),
+    ] {
+        let (_dir, path) = temp_db();
+        put(&path, content);
+        put(&wal_of(&path), &wal);
+
+        // 연결해서 버전과 표시를 보는 확인은 통과하고 스키마에서 실패하는 상태여야 한다.
+        let (_copy_dir, copy) = temp_db();
+        put(&copy, content);
+        put(&wal_of(&copy), &wal);
+        let conn = Connection::open(&copy).unwrap();
+        assert_eq!(pragma(&conn, "user_version"), SCHEMA_VERSION.to_string());
+        assert_eq!(pragma(&conn, "application_id"), 0x4654_4459.to_string());
+        conn.prepare("SELECT * FROM files").expect_err(state);
+        drop(conn);
+
+        let err = db::open(&path).expect_err(state);
+        assert!(
+            matches!(&err, Error::Sqlite(e)
+                if e.sqlite_error_code() == Some(ErrorCode::DatabaseCorrupt)),
+            "{state}: {err:?}"
+        );
+        // 체크포인트가 돌면 -wal이 지워진다.
+        let wal_kept = wal_of(&path).exists() && bytes(&wal_of(&path)) == wal;
+        if bytes(&path) != content || !wal_kept {
+            changed.push(state);
+        }
+    }
+    assert!(changed.is_empty(), "거부했는데 바뀌었다: {changed:?}");
+}
+
+/// 열린 DB를 닫으면 `-wal`이 합쳐져 파일 하나만 남는다.
+#[test]
+fn closing_an_opened_db_merges_wal() {
+    let (dir, path) = temp_db();
+    // 새로 만든 DB와 이미 있는 DB.
+    for name in ["a", "b"] {
+        let conn = db::open(&path).unwrap();
+        conn.execute("INSERT INTO tags (name, name_key) VALUES (?1, ?1)", [name])
+            .unwrap();
+        assert!(!bytes(&wal_of(&path)).is_empty());
+        conn.close().unwrap();
+        assert_eq!(file_names(&dir).len(), 1);
+    }
+    let conn = db::open(&path).unwrap();
+    let tags: i64 = conn
+        .query_row("SELECT count(*) FROM tags", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(tags, 2);
+}
+
 #[test]
 fn foreign_sqlite_db_is_refused() {
     // 버전 0인 DB와, 우연히 같은 버전 번호를 쓰는 다른 프로그램의 DB.
