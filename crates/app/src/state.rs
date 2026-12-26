@@ -1,7 +1,7 @@
 //! 앱의 상태와 시작 순서. 창을 쓰지 않아서 폴더만 있으면 테스트할 수 있다.
 
 use std::{
-    fs,
+    fs, mem,
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     sync::{Mutex, MutexGuard, PoisonError},
@@ -14,7 +14,7 @@ use file_tidy_core::{
 };
 use serde::Serialize;
 
-use crate::message::{self, BUSY, CANT_OPEN, FULL, LOCKED, Message, READ_ONLY};
+use crate::message::{self, Message, NOT_CONTENT};
 
 /// 한 번에 하나만 하는 작업.
 #[derive(Clone, Copy)]
@@ -116,6 +116,10 @@ impl AppState {
         // 여는 중에 패닉해도 화면이 "여는 중"에 머물지 않게 한다.
         let result = catch_unwind(AssertUnwindSafe(work));
         if let Err(problem) = result.unwrap_or_else(|_| Err(message::crashed())) {
+            // 연결을 닫으면 SQLite가 -wal을 손상된 DB에 합칠 수 있어 일부러 닫지 않는다.
+            // 앱이 끝나면 운영체제가 파일을 놓는다.
+            mem::forget(lock(&self.reader).take());
+            mem::forget(lock(&self.writer).take());
             self.block(problem);
         }
     }
@@ -136,7 +140,6 @@ impl AppState {
 
         fs::create_dir_all(folder).map_err(|e| failed(e.into()))?;
         // 새 DB를 두 연결이 동시에 만들면 실패할 수 있어 차례로 연다.
-        // 막혔을 때도 연결을 닫지 않는다. 닫으면 SQLite가 -wal을 손상된 DB에 합칠 수 있다.
         let mut writer = lock(&self.writer);
         let writer = writer.insert(db::open(&path).map_err(failed)?);
         *lock(&self.reader) = Some(db::open(&path).map_err(failed)?);
@@ -171,17 +174,14 @@ fn has_backup(copy: &Path) -> bool {
 }
 
 /// `backup::daily`의 오류 가운데 DB의 손상이 아니라서 계속 써도 되는 것.
-/// 여기에 없는 오류는 DB가 손상되었다는 뜻일 수 있다.
+/// 여기에 없는 오류는 지금 DB의 내용을 읽지 못했다는 뜻일 수 있다.
 fn can_go_on(error: &Error) -> bool {
     match error {
         Error::DamagedBackup
         | Error::Io(_)
         | Error::ForeignDatabase
         | Error::NewerVersion { .. } => true,
-        _ => matches!(
-            message::sqlite_code(error),
-            Some(BUSY | LOCKED | READ_ONLY | CANT_OPEN | FULL)
-        ),
+        _ => message::sqlite_code(error).is_some_and(|code| NOT_CONTENT.contains(&code)),
     }
 }
 
@@ -193,6 +193,9 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::message::{
+        BUSY, CANT_OPEN, FULL, IO, LOCKED, NO_MEMORY, PERMISSION, PROTOCOL, READ_ONLY,
+    };
 
     // 아래 도우미는 임시 폴더의 DB 파일만 다룬다. 사용자 파일이 아니므로 허용한다.
     #[allow(clippy::disallowed_methods)]
@@ -372,19 +375,15 @@ mod tests {
 
     /// 안내한 순서대로 하면 백업에 태그와 메모가 있다고 알린다.
     #[test]
-    #[allow(clippy::disallowed_methods)]
     fn moving_the_damaged_db_reports_what_the_backup_has() {
-        let data = Data::with_backup();
-        Data::damage_after_first_page(&data.db());
-        problem(&data.start());
-        let moved = data.0.path().join("옮긴 폴더");
-        fs::create_dir(&moved).unwrap();
-        for name in ["meta.db", "meta.db-wal", "meta.db-shm"] {
-            let from = data.folder().join(name);
-            if from.exists() {
-                std::fs::rename(from, moved.join(name)).unwrap();
-            }
-        }
+        let old = Data::with_backup();
+        Data::damage_after_first_page(&old.db());
+        problem(&old.start());
+        // 막힌 연결은 테스트가 끝날 때까지 열려 있어 Windows에서는 DB를 옮길 수 없다.
+        // 옮긴 뒤와 똑같이 백업만 있는 폴더를 만든다.
+        let data = Data::new();
+        fs::create_dir_all(data.folder()).unwrap();
+        put(&data.copy(), &bytes(&old.copy()));
         let state = data.start();
         assert_eq!(stored(&state), Some(Outcome::Kept { lost: 4, total: 4 }));
     }
@@ -452,22 +451,87 @@ mod tests {
         assert_eq!(bytes(&data.copy()), before);
     }
 
+    /// 손상되었지만 SQLite가 손상이라고 알려 주지 않는 내용.
+    const BROKEN: [&str; 3] = [
+        "UPDATE files SET path_key = CAST(x'ff' AS TEXT) WHERE id = 1",
+        "DROP TABLE file_tags",
+        "ALTER TABLE files DROP COLUMN volume_serial",
+    ];
+
+    /// 사본만 읽을 수 없는데 멀쩡한 DB를 옮기라고 하면 안 된다.
+    #[test]
+    fn unreadable_copy_does_not_block_the_db() {
+        for sql in BROKEN
+            .into_iter()
+            .chain(["CREATE TABLE kept (lost, total); INSERT INTO kept VALUES ('a', 'b')"])
+        {
+            let data = Data::with_backup();
+            let copy = Connection::open(data.copy()).unwrap();
+            copy.execute_batch(sql).unwrap();
+            copy.close().unwrap();
+            let before = (bytes(&data.db()), bytes(&data.copy()));
+            let state = data.start();
+            let expected = message::backup_failed(&Error::DamagedBackup);
+            assert_eq!(notice(&state), Some(expected), "{sql}");
+            assert_eq!((bytes(&data.db()), bytes(&data.copy())), before, "{sql}");
+        }
+    }
+
     /// 손상되었다고 알려 주지 않는 오류도 계속 쓰게 두지 않는다.
     #[test]
     fn unknown_backup_error_blocks() {
-        let data = Data::with_backup();
-        let conn = data.open();
-        // UTF-8이 아닌 글자가 든 DB.
-        conn.execute(
-            "UPDATE files SET path_key = CAST(x'ff' AS TEXT) WHERE id = 1",
-            [],
-        )
-        .unwrap();
-        conn.close().unwrap();
-        let before = bytes(&data.copy());
-        let shown = problem(&data.start());
-        assert!(shown.title.contains("손상되었을 수"), "{shown:?}");
-        assert_eq!(bytes(&data.copy()), before);
+        for sql in BROKEN {
+            let data = Data::with_backup();
+            let conn = data.open();
+            conn.execute_batch(sql).unwrap();
+            conn.close().unwrap();
+            let before = bytes(&data.copy());
+            let shown = problem(&data.start());
+            assert!(shown.title.contains("손상되었을 수"), "{sql}: {shown:?}");
+            assert_eq!(bytes(&data.copy()), before, "{sql}");
+        }
+    }
+
+    /// 강제 종료된 뒤라 -wal이 남은 손상된 DB. 연결을 닫으면 -wal이 DB에 합쳐진다.
+    #[test]
+    fn blocked_db_keeps_its_wal() {
+        let source = Data::with_backup();
+        let conn = source.open();
+        conn.execute("INSERT INTO roots (id, path) VALUES (2, 's')", [])
+            .unwrap();
+        let data = Data::new();
+        fs::create_dir_all(data.folder()).unwrap();
+        for name in ["meta.db", "meta.db-wal", "meta-backup.db"] {
+            put(
+                &data.folder().join(name),
+                &bytes(&source.folder().join(name)),
+            );
+        }
+        Data::damage_after_first_page(&data.db());
+        let wal = data.folder().join("meta.db-wal");
+        let files = || [data.db(), wal.clone(), data.copy()].map(|path| bytes(&path));
+        let before = files();
+        assert!(!before[1].is_empty());
+
+        let state = data.start();
+        problem(&state);
+        assert_eq!(files(), before);
+        drop(state);
+        assert_eq!(files(), before);
+    }
+
+    #[test]
+    fn page_keeps_asking_during_the_backup() {
+        let state = AppState::new();
+        state.run(|| {
+            lock(&state.inner).phase = Phase::Ready;
+            let status = state.status();
+            assert_eq!((status.phase, status.busy), ("ready", true));
+            assert_eq!(status.progress, message::CHECKING_BACKUP);
+            Ok(())
+        });
+        assert_eq!(notice(&state), None);
+        assert!(!state.status().busy);
     }
 
     #[test]
@@ -494,9 +558,14 @@ mod tests {
             (cant_open.into(), CANT_OPEN),
             (full, FULL),
             (read_only, READ_ONLY),
+            (Error::Sqlite(std::io::Error::other("").into()), IO),
         ] {
             assert_eq!(message::sqlite_code(&error), Some(code), "{error:?}");
             assert!(can_go_on(&error), "{error:?}");
+        }
+        // 테스트에서 일으키기 어려운 오류는 목록에 있는지만 본다.
+        for code in [PERMISSION, LOCKED, NO_MEMORY, PROTOCOL] {
+            assert!(NOT_CONTENT.contains(&code), "{code}");
         }
         for error in [
             Error::DamagedBackup,

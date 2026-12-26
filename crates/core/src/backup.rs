@@ -34,7 +34,9 @@ pub enum Outcome {
 
 /// 오늘 만든 사본이 없으면 지금 DB의 내용으로 사본을 만들거나 바꾼다.
 /// 한 번 `Kept`를 내면 사용자가 답할 때까지 백업하지 않는다.
-/// 사본이 손상되어 비교할 수 없으면 그대로 두고 `DamagedBackup`을 낸다.
+/// 사본의 내용을 읽을 수 없어 비교하지 못하면 그대로 두고 `DamagedBackup`을 낸다.
+/// 내용을 읽지 못했다는 그 밖의 오류는 지금 DB에서 난 것이다. 잠김, 권한, 디스크처럼 내용과
+/// 상관없는 오류는 어느 파일의 것인지 구별하지 않는다.
 /// 복사를 마치기 전에 실패하면 이전 사본이 그대로 남는다. 복사한 뒤 날짜를 쓰거나 저널
 /// 설정을 되돌리다 실패해도 오류를 내지만, 이때 사본은 이미 온전한 새 내용이다.
 pub fn daily(conn: &Connection, copy: &Path) -> Result<Outcome> {
@@ -61,18 +63,32 @@ pub fn daily(conn: &Connection, copy: &Path) -> Result<Outcome> {
             return Ok(Outcome::AlreadyMade);
         }
     }
-    write(&from, &mut to, &today)?;
+    check_content(&from)?;
+    // 지금 DB는 바로 위에서 같은 시점의 내용을 검사했다.
+    write(&from, &mut to, &today).map_err(blame_copy)?;
     Ok(Outcome::Made)
 }
 
-/// 사본을 열거나 읽다 만난 손상을 지금 쓰는 DB의 손상과 구별한다.
+/// 사본을 다루다 만난 오류를 지금 쓰는 DB의 손상과 구별한다. 손상된 내용은 표가 없거나
+/// 글자를 읽을 수 없다는 오류로도 나타나므로, 내용과 상관없는 오류만 그대로 둔다.
 fn blame_copy(e: Error) -> Error {
     match e {
         // 머리말이 깨진 사본은 DB 파일로 보이지 않는다.
         Error::NotADatabase => Error::DamagedBackup,
-        Error::Sqlite(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseCorrupt) => {
-            Error::DamagedBackup
-        }
+        Error::Sqlite(e) => match e.sqlite_error_code() {
+            Some(
+                ErrorCode::PermissionDenied
+                | ErrorCode::DatabaseBusy
+                | ErrorCode::DatabaseLocked
+                | ErrorCode::OutOfMemory
+                | ErrorCode::ReadOnly
+                | ErrorCode::SystemIoFailure
+                | ErrorCode::DiskFull
+                | ErrorCode::CannotOpen
+                | ErrorCode::FileLockingProtocolFailed,
+            ) => Error::Sqlite(e),
+            _ => Error::DamagedBackup,
+        },
         e => e,
     }
 }
@@ -83,6 +99,7 @@ pub fn replace(conn: &Connection, copy: &Path) -> Result<()> {
     let (mut to, _) = open_copy(conn, copy)?;
     let today = today(conn)?;
     let from = conn.unchecked_transaction()?;
+    check_content(&from)?;
     write(&from, &mut to, &today)
 }
 
@@ -147,7 +164,8 @@ fn open_copy(conn: &Connection, copy: &Path) -> Result<(Connection, bool)> {
     if version == 0 && pages > 0 {
         return Err(Error::ForeignDatabase);
     }
-    Ok((to, version > 0))
+    // 손상되어 음수가 된 버전도 내용이 있는 사본이다.
+    Ok((to, version != 0))
 }
 
 fn refuse_same_file(conn: &Connection, copy: &Path) -> Result<()> {
@@ -225,7 +243,8 @@ fn kept(copy: &Connection) -> Result<Option<Outcome>> {
         return Ok(None);
     }
     let kept = copy.query_row("SELECT lost, total FROM kept", [], |r| {
-        let (lost, total): (i64, i64) = (r.get(0)?, r.get(1)?);
+        // 손상되어 음수가 된 수는 여기서 오류가 된다.
+        let (lost, total): (u32, u32) = (r.get(0)?, r.get(1)?);
         Ok(Outcome::Kept {
             lost: lost as usize,
             total: total as usize,
@@ -252,8 +271,8 @@ fn has_table(copy: &Connection, name: &str) -> Result<bool> {
     Ok(copy.query_row(sql, [name], |r| r.get(0))?)
 }
 
+/// `check_content`로 검사한 `from`의 내용을 사본에 쓴다.
 fn write(from: &Connection, to: &mut Connection, today: &str) -> Result<()> {
-    check_content(from)?;
     // 사본에 바로 쓰지만 한 트랜잭션이라, 실패하거나 강제 종료되면 이전 내용으로 돌아간다.
     if Backup::new(from, to)?.step(-1)? != StepResult::Done {
         let busy = ffi::Error::new(ffi::SQLITE_BUSY);

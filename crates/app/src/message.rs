@@ -12,7 +12,8 @@ pub const CHECKING_BACKUP: &str = "태그와 메모의 백업을 확인하는 �
 pub const READY: &str = "파일 목록을 열었습니다. 폴더 추가와 검색은 아직 쓸 수 없습니다.";
 
 const OPEN_FOLDER_STEP: &str = "[데이터 폴더 열기]를 누릅니다.";
-const CLOSE_STEP: &str = "이 앱을 닫습니다.";
+const CLOSE_STEP: &str =
+    "닫으면 이 안내가 보이지 않으니 아래 순서를 적어 두거나 사진을 찍은 뒤 이 앱을 닫습니다.";
 
 /// 전체 화면 안내나 알림 띠에 보일 내용.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -44,7 +45,7 @@ pub fn open_failed(error: &Error, has_backup: bool) -> Message {
         ),
         Error::ForeignDatabase => (
             "파일 목록을 열지 못했습니다",
-            "데이터 폴더의 meta.db가 file-tidy의 파일이 아니라서 열지 않았습니다. 파일은 바꾸지 않았습니다.".into(),
+            "데이터 폴더의 meta.db가 손상되었거나 file-tidy의 파일이 아니어서 열지 않았습니다. 데이터 폴더의 파일은 옮기거나 지우지 마세요.".into(),
         ),
         _ => (
             "파일 목록을 열지 못했습니다",
@@ -58,7 +59,7 @@ pub fn open_failed(error: &Error, has_backup: bool) -> Message {
         title,
         body: vec![body],
         steps: vec![],
-        open_folder: matches!(error, Error::ForeignDatabase),
+        open_folder: false,
     }
 }
 
@@ -172,7 +173,7 @@ pub fn backup_failed(error: &Error) -> Message {
         ),
         _ => (
             "백업을 마치지 못했습니다",
-            format!("{} 앱을 다시 켜면 다시 백업합니다.", reason(error)),
+            format!("{} {}", reason(error), retry(error)),
         ),
     };
     let move_copy = matches!(error, Error::DamagedBackup | Error::ForeignDatabase);
@@ -193,6 +194,21 @@ pub fn backup_failed(error: &Error) -> Message {
         open_folder: move_copy,
     }
 }
+
+/// 다시 백업하려면 할 일. 다시 켜기만 해서는 풀리지 않는 것은 먼저 풀게 한다.
+fn retry(error: &Error) -> &'static str {
+    let no_permission = matches!(error, Error::Io(e) if e.kind() == ErrorKind::PermissionDenied);
+    match sqlite_code(error) {
+        Some(READ_ONLY) => {
+            "데이터 폴더와 meta-backup.db의 읽기 전용을 푼 뒤 앱을 다시 켜면 다시 백업합니다."
+        }
+        Some(PERMISSION | CANT_OPEN) => ASK_PERMISSION,
+        _ if no_permission => ASK_PERMISSION,
+        _ => "앱을 다시 켜면 다시 백업해 봅니다.",
+    }
+}
+
+const ASK_PERMISSION: &str = "데이터 폴더와 meta-backup.db를 읽고 쓸 권한이 있는지 확인한 뒤 앱을 다시 켜면 다시 백업해 봅니다.";
 
 pub fn folder_not_opened(folder: &Path) -> String {
     format!(
@@ -215,7 +231,10 @@ fn reason(error: &Error) -> String {
             }
         },
         Error::Sqlite(_) => match sqlite_code(error) {
-            Some(BUSY | LOCKED) => "다른 프로그램이 파일을 쓰고 있습니다.",
+            Some(BUSY | LOCKED | PROTOCOL) => "다른 프로그램이 파일을 쓰고 있습니다.",
+            Some(PERMISSION) => "접근 권한이 없습니다.",
+            Some(NO_MEMORY) => "메모리가 부족합니다.",
+            Some(IO) => "파일을 읽거나 쓰지 못했습니다.",
             Some(READ_ONLY) => "파일이 읽기 전용입니다.",
             Some(CANT_OPEN) => "파일을 열 수 없습니다.",
             Some(FULL) => "디스크에 남은 공간이 없습니다.",
@@ -228,11 +247,20 @@ fn reason(error: &Error) -> String {
 }
 
 // SQLite 문서에 정해진 결과 코드. https://sqlite.org/rescode.html
+pub const PERMISSION: i32 = 3;
 pub const BUSY: i32 = 5;
 pub const LOCKED: i32 = 6;
+pub const NO_MEMORY: i32 = 7;
 pub const READ_ONLY: i32 = 8;
+pub const IO: i32 = 10;
 pub const FULL: i32 = 13;
 pub const CANT_OPEN: i32 = 14;
+pub const PROTOCOL: i32 = 15;
+
+/// 파일의 내용과 상관없는 오류. `backup::daily`가 사본의 손상으로 바꾸지 않는 것과 같다.
+pub const NOT_CONTENT: [i32; 9] = [
+    PERMISSION, BUSY, LOCKED, NO_MEMORY, READ_ONLY, IO, FULL, CANT_OPEN, PROTOCOL,
+];
 
 /// SQLite가 낸 오류면 그 결과 코드.
 pub fn sqlite_code(error: &Error) -> Option<i32> {
@@ -268,6 +296,7 @@ mod tests {
         let errors = vec![
             sqlite_error("SELECT * FROM no_such_table"),
             sqlite_error("SELECT 'english'"),
+            Error::Sqlite(io::Error::other("english").into()),
             Error::Io(io::Error::from(ErrorKind::PermissionDenied)),
             Error::Io(io::Error::from(ErrorKind::StorageFull)),
             Error::Io(io::Error::from_raw_os_error(5)),
@@ -374,6 +403,42 @@ mod tests {
         ] {
             assert!(text.contains(part), "{part}: {text}");
         }
+    }
+
+    /// 머리말이 깨진 DB도 다른 프로그램의 DB로 보인다.
+    #[test]
+    fn foreign_db_may_be_damaged_and_is_not_moved() {
+        let text = all_text(&open_failed(&Error::ForeignDatabase, true));
+        assert!(text.contains("손상되었거나"), "{text}");
+        assert!(text.contains("옮기거나 지우지 마세요"), "{text}");
+    }
+
+    /// 앱을 닫으면 나머지 순서를 볼 수 없다.
+    #[test]
+    fn steps_are_noted_before_closing_the_app() {
+        for m in [
+            open_failed(&Error::DamagedDatabase, true),
+            backup_failed(&Error::DamagedBackup),
+        ] {
+            let close = m.steps.iter().find(|s| s.contains("앱을 닫습니다"));
+            assert!(
+                close.unwrap().contains("적어 두거나 사진을 찍은 뒤"),
+                "{m:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_or_forbidden_backup_is_fixed_first() {
+        let read_only = Connection::open_in_memory()
+            .unwrap()
+            .execute_batch("PRAGMA query_only = 1; CREATE TABLE t (a)")
+            .unwrap_err();
+        let text = all_text(&backup_failed(&read_only.into()));
+        assert!(text.contains("읽기 전용을 푼 뒤"), "{text}");
+        let denied = Error::Io(ErrorKind::PermissionDenied.into());
+        let text = all_text(&backup_failed(&denied));
+        assert!(text.contains("권한이 있는지 확인한 뒤"), "{text}");
     }
 
     /// 사본에서 멈춰 DB는 확인하지 않았다.

@@ -1,6 +1,7 @@
 "use strict";
 
-const { invoke } = window.__TAURI__.core;
+// 없으면 아래 refresh에서 답이 없다고 알린다.
+const { invoke } = window.__TAURI__?.core ?? {};
 const byId = (id) => document.getElementById(id);
 
 // 준비 신호. CSP가 동작하는 것을 확인하고, DB를 연 뒤의 첫 화면까지 그려야 제목을 바꾼다.
