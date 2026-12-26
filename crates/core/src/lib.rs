@@ -3,8 +3,11 @@
 //! 사용자 파일은 암호화되어 있으므로 내용을 읽거나 고치거나 옮기거나 지우지 않는다.
 //! 이 규칙은 저장소 루트의 `clippy.toml`이 강제한다.
 
+#![deny(unsafe_code)]
+
 pub mod db;
 mod error;
+pub mod platform;
 pub mod roots;
 pub mod text;
 pub mod walk;

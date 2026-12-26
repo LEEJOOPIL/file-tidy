@@ -225,6 +225,319 @@ fn new_child_takes_only_its_files_from_inactive_parent() {
     assert_eq!(fx.tagged_files(), before);
 }
 
+fn link_dir(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(target, link).unwrap();
+}
+
+/// `path`를 등록하면 이미 등록된 `root`와 겹친다고 거부하는지 본다.
+fn assert_overlaps(fx: &mut Fixture, path: &Path, root: &Path) {
+    let before = fx.active_ids();
+    let result = fx.add(path);
+    assert!(
+        matches!(&result, Err(Error::Overlaps(p)) if Path::new(p) == root),
+        "{path:?}: {result:?}"
+    );
+    assert_eq!(fx.active_ids(), before);
+}
+
+#[test]
+fn links_to_an_active_root_are_refused() {
+    let mut fx = Fixture::new();
+    let (parent, root, child) = (fx.folder("a"), fx.folder("a/b"), fx.folder("a/b/c"));
+    let links = fx.folder("links");
+    let link = |name: &str, target: &Path| {
+        let link = links.join(name);
+        link_dir(target, &link);
+        link
+    };
+    let to_same = link("same", &root);
+    let to_parent = link("parent", &parent);
+    let to_child = link("child", &child);
+    let id = fx.add(&root).unwrap();
+    for path in [&to_same, &to_parent, &to_child] {
+        assert_overlaps(&mut fx, path, &root);
+    }
+
+    // 링크로 등록한 폴더도 실제 경로와 겹친다.
+    roots::remove(&fx.conn, id).unwrap();
+    let other = fx.folder("other");
+    let to_other = link("other", &other);
+    fx.add(&to_other).unwrap();
+    assert_overlaps(&mut fx, &other, &to_other);
+}
+
+#[test]
+fn removed_root_comes_back_through_a_link() {
+    let mut fx = Fixture::new();
+    let root = fx.folder("a");
+    let link = fx.dir.path().join("link");
+    link_dir(&root, &link);
+    let file = root.join("x.txt");
+    let id = fx.add(&root).unwrap();
+    fx.insert_tagged_file(id, &file);
+    let before = fx.tagged_files();
+    roots::remove(&fx.conn, id).unwrap();
+
+    assert_eq!(fx.add(&link).unwrap(), id);
+    let listed = roots::list(&fx.conn).unwrap();
+    assert_eq!(listed.len(), 1);
+    // 저장한 경로는 처음 등록한 철자 그대로다.
+    assert_eq!(listed[0].path, root.to_str().unwrap());
+    assert_eq!(fx.tagged_files(), before);
+    assert_eq!(fx.root_of(&file), id);
+}
+
+/// 글자로는 뺀 폴더의 안쪽이고 실제로는 바깥쪽이다. 둘을 섞어 같다고 하면 안 된다.
+#[test]
+fn link_inside_a_removed_root_to_its_parent_is_another_root() {
+    let mut fx = Fixture::new();
+    let (parent, root) = (fx.folder("a"), fx.folder("a/b"));
+    let link = root.join("up");
+    link_dir(&parent, &link);
+    let file = root.join("x.txt");
+    let id = fx.add(&root).unwrap();
+    fx.insert_tagged_file(id, &file);
+    roots::remove(&fx.conn, id).unwrap();
+
+    let new_id = fx.add(&link).unwrap();
+    assert_ne!(new_id, id);
+    assert_eq!(fx.active_ids(), [new_id]);
+    assert_eq!(fx.root_of(&file), id);
+}
+
+/// 실제 경로로만 일부 겹치면 파일 행의 경로가 새 폴더의 철자와 다르므로 옮기지 않는다.
+#[test]
+fn files_do_not_move_to_a_root_that_overlaps_only_by_real_path() {
+    let mut fx = Fixture::new();
+    let (parent, root, child) = (fx.folder("a"), fx.folder("a/b"), fx.folder("a/b/c"));
+    let file = child.join("x.txt");
+    let id = fx.add(&root).unwrap();
+    fx.insert_tagged_file(id, &file);
+    let before = fx.tagged_files();
+    roots::remove(&fx.conn, id).unwrap();
+
+    for (name, target) in [("parent", &parent), ("child", &child)] {
+        let link = fx.dir.path().join(name);
+        link_dir(target, &link);
+        let new_id = fx.add(&link).unwrap();
+        assert_ne!(new_id, id);
+        assert_eq!(fx.root_of(&file), id);
+        assert_eq!(fx.tagged_files(), before);
+        roots::remove(&fx.conn, new_id).unwrap();
+    }
+}
+
+/// 다른 철자로 다시 켠 폴더는 저장된 철자를 쓴다. 그 철자가 아닌 파일 행은 받지 않는다.
+#[test]
+fn root_that_comes_back_takes_only_files_under_its_stored_path() {
+    let mut fx = Fixture::new();
+    let (root, child) = (fx.folder("a"), fx.folder("a/b"));
+    let link = fx.dir.path().join("link");
+    link_dir(&root, &link);
+    let id = fx.add(&link).unwrap();
+    roots::remove(&fx.conn, id).unwrap();
+    let file = child.join("x.txt");
+    let child_id = fx.add(&child).unwrap();
+    fx.insert_tagged_file(child_id, &file);
+    roots::remove(&fx.conn, child_id).unwrap();
+
+    assert_eq!(fx.add(&root).unwrap(), id);
+    assert_eq!(fx.root_of(&file), child_id);
+}
+
+/// 뺀 `a/link`를 다시 켜면 등록된 `a`와 겹친다. 이때는 `x`를 새 폴더로 등록한다.
+/// 등록된 폴더의 id가 뺀 폴더보다 크든 작든 결과가 같아야 한다.
+#[test]
+fn removed_link_inside_an_active_root_does_not_come_back() {
+    for parent_first in [false, true] {
+        let mut fx = Fixture::new();
+        let (parent, target) = (fx.folder("a"), fx.folder("x"));
+        let link = parent.join("link");
+        link_dir(&target, &link);
+        let file = link.join("f.txt");
+        if parent_first {
+            let id = fx.add(&parent).unwrap();
+            roots::remove(&fx.conn, id).unwrap();
+        }
+        let link_id = fx.add(&link).unwrap();
+        fx.insert_tagged_file(link_id, &file);
+        let before = fx.tagged_files();
+        roots::remove(&fx.conn, link_id).unwrap();
+        let parent_id = fx.add(&parent).unwrap();
+        assert_eq!(parent_id < link_id, parent_first);
+        assert_eq!(fx.root_of(&file), parent_id);
+
+        let id = fx.add(&target).unwrap();
+        assert!(id != link_id && id != parent_id, "{parent_first}: {id}");
+        let active: Vec<_> = roots::list(&fx.conn)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.id, PathBuf::from(r.path)))
+            .collect();
+        assert_eq!(active, [(parent_id, parent), (id, target)]);
+        assert_eq!(fx.root_of(&file), parent_id);
+        assert_eq!(fx.tagged_files(), before);
+    }
+}
+
+/// 다시 켤 수 없는 행은 건너뛰고, 같은 폴더를 가리키는 다음 행을 켠다.
+#[test]
+fn first_removed_root_that_can_come_back_is_used() {
+    let mut fx = Fixture::new();
+    let (parent, target) = (fx.folder("a"), fx.folder("x"));
+    let (inner, outer) = (parent.join("link"), fx.dir.path().join("link"));
+    link_dir(&target, &inner);
+    link_dir(&target, &outer);
+    let blocked = fx.add(&inner).unwrap();
+    roots::remove(&fx.conn, blocked).unwrap();
+    // `add`는 같은 폴더의 행을 또 만들지 않으므로 SQL로 넣는다.
+    fx.conn
+        .execute(
+            "INSERT INTO roots (path, active) VALUES (?1, 0)",
+            [outer.to_str().unwrap()],
+        )
+        .unwrap();
+    let outer_id = fx.conn.last_insert_rowid();
+    let parent_id = fx.add(&parent).unwrap();
+
+    assert_eq!(fx.add(&target).unwrap(), outer_id);
+    assert_eq!(fx.active_ids(), [outer_id, parent_id]);
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::{
+        path::{Component, Prefix},
+        process::{Command, Output},
+    };
+
+    use super::*;
+
+    fn run(program: &str, args: &[&str]) -> Output {
+        Command::new(program).args(args).output().unwrap()
+    }
+
+    #[test]
+    fn junction_to_an_active_root_is_refused() {
+        let mut fx = Fixture::new();
+        let root = fx.folder("a");
+        let link = fx.dir.path().join("junction");
+        let (link_text, root_text) = (link.to_str().unwrap(), root.to_str().unwrap());
+        let output = run("cmd", &["/C", "mklink", "/J", link_text, root_text]);
+        assert!(output.status.success(), "{output:?}");
+
+        let id = fx.add(&root).unwrap();
+        assert_overlaps(&mut fx, &link, &root);
+        roots::remove(&fx.conn, id).unwrap();
+        assert_eq!(fx.add(&link).unwrap(), id);
+    }
+
+    #[test]
+    fn verbatim_spelling_of_an_active_root_is_refused() {
+        let mut fx = Fixture::new();
+        let (root, child) = (fx.folder("a"), fx.folder("a/b"));
+        let verbatim = |path: &Path| {
+            // `\\?\` 경로에서는 `/`가 구분자가 아니다.
+            let text = path.to_str().unwrap().replace('/', r"\");
+            PathBuf::from(format!(r"\\?\{text}"))
+        };
+        let id = fx.add(&root).unwrap();
+        assert_overlaps(&mut fx, &verbatim(&root), &root);
+        assert_overlaps(&mut fx, &verbatim(&child), &root);
+        roots::remove(&fx.conn, id).unwrap();
+
+        assert_eq!(fx.add(&verbatim(&root)).unwrap(), id);
+        assert_overlaps(&mut fx, &child, &root);
+    }
+
+    /// 이 테스트가 연결한 드라이브 문자. 끝나면 이것만 푼다.
+    struct Drive {
+        letter: String,
+        release: fn(&str) -> Output,
+    }
+
+    impl Drive {
+        /// 비어 있는 문자를 Z부터 찾아 연결한다. 이미 쓰는 문자에는 연결이 실패한다.
+        fn map(map: impl Fn(&str) -> Output, release: fn(&str) -> Output) -> Self {
+            let mut failures = Vec::new();
+            for letter in ('D'..='Z').rev() {
+                let letter = format!("{letter}:");
+                if Path::new(&format!(r"{letter}\")).exists() {
+                    continue;
+                }
+                let output = map(&letter);
+                if output.status.success() {
+                    return Self { letter, release };
+                }
+                failures.push(output);
+            }
+            panic!("연결할 수 있는 드라이브 문자가 없다: {failures:?}");
+        }
+
+        fn root(&self) -> PathBuf {
+            PathBuf::from(format!(r"{}\", self.letter))
+        }
+    }
+
+    impl Drop for Drive {
+        fn drop(&mut self) {
+            let output = (self.release)(&self.letter);
+            assert!(
+                output.status.success() || std::thread::panicking(),
+                "{output:?}"
+            );
+        }
+    }
+
+    // 드라이브 문자를 두고 다투지 않도록 테스트 하나에서 차례로 확인한다.
+    #[test]
+    fn mapped_drives_to_an_active_root_are_refused() {
+        let mut fx = Fixture::new();
+        let (root, child) = (fx.folder("a"), fx.folder("a/b"));
+        let root_text = root.to_str().unwrap();
+        let id = fx.add(&root).unwrap();
+        {
+            let drive = Drive::map(
+                |letter| run("subst", &[letter, root_text]),
+                |letter| run("subst", &[letter, "/D"]),
+            );
+            assert_overlaps(&mut fx, &drive.root(), &root);
+            assert_overlaps(&mut fx, &drive.root().join("b"), &root);
+            roots::remove(&fx.conn, id).unwrap();
+            assert_eq!(fx.add(&drive.root()).unwrap(), id);
+            roots::remove(&fx.conn, id).unwrap();
+        }
+
+        let share = |path: &Path| {
+            let real = std::fs::canonicalize(path).unwrap();
+            let Some(Component::Prefix(prefix)) = real.components().next() else {
+                panic!("{real:?}");
+            };
+            let Prefix::VerbatimDisk(disk) = prefix.kind() else {
+                panic!("{real:?}");
+            };
+            let rest = real.strip_prefix(prefix.as_os_str()).unwrap();
+            let rest = rest.to_str().unwrap().trim_start_matches('\\');
+            PathBuf::from(format!(r"\\localhost\{}$\{rest}", char::from(disk)))
+        };
+        let (share_root, share_child) = (share(&root), share(&child));
+        let share_text = share_root.to_str().unwrap();
+        let share_id = fx.add(&share_root).unwrap();
+        let drive = Drive::map(
+            |letter| run("net", &["use", letter, share_text, "/persistent:no"]),
+            |letter| run("net", &["use", letter, "/delete", "/y"]),
+        );
+        assert_overlaps(&mut fx, &drive.root(), &share_root);
+        assert_overlaps(&mut fx, &drive.root().join("b"), &share_root);
+        roots::remove(&fx.conn, share_id).unwrap();
+        assert_eq!(fx.add(&drive.root()).unwrap(), share_id);
+        assert_overlaps(&mut fx, &share_child, &share_root);
+    }
+}
+
 #[test]
 fn removing_unknown_root_is_an_error() {
     let fx = Fixture::new();
