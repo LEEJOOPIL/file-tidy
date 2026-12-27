@@ -779,11 +779,6 @@ mod tests {
     }
 
     #[allow(clippy::disallowed_methods)]
-    fn move_file(from: &Path, to: &Path) {
-        std::fs::rename(from, to).unwrap();
-    }
-
-    #[allow(clippy::disallowed_methods)]
     fn remove_folder_with_files(path: &Path) {
         std::fs::remove_dir_all(path).unwrap();
     }
@@ -2707,7 +2702,7 @@ mod tests {
             "UPDATE files SET memo = CAST(x'2fff41' AS TEXT) WHERE id = 1",
             "INSERT INTO tags VALUES (1, CAST(x'2fff41' AS TEXT), 'a')",
         ] {
-            let lost = Lost::new();
+            let mut lost = Lost::new();
             drop(lost.start());
             let conn = lost.data.open();
             conn.execute_batch(sql).unwrap();
@@ -2721,16 +2716,13 @@ mod tests {
             assert!(!shown.steps.is_empty() && shown.open_folder);
             assert!(bytes(&lost.data.copy()) == copy);
 
-            // 앱을 닫고 DB 파일을 모두 옮긴 뒤 다시 켠다.
+            // 앱을 닫고 DB 파일을 모두 옮긴 뒤 다시 켠다. 막힌 앱은 프로세스가 끝나야 DB
+            // 파일을 놓아 Windows에서는 여기서 옮길 수 없다. 백업만 남은 폴더로 대신한다.
             drop(state);
-            let moved = lost.data.0.path().join("옮긴 곳");
-            fs::create_dir(&moved).unwrap();
-            for name in ["meta.db", "meta.db-wal", "meta.db-shm"] {
-                let from = lost.data.folder().join(name);
-                if from.exists() {
-                    move_file(&from, &moved.join(name));
-                }
-            }
+            let moved = Data::new();
+            fs::create_dir_all(moved.folder()).unwrap();
+            put(&moved.copy(), &copy);
+            lost.data = moved;
             let state = lost.data.start();
             assert!(state.status().can_choose);
             assert_eq!(restore(&state), Ok(()));
