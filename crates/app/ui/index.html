@@ -26,7 +26,10 @@
       <div id="making">
         <button id="new-folder" type="button" aria-describedby="edit-blocked">+ 새 폴더</button>
         <button id="new-note" type="button" aria-describedby="note-place edit-blocked">+ 새 노트</button>
+        <button id="paste-note" type="button" aria-describedby="clip edit-blocked">붙여넣기</button>
         <p id="note-place"></p>
+        <!-- 복사하거나 잘라낸 노트와 다음에 할 일. 폴더를 옮겨 다녀도 남는다. -->
+        <p id="clip" role="status"></p>
         <details id="tag-filter">
           <summary>태그로 좁히기</summary>
           <p id="filter-help">고른 태그가 모두 달린 파일만 나옵니다.</p>
@@ -49,7 +52,7 @@
         <p id="tree-failed" role="alert"></p>
         <!-- 정리용 폴더만 쓰는 사람에게는 필요 없어 접어 둔다. -->
         <details id="folder-pane">
-          <summary><h2>원본 폴더 훑기</h2></summary>
+          <summary><h2>폴더 추가</h2></summary>
           <p id="scan-about"></p>
           <button id="add-folder" type="button" aria-describedby="progress">원본 폴더 추가</button>
           <button id="start-scan" type="button" aria-describedby="progress">다시 훑기</button>
@@ -130,6 +133,8 @@
           <label for="note-body">본문</label>
           <textarea id="note-body" rows="12" autocomplete="off" spellcheck="false" aria-describedby="note-help edit-blocked"></textarea>
           <button id="save-note" type="button" aria-describedby="edit-blocked">저장</button>
+          <button id="copy-note" type="button" aria-describedby="edit-blocked">복사</button>
+          <button id="cut-note" type="button" aria-describedby="edit-blocked">잘라내기</button>
           <button id="delete-note" type="button" aria-describedby="edit-blocked">지우기</button>
           <p id="note-help">[저장]을 눌러야 저장됩니다.</p>
           <p id="note-saved" role="status"></p>
@@ -140,7 +145,8 @@
           <p id="details-about"></p>
           <button id="open-this" type="button">열기</button>
           <button id="show-this" type="button">폴더에서 보기</button>
-          <button id="unlink" type="button" aria-describedby="edit-blocked">이 폴더에서 빼기</button>
+          <button id="unlink" type="button" aria-describedby="unlink-help edit-blocked">삭제</button>
+          <p id="unlink-help">이 폴더에서만 없어집니다. 원본 파일과 태그, 메모는 그대로 남습니다.</p>
           <h3 id="tags-title">태그</h3>
           <p id="no-tags">아직 태그가 없습니다.</p>
           <ul id="tags" aria-labelledby="tags-title"></ul>
@@ -191,10 +197,12 @@
       <button id="delete-folder-cancel" type="button" autofocus>취소</button>
       <button id="delete-folder-confirm" type="button">지우기</button>
     </dialog>
-    <dialog id="delete-note-dialog" aria-labelledby="delete-note-title" aria-describedby="delete-note-name delete-note-detail">
+    <dialog id="delete-note-dialog" aria-labelledby="delete-note-title" aria-describedby="delete-note-name delete-note-folder delete-note-detail">
       <h2 id="delete-note-title">이 노트를 지울까요?</h2>
       <p><bdi id="delete-note-name"></bdi></p>
-      <p id="delete-note-detail">노트의 제목과 본문이 지워집니다. 아직 저장하지 않은 글도 사라집니다. 지운 노트는 여기서 되돌릴 수 없습니다.</p>
+      <!-- 노트는 여러 폴더에 있을 수 있어 어느 폴더에서 지우는지 알린다. -->
+      <p id="delete-note-folder"></p>
+      <div id="delete-note-detail"></div>
       <button id="delete-note-cancel" type="button" autofocus>취소</button>
       <button id="delete-note-confirm" type="button">지우기</button>
     </dialog>

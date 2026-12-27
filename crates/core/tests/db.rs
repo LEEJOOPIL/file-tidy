@@ -81,6 +81,7 @@ fn new_db_has_schema_and_settings() {
         "file_tags",
         "files",
         "folder_files",
+        "folder_notes",
         "folders",
         "notes",
         "roots",
@@ -130,6 +131,108 @@ fn version_1_db_gets_new_tables_and_keeps_tags_and_memos() {
         assert_eq!(schema(&conn), schema(&db::open(&new).unwrap()));
         conn.close().unwrap();
     }
+}
+
+/// 버전 2 프로그램이 만든 DB. 파일 `a`에 태그와 메모가 있고, 폴더 둘에 노트 셋이 있다.
+fn put_v2_db(path: &Path) {
+    let conn = Connection::open(path).unwrap();
+    let sql = include_str!("schema_v2.sql").replace("\r\n", "\n");
+    conn.execute_batch(&sql).unwrap();
+    conn.close().unwrap();
+}
+
+/// 한 열짜리 질의의 모든 줄.
+fn lines(conn: &Connection, sql: &str) -> Vec<String> {
+    conn.prepare(sql)
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+const FOLDERS: &str = "SELECT concat_ws('|', id, hex(uid), parent_id, name) FROM folders
+                       UNION ALL SELECT concat_ws('|', folder_id, file_id) FROM folder_files";
+
+#[test]
+fn version_2_db_keeps_every_note_in_its_folder() {
+    let (dir, path) = temp_db();
+    put_v2_db(&path);
+    let folders = lines(&Connection::open(&path).unwrap(), FOLDERS);
+    assert_eq!(folders.len(), 3);
+    // 두 번째는 이미 새 버전이 된 DB를 여는 경우다.
+    for _ in 0..2 {
+        let conn = db::open(&path).unwrap();
+        assert_eq!(pragma(&conn, "user_version"), SCHEMA_VERSION.to_string());
+        assert_eq!(annotated(&conn), ("메모".into(), "계약".into()));
+        assert_eq!(lines(&conn, FOLDERS), folders);
+        let notes = "SELECT concat_ws('|', id, hex(uid), title, body) FROM notes ORDER BY id";
+        assert_eq!(
+            lines(&conn, notes),
+            ["3|13|회의|첫 줄", "4|14|할 일|", "7|17|예산|표"]
+        );
+        let places = "SELECT concat_ws('|', folder_id, note_id) FROM folder_notes
+                      ORDER BY folder_id, note_id";
+        assert_eq!(lines(&conn, places), ["2|3", "2|7", "5|4"]);
+        let (_new_dir, new) = temp_db();
+        assert_eq!(schema(&conn), schema(&db::open(&new).unwrap()));
+        conn.close().unwrap();
+    }
+
+    // 버전 2 프로그램이 열 수 있는 사본이 하나 남는다.
+    assert_eq!(file_names(&dir).len(), 2);
+    let copy = path.with_file_name("메타 100%25#-v2.db");
+    let conn = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_eq!(pragma(&conn, "user_version"), "2");
+    assert_eq!(pragma(&conn, "integrity_check"), "ok");
+    assert_eq!(annotated(&conn), ("메모".into(), "계약".into()));
+    assert_eq!(lines(&conn, FOLDERS), folders);
+    let notes = "SELECT concat_ws('|', id, folder_id, title, body) FROM notes ORDER BY id";
+    assert_eq!(
+        lines(&conn, notes),
+        ["3|2|회의|첫 줄", "4|5|할 일|", "7|2|예산|표"]
+    );
+}
+
+/// 노트의 자리를 옮기다 실패하면 이전 버전의 프로그램으로도 열 수 있게 그대로 남아야 한다.
+#[test]
+fn failed_migration_leaves_the_version_2_db_as_it_was() {
+    let (_dir, path) = temp_db();
+    put_v2_db(&path);
+    let conn = Connection::open(&path).unwrap();
+    // 자리를 모두 옮긴 다음 열을 지울 때 실패한다.
+    conn.execute_batch("CREATE INDEX other ON notes (folder_id)")
+        .unwrap();
+    let before = (
+        schema(&conn),
+        lines(&conn, "SELECT concat_ws('|', id, folder_id) FROM notes"),
+    );
+    conn.close().unwrap();
+
+    assert!(matches!(db::open(&path), Err(Error::Sqlite(_))));
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(pragma(&conn, "user_version"), "2");
+    let after = (
+        schema(&conn),
+        lines(&conn, "SELECT concat_ws('|', id, folder_id) FROM notes"),
+    );
+    assert_eq!(after, before);
+}
+
+/// 버전 번호가 깨져 음수가 되면 어떤 표가 있는지 알 수 없어 구조를 바꾸지 않는다.
+#[test]
+fn negative_version_is_not_upgraded() {
+    let (dir, path) = temp_db();
+    put_v2_db(&path);
+    let conn = Connection::open(&path).unwrap();
+    conn.pragma_update(None, "user_version", -1).unwrap();
+    let before = schema(&conn);
+    conn.close().unwrap();
+    let conn = db::open(&path).unwrap();
+    assert_eq!(pragma(&conn, "user_version"), "-1");
+    assert_eq!(schema(&conn), before);
+    conn.close().unwrap();
+    assert_eq!(file_names(&dir).len(), 1);
 }
 
 /// 구조를 바꾸기 전에 남기는 사본. `n`번째로 만든 것이다.
@@ -400,11 +503,14 @@ fn folders_and_files_in_use_cannot_be_deleted() {
          VALUES (1, 1, '/r/f', 'f', 'f', '/r/f', 0, 0);
          INSERT INTO folders (id, parent_id, name) VALUES (1, NULL, '위'), (2, 1, '안'), (3, 1, '안');
          INSERT INTO folder_files (folder_id, file_id) VALUES (2, 1);
-         INSERT INTO notes (folder_id, title) VALUES (3, '노트');",
+         INSERT INTO notes (id, title) VALUES (1, '노트');
+         INSERT INTO folder_notes (folder_id, note_id) VALUES (3, 1);",
     )
     .unwrap();
     for sql in [
         "DELETE FROM files",
+        "DELETE FROM notes",
+        "INSERT INTO folder_notes (folder_id, note_id) VALUES (3, 1)",
         "DELETE FROM folders WHERE id = 1",
         "DELETE FROM folders WHERE id = 2",
         "DELETE FROM folders WHERE id = 3",

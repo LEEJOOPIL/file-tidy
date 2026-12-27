@@ -718,12 +718,14 @@ const noteTitle = byId("note-title");
 const noteBody = byId("note-body");
 const saveNote = byId("save-note");
 const deleteNote = byId("delete-note");
+const copyNote = byId("copy-note");
+const cutNote = byId("cut-note");
 const noteSaved = byId("note-saved");
 const noteFailed = byId("note-failed");
 /** DB에 있는 노트의 제목과 본문, 그것을 넣은 칸의 글. 메모와 같은 이유로 둘을 따로 둔다. */
 let noteOld = { title: "", body: "" };
 let noteClean = { title: "", body: "" };
-/** 보이는 파일이나 노트. 노트에는 `kind`가 있고, 정리용 폴더에서 고른 파일에는 `within`에
+/** 보이는 파일이나 노트. 노트에는 `kind`가 있고, 노트와 정리용 폴더에서 고른 파일에는 `within`에
  * 그 폴더의 번호가 있다. 폴더에서 뺐지만 쓰던 글이 있어 남긴 파일은 `loose`다. */
 let opened = null;
 /** 정보를 묻고 답을 기다리는 파일이나 노트. 보이는 것과 다를 수 있다. */
@@ -789,6 +791,9 @@ function allowEdit() {
   }
   allow(saveMemo, able && memoChanged());
   allow(saveNote, able && noteChanged());
+  // 고르기만 하는 것은 아무것도 고치지 않아, 고칠 수 없는 동안에도 된다.
+  allow(copyNote, !stranded && !saving);
+  allow(cutNote, !stranded && !saving);
   for (const box of [tagBox, memoBox, noteTitle, noteBody]) {
     box.readOnly = stranded !== "" || (erasing !== null && isOpened(erasing));
   }
@@ -796,6 +801,7 @@ function allowEdit() {
   const free = phase === "ready" && !latest.editBlocked && !saving;
   allow(newFolder, free && !isSearching());
   allow(newNote, free && !isSearching() && here() !== null);
+  allow(pasteButton, pasteBlocked() === "");
   allow(renameFolder, free);
   allow(deleteFolder, free);
   allow(nameConfirm, !saving);
@@ -995,13 +1001,16 @@ async function openDetails(item, then = () => {}) {
       if (!item.loose) {
         setText(
           item.kind === "note" ? noteFailed : memoFailed,
-          "새로 읽지 못했습니다. 폴더에서 뺐거나 지웠을 수 있습니다. 쓴 글은 그대로 있습니다. 저장되지 않으면 복사해 두세요.",
+          "새로 읽지 못했습니다. 이 폴더에서 삭제했을 수 있습니다. 쓴 글은 그대로 있습니다. 저장되지 않으면 복사해 두세요.",
         );
       }
     } else {
       if (opened.loose) {
         // 방금 저장한 글이 사라진 것으로 보이지 않게 한다.
-        setText(changed, "폴더에서 뺀 파일이라 닫았습니다. 저장한 태그와 메모는 남아 있습니다.");
+        setText(
+          changed,
+          "폴더에서 삭제한 파일이라 닫았습니다. 원본 파일과 저장한 태그, 메모는 남아 있습니다.",
+        );
       }
       closeDetails();
     }
@@ -1057,6 +1066,9 @@ async function saveWrittenNote() {
   const from = visit;
   const request = invoke("save_note", { id, epoch, old, text });
   const saved = await save(opened, request, noteSaved, noteFailed);
+  if (saved && clip?.id === id && clip.epoch === epoch) {
+    setClip({ ...clip, name: saved.title });
+  }
   if (saved && visit === from) {
     // 제목은 앞뒤 공백을 빼고 저장된다. 저장된 제목을 기억해야 다음에도 저장된다.
     noteOld = { title: saved.title, body: text.body };
@@ -1157,6 +1169,7 @@ const up = byId("up");
 const pathList = byId("path");
 const newFolder = byId("new-folder");
 const newNote = byId("new-note");
+const pasteButton = byId("paste-note");
 const renameFolder = byId("rename-folder");
 const deleteFolder = byId("delete-folder");
 const listing = byId("listing");
@@ -1439,6 +1452,7 @@ function itemRow(item) {
   const name = cell("th", "rowheader", "name", ...icon(picture, kind), pathElement(item.name));
   name.scope = "row";
   addMark(name, item.missing);
+  row.classList.toggle("note-row", item.kind === "note");
   const isFile = item.kind === undefined;
   row.append(
     name,
@@ -1475,7 +1489,13 @@ function showItems() {
   const folder = here();
   const items = [
     ...foldersIn(folder).map(({ id, name }) => ({ kind: "folder", id, epoch, name })),
-    ...(held?.notes ?? []).map(({ id, title }) => ({ kind: "note", id, epoch, name: title })),
+    ...(held?.notes ?? []).map(({ id, title }) => ({
+      kind: "note",
+      id,
+      epoch,
+      name: title,
+      within: folder,
+    })),
     ...(held?.files ?? []).map((file) => ({ ...file, within: folder })),
   ];
   const key = JSON.stringify([folder, held === null, items]);
@@ -1630,7 +1650,8 @@ function showAside() {
   byId("note-part").hidden = !isNote;
   byId("folder-part").hidden = !folder;
   // 검색하는 동안에는 어느 폴더에서 빼는지 보이지 않는다.
-  unlink.hidden = isSearching() || opened?.within === undefined;
+  unlink.hidden = isNote || isSearching() || opened?.within === undefined;
+  byId("unlink-help").hidden = unlink.hidden;
   let nothing = "";
   if (isNote) {
     detailsName.replaceChildren("노트");
@@ -1722,6 +1743,7 @@ function forgetFolders() {
   heldFor = null;
   // 목록의 번호가 그대로여도 준비되면 다시 읽게 한다.
   listVersion = null;
+  setClip(null);
   setText(changed, "");
   showTree();
   showPlace();
@@ -1745,6 +1767,8 @@ async function change(request, tell) {
   } catch (text) {
     failure = text;
   }
+  // 지운 번호가 새 노트에 붙기 전에, 복사하거나 잘라낸 노트가 아직 있는지 본다.
+  await checkClip();
   saving = false;
   allowEdit();
   tell(failure);
@@ -1849,7 +1873,7 @@ onPress(newNote, () =>
       run: (title) => invoke("create_note", { folder, epoch, title }),
       then: (id, name) => {
         setText(changed, "노트를 만들었습니다.");
-        openDetails({ kind: "note", id, epoch: from, name }, () => noteBody.focus());
+        openDetails({ kind: "note", id, epoch: from, name, within: folder }, () => noteBody.focus());
       },
     });
   }),
@@ -1920,19 +1944,37 @@ onPress(byId("delete-folder-confirm"), () => {
   });
 });
 
-onPress(deleteNote, () => {
-  deleting = opened;
+onPress(deleteNote, async () => {
+  const item = opened;
+  const { id, within: folder, epoch, name } = item;
+  let lines;
+  try {
+    lines = await invoke("note_places", { id, folder, epoch });
+  } catch (text) {
+    showNotOpened(name, text);
+    // DB의 문제로 막혔을 수 있다.
+    refresh();
+    return;
+  }
+  // 기다리는 사이에 닫았거나 옮겼거나 다른 창을 열었으면 묻지 않는다.
+  const same = isOpened(item) && opened.within === folder;
+  if (dialogIsOpen() || saving || !same || strandedReason()) {
+    return;
+  }
+  deleting = item;
   byId("delete-note-name").textContent = opened.name;
+  byId("delete-note-folder").replaceChildren(pathElement(nameOf(folder)), " 폴더에서 지웁니다.");
+  byId("delete-note-detail").replaceChildren(...lines.map((line) => element("p", line)));
   deleteNote.focus();
   deleteNoteDialog.showModal();
 });
 onPress(byId("delete-note-cancel"), () => deleteNoteDialog.close());
 onPress(byId("delete-note-confirm"), () => {
-  const { id, epoch } = deleting;
+  const { id, within: folder, epoch } = deleting;
   const item = deleting;
   deleteNoteDialog.close();
   erasing = item;
-  const erased = remove(item, invoke("delete_note", { id, epoch }), () => {
+  const erased = remove(item, invoke("delete_note", { id, folder, epoch }), () => {
     if (isOpened(item)) {
       // 저장하지 않은 글도 사라진다고 확인 창에서 알렸다.
       discard();
@@ -1981,10 +2023,10 @@ const dropHint = byId("drop-hint");
 /** 놓으면 들어갈 곳으로 강조한 요소. */
 let dropMark = null;
 
-/** 지금은 어디에도 놓을 수 없는 이유. */
-function dropBlocked() {
+/** 지금은 어디에도 놓을 수 없는 이유. `isNote`면 창 안에서 끄는 노트다. */
+function dropBlocked(isNote) {
   if (phase !== "ready") {
-    return "지금은 파일을 넣을 수 없습니다. 화면의 안내를 먼저 확인해 주세요.";
+    return `지금은 ${isNote ? "노트를" : "파일을"} 넣을 수 없습니다. 화면의 안내를 먼저 확인해 주세요.`;
   }
   if (latest.editBlocked) {
     return latest.editBlocked;
@@ -1996,8 +2038,8 @@ function dropBlocked() {
 }
 
 /** 그 자리에 놓으면 들어갈 폴더와 강조할 요소, 또는 놓을 수 없는 이유. */
-function dropTarget({ x, y }) {
-  const blocked = dropBlocked();
+function dropTarget({ x, y }, isNote = false) {
+  const blocked = dropBlocked(isNote);
   if (blocked) {
     return { reason: blocked };
   }
@@ -2010,6 +2052,8 @@ function dropTarget({ x, y }) {
   if (branch) {
     id = treeId(branch.parentElement);
     mark = branch;
+  } else if (isNote && !middle.contains(spot)) {
+    return { reason: "여기에는 넣을 수 없습니다. 가운데나 왼쪽의 폴더 위에 놓아 주세요." };
   } else if (!middle.contains(spot)) {
     return { reason: "여기에는 넣을 수 없습니다. 가운데의 목록이나 왼쪽의 폴더에 놓아 주세요." };
   } else if (isSearching()) {
@@ -2029,7 +2073,8 @@ function dropTarget({ x, y }) {
   };
 }
 
-/** 들어갈 곳을 강조하고 글로도 알린다. 끄는 동안 자주 불리므로 바뀐 것만 고친다. */
+/** 들어갈 곳을 강조하고 글로도 알린다. 폴더 이름 뒤의 말은 `action`이 있으면 그것을 쓴다. 끄는
+ * 동안 자주 불리므로 바뀐 것만 고친다. */
 function showDrop(target) {
   const mark = target?.mark ?? null;
   if (mark !== dropMark) {
@@ -2037,7 +2082,7 @@ function showDrop(target) {
     mark?.classList.add("drop-here");
     dropMark = mark;
   }
-  const key = JSON.stringify([target?.reason, target?.name]);
+  const key = JSON.stringify([target?.reason, target?.name, target?.action]);
   if (shown.get(dropHint) === key) {
     return;
   }
@@ -2047,7 +2092,7 @@ function showDrop(target) {
   if (target?.reason) {
     dropHint.replaceChildren(target.reason);
   } else if (target) {
-    dropHint.replaceChildren(pathElement(target.name), " 폴더에 넣기");
+    dropHint.replaceChildren(pathElement(target.name), ` ${target.action ?? "폴더에 넣기"}`);
   }
 }
 
@@ -2092,6 +2137,311 @@ async function watchDrops() {
 }
 
 watchDrops();
+
+// 노트를 다른 폴더에 복사하고 옮기기. 노트는 하나이고 자리만 늘거나 바뀐다. 붙여넣거나 놓을
+// 때까지는 아무것도 바뀌지 않는다.
+
+const clipText = byId("clip");
+/** 복사하거나(`cut`이 아니면) 잘라낸 노트. */
+let clip = null;
+
+/** 고른 노트와 다음에 할 일을 알린다. */
+function setClip(next) {
+  clip = next;
+  const key = JSON.stringify(clip && [clip.name, clip.cut]);
+  if (shown.get(clipText) !== key) {
+    shown.set(clipText, key);
+    clipText.replaceChildren();
+    if (clip) {
+      const what = clip.cut ? "옮길 노트로 골랐습니다." : "복사할 노트로 골랐습니다.";
+      const todo = "넣을 폴더를 열고 [붙여넣기]나 Ctrl+V를 누르세요.";
+      clipText.append(pathElement(clip.name), `: ${what} ${todo}`);
+    }
+  }
+  allowEdit();
+}
+
+/** 고른 노트가 지워졌거나 잘라낸 자리에서 없어졌으면 잊는다. */
+async function checkClip() {
+  if (clip === null) {
+    return;
+  }
+  const asked = clip;
+  const { id, within: folder, epoch, cut } = asked;
+  try {
+    await (cut ? invoke("note_places", { id, folder, epoch }) : invoke("read_note", { id, epoch }));
+  } catch {
+    if (clip === asked) {
+      setClip(null);
+    }
+  }
+}
+
+function pickNote(item, cut) {
+  clearTold();
+  if (saving) {
+    setText(dropFailed, "저장하는 중입니다. 잠시 뒤에 다시 해 주세요.");
+    return;
+  }
+  setClip({ ...item, cut });
+  // 목록을 다시 읽기 전이면 이미 지운 노트일 수 있다.
+  checkClip();
+}
+
+onPress(copyNote, () => pickNote(opened, false));
+onPress(cutNote, () => pickNote(opened, true));
+
+/** 지금 폴더에 붙여넣을 수 없는 이유. */
+function pasteBlocked() {
+  if (phase !== "ready") {
+    return "화면의 안내를 먼저 확인해 주세요.";
+  }
+  if (latest.editBlocked) {
+    return latest.editBlocked;
+  }
+  if (clip === null) {
+    return "먼저 노트를 골라 [복사]나 [잘라내기]를 눌러 주세요.";
+  }
+  if (isSearching()) {
+    return "검색 결과에는 넣을 수 없습니다. 검색을 지우고 폴더를 열어 주세요.";
+  }
+  if (here() === null) {
+    return "[내 정리]에는 폴더만 있습니다. 넣을 폴더를 먼저 열어 주세요.";
+  }
+  return saving ? "저장하는 중입니다. 잠시 뒤에 다시 해 주세요." : "";
+}
+
+/** 노트를 폴더에 복사하거나 옮긴다. 하지 못했으면 null을 준다. */
+async function putNote(item, { id: folder, name }, copy) {
+  const { id, within: from, epoch } = item;
+  const request = copy
+    ? invoke("copy_note", { id, folder, epoch })
+    : invoke("move_note", { id, from, folder, epoch });
+  const told = await change(request, (failure) => {
+    if (failure) {
+      dropFailed.replaceChildren(pathElement(item.name), `: ${failure}`);
+    }
+  });
+  if (told !== null) {
+    const more = copy ? "" : afterMove(item, folder);
+    changed.replaceChildren(pathElement(name), `: ${told}${more}`);
+  }
+  return told;
+}
+
+/**
+ * 노트를 옮긴 다음에 한다. 번호가 그대로라 저장할 수 있으므로, 그동안 쓴 글이 있으면 닫지 않고
+ * 알릴 말을 준다.
+ */
+function afterMove(item, folder) {
+  const isMoved = (other) =>
+    other !== null && itemKey(other) === itemKey(item) && other.within === item.within;
+  if (folder === item.within) {
+    return "";
+  }
+  const asked = reading;
+  if (isMoved(asked)) {
+    // 원래 폴더의 노트를 여는 답은 버린다.
+    detailsTurn += 1;
+    reading = null;
+  }
+  if (!isMoved(opened)) {
+    return "";
+  }
+  opened = { ...opened, within: folder };
+  if (reading !== null) {
+    // 그사이 고른 다른 것의 답이 오면 그것을 보인다. 쓴 글이 있으면 그때 묻는다.
+    return "";
+  }
+  if (hasUnsaved()) {
+    return " 쓰던 글은 그대로 두었습니다. 저장하면 이 노트에 남습니다.";
+  }
+  closeDetails();
+  return "";
+}
+
+/** 할 수 없으면 이유를 알린다. */
+async function pasteNote() {
+  const reason = pasteBlocked();
+  if (reason) {
+    clearTold();
+    setText(dropFailed, `붙여넣지 않았습니다. ${reason}`);
+    return;
+  }
+  const item = clip;
+  const folder = here();
+  const told = await putNote(item, { id: folder, name: nameOf(folder) }, !item.cut);
+  if (told !== null && item.cut && clip === item) {
+    setClip(null);
+  }
+}
+
+// 못 쓰는 동안에 눌러도 이유를 알리므로 onPress를 쓰지 않는다.
+pasteButton.addEventListener("click", pasteNote);
+
+/** 아래 키를 받을 곳인지. 글을 쓰는 칸에서는 받지 않는다. 트리에서는 지금 폴더에서만 받는다. */
+function takesNoteKeys(target) {
+  return (
+    target === document.body ||
+    listing.contains(target) ||
+    target.matches('#tree [aria-selected="true"]')
+  );
+}
+
+function onNoteKey(event) {
+  const isPlain = event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey;
+  if (!isPlain || phase !== "ready" || dialogIsOpen() || !takesNoteKeys(event.target)) {
+    return;
+  }
+  // 한글 자판에서는 key가 달라 자리로 본다.
+  if (event.code === "KeyV") {
+    event.preventDefault();
+    if (!event.repeat) {
+      pasteNote();
+    }
+    return;
+  }
+  const cut = event.code === "KeyX";
+  const row = cut || event.code === "KeyC" ? event.target.closest("#item-rows tr") : null;
+  const item = row && rowItems.get(row);
+  // 글자를 선택해 두었으면 그 글자를 복사하려는 것이다.
+  if (item?.kind === "note" && window.getSelection().isCollapsed) {
+    event.preventDefault();
+    pickNote(item, cut);
+  }
+}
+
+document.addEventListener("keydown", onNoteKey);
+
+// 노트 줄 끌기. 창 밖의 파일을 받으려고 브라우저의 끌어다 놓기를 꺼 두어 포인터로 한다.
+
+/** 이만큼 움직여야 누른 것이 아니라 끄는 것으로 본다. */
+const CARRY_FROM = 5;
+/** 누르고 있는 노트. 누르기만 했으면 `held`, 끌고 있으면 `carried`, 그만두었으면 `dropped`다. */
+let press = null;
+/** 끌기를 마치면 바로 뒤에 오는 click으로 노트를 고르지 않는다. */
+let skipClick = false;
+
+/** 놓으면 들어갈 폴더, 또는 놓을 수 없는 이유. 원래 폴더면 `same`이다. */
+function noteTarget({ item, x, y }) {
+  const target = dropTarget({ x: x / window.innerWidth, y: y / window.innerHeight }, true);
+  return target.id === item.within
+    ? { same: true, reason: "이미 이 폴더에 있는 노트입니다. 다른 폴더 위에 놓아 주세요." }
+    : target;
+}
+
+function showCarried(copy) {
+  const action = copy ? "폴더에 복사하기" : "폴더로 옮기기 (Ctrl을 누르면 복사)";
+  showDrop({ ...noteTarget(press), action });
+}
+
+function stopCarrying() {
+  press.state = "dropped";
+  showDrop(null);
+}
+
+function dropNote(item, { same, reason, ...target }, copy) {
+  // 제자리에 놓은 것은 그만둔 것이다.
+  if (same) {
+    return;
+  }
+  if (reason) {
+    clearTold();
+    setText(dropFailed, `노트를 ${copy ? "복사하지" : "옮기지"} 않았습니다. ${reason}`);
+    return;
+  }
+  putNote(item, target, copy);
+}
+
+itemRows.addEventListener("pointerdown", (event) => {
+  const row = event.target.closest("tr");
+  const item = row && rowItems.get(row);
+  if (event.button === 0 && event.pointerType === "mouse" && item?.kind === "note") {
+    press = { item, pointer: event.pointerId, x: event.clientX, y: event.clientY, state: "held" };
+  }
+});
+
+document.addEventListener("pointermove", (event) => {
+  if (press?.pointer !== event.pointerId) {
+    return;
+  }
+  if ((event.buttons & 1) === 0) {
+    // 창 밖에서 놓은 것을 모르고 지나갔다.
+    stopCarrying();
+    press = null;
+    return;
+  }
+  const { clientX: x, clientY: y } = event;
+  if (press.state === "held" && Math.hypot(x - press.x, y - press.y) >= CARRY_FROM) {
+    press.state = "carried";
+    // 창 밖으로 나가도 놓을 때까지 알 수 있게 한다.
+    itemRows.setPointerCapture(press.pointer);
+    clearTold();
+  }
+  if (press.state === "carried") {
+    Object.assign(press, { x, y });
+    showCarried(event.ctrlKey);
+  }
+});
+
+document.addEventListener("pointerup", (event) => {
+  if (press?.pointer !== event.pointerId) {
+    return;
+  }
+  const { item, state } = press;
+  press = null;
+  if (state === "held") {
+    return;
+  }
+  skipClick = true;
+  setTimeout(() => {
+    skipClick = false;
+  });
+  showDrop(null);
+  if (state === "carried") {
+    dropNote(item, noteTarget({ item, x: event.clientX, y: event.clientY }), event.ctrlKey);
+  }
+});
+
+document.addEventListener("pointercancel", (event) => {
+  if (press?.pointer === event.pointerId) {
+    stopCarrying();
+    press = null;
+  }
+});
+// 놓기 전에 포인터를 잃으면 그만둔다. 놓은 뒤에도 오지만 그때는 `press`가 없다.
+itemRows.addEventListener("lostpointercapture", (event) => {
+  if (press?.pointer === event.pointerId) {
+    stopCarrying();
+  }
+});
+
+/** 끄는 동안 Escape로 그만두고, Ctrl을 누르거나 놓으면 알리는 말을 바꾼다. 다른 키는 받지 않는다. */
+function onCarryKey(event) {
+  if (press?.state !== "carried") {
+    return;
+  }
+  event.preventDefault();
+  event.stopPropagation();
+  if (event.key === "Control") {
+    showCarried(event.type === "keydown");
+  } else if (event.key === "Escape") {
+    stopCarrying();
+  }
+}
+
+document.addEventListener("keydown", onCarryKey, true);
+document.addEventListener("keyup", onCarryKey, true);
+document.addEventListener(
+  "click",
+  (event) => {
+    if (skipClick) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  },
+  true,
+);
 
 // 검색. 한 번에 하나만 묻고, 기다리는 사이에 바뀐 검색어는 마지막 것만 다시 묻는다.
 
