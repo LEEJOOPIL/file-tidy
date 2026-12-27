@@ -1,16 +1,8 @@
 name: measure-idle
 
 # 빈 창의 메모리, 시작 시간, CPU를 잰다. 러너에서 잰 값은 참고용이다.
-on:
-  pull_request:
-    paths:
-      - crates/app/**
-      - Cargo.toml
-      - Cargo.lock
-      - rust-toolchain.toml
-      - .moai/tools/measure-idle.ps1
-      - .github/workflows/measure-idle.yml
-  workflow_dispatch:
+# 느려졌는지 확인할 일이 있을 때만 직접 실행한다.
+on: workflow_dispatch
 
 permissions:
   contents: read
