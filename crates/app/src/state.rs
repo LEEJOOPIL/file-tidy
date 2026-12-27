@@ -779,6 +779,11 @@ mod tests {
     }
 
     #[allow(clippy::disallowed_methods)]
+    fn move_file(from: &Path, to: &Path) {
+        std::fs::rename(from, to).unwrap();
+    }
+
+    #[allow(clippy::disallowed_methods)]
     fn remove_folder_with_files(path: &Path) {
         std::fs::remove_dir_all(path).unwrap();
     }
@@ -2692,6 +2697,62 @@ mod tests {
         assert!(!expected.steps.is_empty());
         assert_eq!(problem(&data.start()), expected);
         assert!(bytes(&data.copy()) == copy);
+    }
+
+    /// 멈춘 백업이 온전한데 지금 DB의 글자가 깨졌으면 DB를 옮기는 순서를 안내하고, 그대로
+    /// 하면 되살아난다. 되살릴 백업이 없으면 옮기라고 하지 않는다.
+    #[test]
+    fn unreadable_text_leads_back_to_the_kept_copy() {
+        for sql in [
+            "UPDATE files SET memo = CAST(x'2fff41' AS TEXT) WHERE id = 1",
+            "INSERT INTO tags VALUES (1, CAST(x'2fff41' AS TEXT), 'a')",
+        ] {
+            let lost = Lost::new();
+            drop(lost.start());
+            let conn = lost.data.open();
+            conn.execute_batch(sql).unwrap();
+            conn.close().unwrap();
+            let state = lost.data.start();
+            assert!(state.status().can_choose);
+            let copy = bytes(&lost.data.copy());
+            assert!(state.choice().is_err());
+            let shown = problem(&state);
+            assert_eq!(shown, message::open_failed(&Error::DamagedDatabase, true));
+            assert!(!shown.steps.is_empty() && shown.open_folder);
+            assert!(bytes(&lost.data.copy()) == copy);
+
+            // 앱을 닫고 DB 파일을 모두 옮긴 뒤 다시 켠다.
+            drop(state);
+            let moved = lost.data.0.path().join("옮긴 곳");
+            fs::create_dir(&moved).unwrap();
+            for name in ["meta.db", "meta.db-wal", "meta.db-shm"] {
+                let from = lost.data.folder().join(name);
+                if from.exists() {
+                    move_file(&from, &moved.join(name));
+                }
+            }
+            let state = lost.data.start();
+            assert!(state.status().can_choose);
+            assert_eq!(restore(&state), Ok(()));
+            assert_eq!(told(&state), Some(message::restored()));
+            lost.assert_restored(state);
+
+            let data = Data::new();
+            let state = data.start();
+            add(&state, &data.files("문서", &["a.txt"])).unwrap();
+            drop(state);
+            let conn = data.open();
+            conn.execute_batch(sql).unwrap();
+            conn.close().unwrap();
+            // 태그도 메모도 없는 백업이라 되살릴 것이 없다.
+            let conn = Connection::open(data.copy()).unwrap();
+            conn.execute("UPDATE backup SET day = '2000-01-01'", [])
+                .unwrap();
+            conn.close().unwrap();
+            let shown = problem(&data.start());
+            assert_eq!(shown, message::open_failed(&Error::DamagedDatabase, false));
+            assert!(shown.steps.is_empty() && !shown.open_folder);
+        }
     }
 
     /// 바꾸다 난 오류가 지금 DB의 손상 때문이면 알리기만 하고 계속 쓰게 두지 않는다.

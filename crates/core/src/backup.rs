@@ -169,11 +169,17 @@ fn has_content_beside(copy: &Path, suffix: &str) -> Result<bool> {
 fn needs_rollback(uri: &str) -> Result<bool> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
     let conn = Connection::open_with_flags(format!("{uri}&nolock=1"), flags)?;
-    match conn.query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0)) {
-        Err(e) if e.sqlite_error_code() == Some(ErrorCode::ReadOnly) => Ok(true),
-        Err(e) if e.sqlite_error_code() == Some(ErrorCode::SystemIoFailure) => Err(e.into()),
-        // 나머지 오류는 저널을 본 다음에 난 것이다. WAL로 설정된 사본은 여기서 열지 못한다.
-        _ => Ok(false),
+    let Err(e) = conn.query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0)) else {
+        return Ok(false);
+    };
+    match e.sqlite_error_code() {
+        Some(ErrorCode::ReadOnly) => Ok(true),
+        // 저널을 본 다음에 난 오류다. WAL로 설정된 사본은 `nolock`으로 열지 못하고, 손상된
+        // 내용은 다음 검사가 찾는다.
+        Some(ErrorCode::CannotOpen | ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => {
+            Ok(false)
+        }
+        _ => Err(e.into()),
     }
 }
 
@@ -408,7 +414,8 @@ fn check_usable(conn: &Connection) -> Result<u64> {
     if conn.query_row(broken, [], |r| r.get(0))? {
         return Err(Error::DamagedDatabase);
     }
-    // SQLite는 깨진 글자를 손상으로 보지 않으므로 앱이 읽는 글자를 모두 읽어 본다.
+    // SQLite는 깨진 글자를 손상으로 보지 않으므로 앱이 읽는 글자를 모두 읽어 본다. 읽지
+    // 못하면 이 DB로는 계속 쓸 수 없어 손상된 것으로 다룬다.
     let mut stamp = DefaultHasher::new();
     for sql in [
         "SELECT id, path, active FROM roots",
@@ -426,7 +433,7 @@ fn check_usable(conn: &Connection) -> Result<u64> {
                     ValueRef::Integer(value) => value.hash(&mut stamp),
                     value => value
                         .as_str()
-                        .map_err(rusqlite::Error::from)?
+                        .map_err(|_| Error::DamagedDatabase)?
                         .hash(&mut stamp),
                 }
             }

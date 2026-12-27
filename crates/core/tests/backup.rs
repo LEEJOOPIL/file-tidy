@@ -1269,6 +1269,30 @@ fn journal_that_needs_no_rollback_does_not_block_the_choice() {
     }
 }
 
+/// WAL로 설정된 사본 옆에 저널이 남았어도, 확인하면서 -wal과 -shm을 만들지 않는다.
+#[test]
+fn checking_a_journal_creates_no_files() {
+    let f = Fixture::with_old_copy();
+    let mut wal = bytes(&f.copy());
+    wal[18..20].fill(2);
+    // 첫 바이트가 0인 저널만 무시한다.
+    for (first, usable) in [(0, true), (0xd9, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("copy.db");
+        put(&copy, &wal);
+        let mut journal = vec![0; 512];
+        journal[0] = first;
+        put(&dir.path().join("copy.db-journal"), &journal);
+        for _ in 0..2 {
+            assert_eq!(restorable(&copy).is_ok(), usable);
+            let files = folder_content(&dir);
+            let names: Vec<_> = files.iter().map(|(name, _)| name.as_str()).collect();
+            assert_eq!(names, ["copy.db", "copy.db-journal"]);
+            assert!(files[0].1 == wal && files[1].1 == journal);
+        }
+    }
+}
+
 /// 사본에 쓰다가 강제 종료되었으면 다음에 켤 때 `daily`가 열면서 되돌린다.
 #[test]
 fn half_written_kept_copy_is_rolled_back_by_the_next_start() {
@@ -1330,7 +1354,7 @@ fn unreadable_text_is_not_restored() {
 fn unusable_db_does_not_replace_an_intact_copy() {
     let broken_link = "PRAGMA foreign_keys = OFF; INSERT INTO file_tags VALUES (1, 99);";
     let broken_text = "UPDATE files SET path = CAST(x'2fff41' AS TEXT);";
-    for (sql, damaged) in [(broken_link, true), (broken_text, false)] {
+    for sql in [broken_link, broken_text] {
         let f = Fixture::with_old_copy();
         f.conn.execute_batch(sql).unwrap();
         let before = bytes(&f.copy());
@@ -1341,11 +1365,16 @@ fn unusable_db_does_not_replace_an_intact_copy() {
         ] {
             let error = result.unwrap_err();
             // 사본의 오류로 보이면 사용자가 멀쩡한 사본을 옮기게 된다.
-            assert!(!matches!(error, Error::DamagedBackup), "{sql}");
-            assert_eq!(error.is_damaged_db(), damaged, "{sql}: {error:?}");
+            assert!(matches!(error, Error::DamagedDatabase), "{sql}: {error:?}");
         }
         assert!(bytes(&f.copy()) == before, "{sql}");
         assert_eq!(restorable(&f.copy()).unwrap(), 2);
+
+        // 같은 내용이 사본에 있으면 사본의 손상이다.
+        let f = Fixture::with_old_copy();
+        open_copy(&f.copy()).execute_batch(sql).unwrap();
+        let error = compare(&f.conn, &f.copy()).unwrap_err();
+        assert!(matches!(error, Error::DamagedBackup), "{sql}: {error:?}");
     }
 }
 

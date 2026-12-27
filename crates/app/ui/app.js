@@ -294,31 +294,43 @@ const showReplace = choice("replace", (seen) => invoke("replace_backup", { seen 
 
 const comparing = byId("comparing");
 const COMPARING = "백업을 지금 목록과 견주는 중입니다… 끝나면 고르는 창이 열립니다.";
-/** [결정하기]를 누르고 창이 열리기를 기다리는지. 그동안 다른 작업을 시작하지 않게 한다. */
-let deciding = false;
+/** 창이 열리기를 기다리는 [결정하기]의 요청. 그동안 다른 작업을 시작하지 않게 한다. */
+let deciding = null;
 /** 창에 보일 내용. 다른 창이 열려 있으면 닫힌 뒤에 보인다. */
 let found = null;
 
 function stopDeciding() {
-  deciding = false;
+  deciding = null;
   found = null;
   setText(comparing, "");
 }
 
 onPress(decide, async () => {
-  deciding = true;
+  const request = invoke("backup_choice");
+  deciding = request;
   refused = "";
   cleared = JSON.stringify(latest.told);
   setText(comparing, COMPARING);
   showTold(latest.told);
   allowWork();
+  let answer = null;
+  let failure = "";
   try {
-    found = await invoke("backup_choice");
-    askNext();
+    answer = await request;
   } catch (text) {
+    failure = text;
+  }
+  // 기다리는 사이에 막혔거나 목록이 통째로 바뀌었으면 옛 답이다.
+  if (deciding !== request) {
+    return;
+  }
+  if (answer) {
+    found = answer;
+    askNext();
+  } else {
     stopDeciding();
     // DB의 문제로 막혔을 수 있다.
-    refused = text;
+    refused = failure;
     refresh();
   }
 });
