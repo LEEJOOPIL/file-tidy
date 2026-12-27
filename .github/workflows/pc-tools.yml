@@ -92,11 +92,13 @@ jobs:
             ($run.Code -eq 0) -and ($lines[-1] -ceq '완료: 예') -and ($unshown.Count -eq 0)
           }
 
+          # Windows는 폴더 목록에 든 시각을 늦게 갱신한다. 목록의 값 대신 하나씩 직접 읽는다.
           function Get-Snapshot {
             $items = Get-ChildItem -LiteralPath $practice -Recurse -Force | Sort-Object -Property FullName
             $lines = foreach ($item in $items) {
-              $content = if ($item.PSIsContainer) { '' } else { [System.IO.File]::ReadAllText($item.FullName) }
-              "$($item.FullName)|$($item.Length)|$($item.LastWriteTimeUtc.Ticks)|$([int] $item.Attributes)|$content"
+              $path = $item.FullName
+              $content = if ($item.PSIsContainer) { '' } else { [System.Convert]::ToHexString([System.IO.File]::ReadAllBytes($path)) }
+              "$path|$([System.IO.File]::GetLastWriteTimeUtc($path).Ticks)|$([int] [System.IO.File]::GetAttributes($path))|$content"
             }
             $lines -join "`n"
           }
@@ -131,7 +133,9 @@ jobs:
             $missing = @($expected | Where-Object { $lines -cnotcontains $_ })
             Confirm-Check $case.Name ((Test-Complete $run $lines) -and ($missing.Count -eq 0))
           }
-          Confirm-Check 'folder-unchanged' ((Get-Snapshot) -ceq $before)
+          $after = Get-Snapshot
+          if ($after -cne $before) { Write-Host "전:`n$before`n후:`n$after" }
+          Confirm-Check 'folder-unchanged' ($after -ceq $before)
 
           # $temp와 $tools는 자기 자신을 고른 경우이고, $base는 둘 다 든 폴더다.
           $refusals = @(

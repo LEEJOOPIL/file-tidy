@@ -234,12 +234,13 @@ mod tests {
         (dir, folder)
     }
 
-    /// 이름, 크기, 수정 시각, 내용.
+    /// 이름, 크기, 수정 시각, 내용. Windows는 폴더 목록에 든 시각을 늦게 갱신하므로,
+    /// 목록의 값이 아니라 파일과 폴더에서 직접 읽는다.
     fn snapshot(folder: &Path) -> Vec<(PathBuf, u64, SystemTime, Option<Vec<u8>>)> {
         let mut found = Vec::new();
         for entry in fs::read_dir(folder).unwrap() {
-            let entry = entry.unwrap();
-            let (path, metadata) = (entry.path(), entry.metadata().unwrap());
+            let path = entry.unwrap().path();
+            let metadata = fs::metadata(&path).unwrap();
             let content = metadata.is_file().then(|| fs::read(&path).unwrap());
             if metadata.is_dir() {
                 found.extend(snapshot(&path));
@@ -284,7 +285,7 @@ mod tests {
             assert!(text.contains("  파일 10만 개로 환산한 DB 크기: "));
             assert!(text.ends_with("\n완료: 예\n"));
         }
-        assert!(snapshot(&folder) == before);
+        assert_eq!(snapshot(&folder), before);
     }
 
     #[test]
