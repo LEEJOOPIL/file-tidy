@@ -226,4 +226,28 @@ PR 하나, 커밋 두 개로 한다. 태그와 메모 편집이 머지된 main�
 
 ## Result
 
-아직 없다. 승인 뒤 구현하고 확인한 값을 적는다.
+2026-12-27에 커밋 `ac84cd02d70149f1194737e189c8b848baf49ffb`에서 확인했다. `GREEN=52065693489`, `WIN=52065693423`, `IDLE=52065693422`(PR #23)이다. 이 SPEC만 바꾼 뒤 커밋은 코드가 같다.
+
+- AC-1: met — `CHECK no-admin: ok`, `CHECK per-user-only: ok`.
+- AC-2: met — `CHECK size: ok`(4,815,475바이트), `CHECK static-runtime: ok`.
+- AC-3: met — `CHECK upgrade-keeps-data: ok`, `CHECK reinstall-keeps-data: ok`, `CHECK refused-downgrade-keeps-data: ok`. 단계마다 파일 6개의 이름과 SHA-256이 같았다.
+- AC-4: met — `CHECK uninstall-keeps-data: ok`, `CHECK delete-flag-keeps-data: ok`, `CHECK reopen-after-reinstall: ok`.
+- AC-5: met — `CHECK unprotected-loses-data: ok`. 보호 장치를 뺀 설치 파일에서는 데이터 폴더가 지워졌다.
+- AC-6: met — `config` 테스트 9개가 통과했다.
+- AC-7: met — `CHECK webview2-signature: ok`.
+- AC-8: met — 훅에서 찾은 줄 0개.
+- AC-9: met — 로컬 테스트가 통과했고 실행 52065693422가 새 제목으로 끝까지 측정했다.
+- AC-10: met — 받은 파일은 하나이고 SHA-256이 로그의 `a398984c5220d60e39c48ece1a25168017e5e86720e82ef3b95a67030af4463a`와 같다.
+- AC-11: met — 권한, secret 참조, 액션과 `tauri-cli` 고정을 검사하는 명령이 통과했다.
+- AC-12: met — macOS에서 clippy와 테스트 345개가 통과했고, Windows의 실행 52065693423도 성공했다.
+- AC-13: unknown — 실제 Windows PC에서 아직 확인하지 않았다.
+- AC-14: unknown — WebView2가 없는 PC에서 아직 확인하지 않았다.
+
+그 밖의 기록:
+
+- **유휴 CPU의 중앙값이 0.562%로 목표 0.5%를 조금 넘었다**(다섯 번 0.459~0.92%). 앞 PR의 러너 값은 0.46% 안팎이었다. 이 변경은 켜 둔 동안 도는 코드를 더하지 않았고 러너 값은 참고용이다. 실제 PC에서 다시 잰다.
+- 번들러는 NSIS 3.13을 받아서 썼다. 설치 작업은 12분 30초 걸렸다.
+- `tauri-cli` 2.13.1의 잠금 파일에 든 `serde` 1.0.229가 crates.io에서 회수(yank)되었다는 경고가 나온다. 설치는 되었다. 이유는 확인하지 않았고, `tauri-cli`를 올릴 때 다시 본다.
+- Acceptance의 명령은 bash에서 돌린다. zsh의 `echo`는 로그에 든 `\c`에서 출력을 끊어 AC-10이 실패한 것처럼 보인다.
+- PR에서 만든 파일의 커밋은 GitHub가 만든 임시 머지 커밋이다. 사용자에게는 main에서 수동으로 실행한 파일만 안내한다.
+- 자동 확인은 `/S`와 `/DELETEAPPDATA`로만 했다. 화면에서 "설치하기 전에 제거하기"나 제거 화면의 항목을 고르는 것은 AC-13과 두 번째 버전에서 확인한다.
