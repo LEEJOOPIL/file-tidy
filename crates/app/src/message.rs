@@ -13,7 +13,7 @@ use file_tidy_core::{
 use serde::Serialize;
 
 pub const ALREADY_RUNNING: &str =
-    "file-tidy가 이미 켜져 있습니다. 작업 표시줄에서 창을 선택하세요.";
+    "이 프로그램이 이미 켜져 있습니다. 작업 표시줄에서 창을 선택하세요.";
 pub const OPENING: &str = "파일 목록을 여는 중입니다…";
 pub const CHECKING_BACKUP: &str = "태그와 메모의 백업을 확인하는 중입니다…";
 pub const READY: &str = "마지막으로 훑은 목록에서 찾습니다. 그 뒤에 바뀐 파일은 [다시 훑기]를 눌러야 목록에 반영됩니다.";
@@ -137,11 +137,11 @@ pub fn open_failed(error: &Error, has_backup: bool) -> Message {
     let (title, body) = match error {
         Error::NewerVersion { .. } => (
             "더 새로운 버전의 목록입니다",
-            "더 새로운 버전의 file-tidy가 만든 목록입니다. 최신 버전으로 열어 주세요.".into(),
+            "이 프로그램의 더 새로운 버전이 만든 목록입니다. 최신 버전으로 열어 주세요.".into(),
         ),
         Error::ForeignDatabase => (
             "파일 목록을 열지 못했습니다",
-            "데이터 폴더의 meta.db가 손상되었거나 file-tidy의 파일이 아니어서 열지 않았습니다. 데이터 폴더의 파일은 옮기거나 지우지 마세요.".into(),
+            "데이터 폴더의 meta.db가 손상되었거나 이 프로그램의 파일이 아니어서 열지 않았습니다. 데이터 폴더의 파일은 옮기거나 지우지 마세요.".into(),
         ),
         _ if read_only => (
             "파일 목록을 열지 못했습니다",
@@ -463,12 +463,12 @@ pub fn backup_failed(error: &Error) -> Message {
             "그래서 백업하지 못했습니다. 아래 순서대로 하면 새로 백업합니다.".into(),
         ),
         Error::ForeignDatabase => (
-            "meta-backup.db가 file-tidy의 백업 파일이 아닙니다",
+            "meta-backup.db가 이 프로그램의 백업 파일이 아닙니다",
             "그래서 백업하지 못했습니다. 아래 순서대로 하면 새로 백업합니다.".into(),
         ),
         Error::NewerVersion { .. } => (
             "백업을 마치지 못했습니다",
-            "더 새로운 버전의 file-tidy가 만든 백업 파일이 있습니다. 최신 버전으로 열어 주세요."
+            "이 프로그램의 더 새로운 버전이 만든 백업 파일이 있습니다. 최신 버전으로 열어 주세요."
                 .into(),
         ),
         _ => (

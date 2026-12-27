@@ -14,6 +14,17 @@
   },
   "bundle": {
     "active": false,
-    "icon": ["icons/icon.png", "icons/icon.ico"]
+    "icon": ["icons/icon.png", "icons/icon.ico"],
+    "publisher": "LEEJOOPIL",
+    "windows": {
+      "webviewInstallMode": { "type": "embedBootstrapper" },
+      "allowDowngrades": false,
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["Korean"],
+        "installerHooks": "installer/hooks.nsh",
+        "customLanguageFiles": { "Korean": "installer/Korean.nsh" }
+      }
+    }
   }
 }
