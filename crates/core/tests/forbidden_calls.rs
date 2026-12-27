@@ -3,7 +3,7 @@
 // 항목 하나라도 걸리지 않으면 그 `expect`가 unfulfilled 오류를 낸다.
 // clippy.toml에 항목을 추가하면 여기에도 추가한다.
 
-// 컴파일만 하고 실행하지 않는다. 실제 파일을 건드리면 안 되기 때문이다.
+// `never_called`는 컴파일만 하고 실행하지 않는다. 실제 파일을 건드리면 안 되기 때문이다.
 #![allow(dead_code)]
 
 use std::{
@@ -62,4 +62,22 @@ fn never_called(
     forbidden!(std::fs::set_times_nofollow(path, times));
     forbidden!(std::fs::File::set_times(file, times));
     forbidden!(std::fs::File::set_modified(file, time));
+}
+
+/// 아래 함수는 Windows에서 파일 핸들을 연다. 폴더에는 써도 되어 `clippy.toml`로 막을 수 없으므로,
+/// 끌어다 놓은 파일을 다루는 소스에 없는지 글자로 확인한다. 대신 `platform::find_entry`를 쓴다.
+#[test]
+fn organize_does_not_open_dropped_files() {
+    let source = include_str!("../src/organize.rs");
+    for call in [
+        "fs::",
+        "metadata(",
+        "canonicalize(",
+        "exists(",
+        ".is_file(",
+        ".is_dir(",
+        ".is_symlink(",
+    ] {
+        assert!(!source.contains(call), "{call}");
+    }
 }

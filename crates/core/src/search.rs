@@ -27,7 +27,13 @@ pub struct Found {
     pub files: Vec<FileRow>,
 }
 
-/// 등록된 폴더에서 파일을 찾는다. 사라진 파일을 맨 뒤에 두고 이름 순서로 `limit`개까지 돌려준다.
+/// 화면에 보이는 파일 `f`의 조건. 등록된 폴더의 파일이거나 정리용 폴더에 든 파일이다.
+/// 파일마다 하위 쿼리를 돌리지 않도록 `IN`으로 쓴다.
+pub(crate) const VISIBLE: &str = "(f.root_id IN (SELECT id FROM roots WHERE active = 1)
+    OR f.id IN (SELECT file_id FROM folder_files))";
+
+/// 등록된 폴더와 정리용 폴더에서 파일을 찾는다. 사라진 파일을 맨 뒤에 두고 이름 순서로
+/// `limit`개까지 돌려준다.
 ///
 /// `query`를 공백으로 나눈 단어가 모두 경로(이름 포함), 태그, 메모 중 어딘가에 들어 있어야
 /// 한다. 단어마다 다른 곳에 있어도 된다. 단어가 없으면 모든 파일이 맞는다.
@@ -56,10 +62,9 @@ pub fn search(conn: &Connection, query: &str, tags: &[String], limit: usize) -> 
         filters.push(file_ids(&mut stmt, &search_key(tag.trim()))?);
     }
 
-    let mut stmt = tx.prepare(
-        "SELECT f.id, f.missing, f.name_key, f.path_key, f.memo
-         FROM files f JOIN roots r ON r.id = f.root_id WHERE r.active = 1",
-    )?;
+    let mut stmt = tx.prepare(&format!(
+        "SELECT f.id, f.missing, f.name_key, f.path_key, f.memo FROM files f WHERE {VISIBLE}"
+    ))?;
     let mut rows = stmt.query([])?;
     let mut total = 0;
     // 가장 뒤에 올 파일이 맨 위에 있어, `limit`을 넘으면 그 파일부터 버린다.
@@ -100,17 +105,19 @@ pub fn search(conn: &Connection, query: &str, tags: &[String], limit: usize) -> 
     Ok(Found { total, files })
 }
 
-/// 번호로 파일 하나를 찾는다. 등록을 뺀 폴더의 파일은 없는 번호와 같이 `FileNotFound`다.
-/// 마지막으로 훑을 때 사라진 파일은 `missing`을 켜서 돌려준다.
+/// 번호로 파일 하나를 찾는다. 등록을 뺀 폴더의 파일은 정리용 폴더에 들어 있지 않으면 없는
+/// 번호와 같이 `FileNotFound`다. 마지막으로 훑을 때 사라진 파일은 `missing`을 켜서 돌려준다.
 pub fn file(conn: &Connection, id: i64) -> Result<FileRow> {
-    let sql = "SELECT f.id, f.name, f.path, f.size, f.modified_ms, f.missing
-               FROM files f JOIN roots r ON r.id = f.root_id WHERE f.id = ?1 AND r.active = 1";
-    let row = conn.query_row(sql, [id], file_row).optional()?;
+    let sql = format!(
+        "SELECT f.id, f.name, f.path, f.size, f.modified_ms, f.missing
+         FROM files f WHERE f.id = ?1 AND {VISIBLE}"
+    );
+    let row = conn.query_row(&sql, [id], file_row).optional()?;
     row.ok_or(Error::FileNotFound(id))
 }
 
 /// 열은 `FileRow`의 필드 순서와 같아야 한다.
-fn file_row(row: &Row<'_>) -> rusqlite::Result<FileRow> {
+pub(crate) fn file_row(row: &Row<'_>) -> rusqlite::Result<FileRow> {
     Ok(FileRow {
         id: row.get(0)?,
         name: row.get(1)?,

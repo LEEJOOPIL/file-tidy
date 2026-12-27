@@ -176,7 +176,7 @@ fn inspect(entry: &DirEntry, path: &Path) -> Result<Found> {
 }
 
 /// 유닉스 시각(밀리초). 밀리초보다 작은 부분은 0 쪽으로 버린다.
-fn unix_ms(time: SystemTime) -> i64 {
+pub(crate) fn unix_ms(time: SystemTime) -> i64 {
     match time.duration_since(SystemTime::UNIX_EPOCH) {
         Ok(after) => i64::try_from(after.as_millis()).unwrap_or(i64::MAX),
         Err(e) => i64::try_from(e.duration().as_millis()).map_or(i64::MIN, |ms| -ms),

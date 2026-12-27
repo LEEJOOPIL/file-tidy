@@ -9,6 +9,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(not(windows))]
+use crate::walk::unix_ms;
 use crate::{Error, Result};
 
 /// 폴더를 읽을 때 쓸 경로. Windows에서는 `\\?\` 경로로 바꾼다.
@@ -88,16 +90,30 @@ pub(crate) fn listed_attributes(_entry: &DirEntry) -> io::Result<u32> {
 /// 열면 내려받기가 시작될 수 있는 온라인 전용 파일인지. 파일은 열지 않고 폴더 목록에 든
 /// 값만 읽는다. 없거나 폴더면 `NotFound`다. Windows가 아니면 있는지만 본다.
 pub fn online_only(path: &Path) -> io::Result<bool> {
-    let (is_folder, attributes) = find_entry(path)?;
-    if is_folder {
+    let entry = find_entry(path)?;
+    if entry.is_folder {
         return Err(io::ErrorKind::NotFound.into());
     }
-    Ok(is_online_only(attributes))
+    Ok(is_online_only(entry.attributes))
 }
 
-/// `path`가 폴더인지와, 폴더 목록에 들어 있는 속성.
+/// 폴더 목록에 들어 있는 항목 하나의 정보. 링크면 링크 자체의 것이다.
+pub(crate) struct Listed {
+    /// Windows에서는 폴더를 가리키는 링크도 폴더다.
+    pub is_folder: bool,
+    /// 훑기가 링크로 보는 것. Windows에서는 정션도 든다.
+    pub is_link: bool,
+    /// Windows가 아니면 0이다.
+    pub attributes: u32,
+    pub size: u64,
+    /// 유닉스 시각(밀리초).
+    pub modified_ms: i64,
+}
+
+/// `path`의 정보를 폴더 목록에서 찾는다. 항목은 열지 않는다. Windows에서
+/// `fs::symlink_metadata`는 파일 핸들을 열므로 파일에는 이 함수를 쓴다.
 #[cfg(windows)]
-fn find_entry(path: &Path) -> io::Result<(bool, u32)> {
+pub(crate) fn find_entry(path: &Path) -> io::Result<Listed> {
     // 드라이브만 `io_path`로 바꾸고 나머지는 그대로 붙인다. 전체를 넘기면 점이나 공백으로
     // 끝나는 이름이 다른 이름으로 바뀐다.
     let drive = path.ancestors().last().unwrap_or(path);
@@ -105,14 +121,57 @@ fn find_entry(path: &Path) -> io::Result<(bool, u32)> {
     if has_wildcard(&rest.to_string_lossy()) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let attributes = native::find_attributes(&io_path(drive)?.join(rest))?;
-    Ok((attributes & DIRECTORY != 0, attributes))
+    let found = native::find_first(&io_path(drive)?.join(rest))?;
+    let attributes = found.dwFileAttributes;
+    let time = found.ftLastWriteTime;
+    Ok(Listed {
+        is_folder: attributes & DIRECTORY != 0,
+        // 이 자리의 값은 REPARSE_POINT 속성이 있을 때만 태그다.
+        is_link: is_link(attributes, found.dwReserved0),
+        attributes,
+        size: join_u32(found.nFileSizeHigh, found.nFileSizeLow),
+        modified_ms: filetime_ms(join_u32(time.dwHighDateTime, time.dwLowDateTime)),
+    })
 }
 
 #[cfg(not(windows))]
-fn find_entry(path: &Path) -> io::Result<(bool, u32)> {
+pub(crate) fn find_entry(path: &Path) -> io::Result<Listed> {
     // 링크가 가리키는 쪽은 보지 않는다. Windows에서도 링크 자체의 값을 읽는다.
-    Ok((std::fs::symlink_metadata(path)?.is_dir(), 0))
+    let metadata = std::fs::symlink_metadata(path)?;
+    Ok(Listed {
+        is_folder: metadata.is_dir(),
+        is_link: metadata.is_symlink(),
+        attributes: 0,
+        size: metadata.len(),
+        modified_ms: unix_ms(metadata.modified()?),
+    })
+}
+
+#[cfg(any(windows, test))]
+const REPARSE_POINT: u32 = 0x400;
+/// 이름을 대신하는 태그의 비트. 심볼릭 링크와 정션에 있고 클라우드 파일에는 없다.
+#[cfg(any(windows, test))]
+const NAME_SURROGATE: u32 = 0x2000_0000;
+
+/// 표준 라이브러리의 `is_symlink`와 같은 규칙. 온라인 전용 파일처럼 내용만 다른 곳에 있는
+/// 파일은 링크가 아니다.
+#[cfg(any(windows, test))]
+fn is_link(attributes: u32, reparse_tag: u32) -> bool {
+    attributes & REPARSE_POINT != 0 && reparse_tag & NAME_SURROGATE != 0
+}
+
+#[cfg(any(windows, test))]
+fn join_u32(high: u32, low: u32) -> u64 {
+    u64::from(high) << 32 | u64::from(low)
+}
+
+/// 1601년부터 100나노초 단위로 센 시각을 유닉스 시각(밀리초)으로 바꾼다. `unix_ms`와 같이
+/// 밀리초보다 작은 부분은 0 쪽으로 버린다.
+#[cfg(any(windows, test))]
+fn filetime_ms(filetime: u64) -> i64 {
+    const UNIX_EPOCH: i64 = 116_444_736_000_000_000;
+    // 표준 라이브러리처럼 부호 있는 수로 읽는다.
+    filetime.cast_signed().saturating_sub(UNIX_EPOCH) / 10_000
 }
 
 /// 이름을 찾는 Windows 함수가 다른 이름에도 맞는 글자로 읽는 글자가 들어 있는지.
@@ -306,9 +365,9 @@ mod native {
         Foundation::{ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
         Storage::FileSystem::{
             FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
-            FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO,
-            FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo, FileIdInfo, FindClose,
-            FindFirstFileW, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
+            FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ID_EXTD_DIR_INFO,
+            FILE_ID_INFO, FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo, FileIdInfo,
+            FindClose, FindFirstFileW, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
             WIN32_FIND_DATAW,
         },
     };
@@ -321,6 +380,7 @@ mod native {
         assert!(offset_of!(FILE_ID_EXTD_DIR_INFO, FileName) == super::NAME_AT);
         assert!(align_of::<FILE_ID_EXTD_DIR_INFO>() <= align_of::<Buffer>());
         assert!(FILE_ATTRIBUTE_DIRECTORY == super::DIRECTORY);
+        assert!(FILE_ATTRIBUTE_REPARSE_POINT == super::REPARSE_POINT);
         assert!(FILE_ATTRIBUTE_OFFLINE == super::OFFLINE);
         assert!(FILE_ATTRIBUTE_RECALL_ON_OPEN == super::RECALL_ON_OPEN);
         assert!(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS == super::RECALL_ON_DATA_ACCESS);
@@ -341,8 +401,8 @@ mod native {
         }
     }
 
-    /// 상위 폴더의 목록에서 `io_path`의 속성을 찾는다. 항목은 열지 않는다.
-    pub fn find_attributes(io_path: &Path) -> io::Result<u32> {
+    /// 상위 폴더의 목록에서 `io_path`를 찾는다. 항목은 열지 않는다.
+    pub fn find_first(io_path: &Path) -> io::Result<WIN32_FIND_DATAW> {
         let mut name: Vec<u16> = io_path.as_os_str().encode_wide().collect();
         if name.contains(&0) {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -358,7 +418,7 @@ mod native {
         // SAFETY: 바로 위에서 얻은 유효한 검색 핸들이고, 여기서 한 번만 닫는다.
         // 닫지 못해도 읽은 값은 그대로다.
         unsafe { FindClose(search) };
-        Ok(found.dwFileAttributes)
+        Ok(found)
     }
 
     /// 폴더 항목을 `buffer`에 채운다. 남은 항목이 없으면 `false`다.
@@ -548,6 +608,42 @@ mod tests {
         for path in ["", r"폴더\계약서 [1] (사본)~1.txt", "a.", "a "] {
             assert!(!has_wildcard(path), "{path}");
         }
+    }
+
+    #[test]
+    fn only_tags_that_stand_for_a_name_are_links() {
+        // 심볼릭 링크, 정션, 클라우드 파일 둘, 압축된 파일, 앱 실행 별칭.
+        for (tag, expected) in [
+            (0xA000_000C, true),
+            (0xA000_0003, true),
+            (0x9000_001A, false),
+            (0x9000_601A, false),
+            (0x8000_0017, false),
+            (0x8000_001B, false),
+        ] {
+            assert_eq!(is_link(REPARSE_POINT | 0x20, tag), expected, "{tag:#x}");
+            // 속성이 없으면 태그 자리의 값은 뜻이 없다.
+            assert!(!is_link(0x20, tag), "{tag:#x}");
+        }
+    }
+
+    #[test]
+    fn filetime_is_cut_to_milliseconds_toward_zero() {
+        let epoch = 116_444_736_000_000_000;
+        for (filetime, expected) in [
+            (epoch, 0),
+            (epoch + 9_999, 0),
+            (epoch + 10_000, 1),
+            (epoch - 9_999, 0),
+            (epoch - 10_000, -1),
+            (0, -11_644_473_600_000),
+            // 2023-11-14 22:13:20.1239(UTC).
+            (epoch + 17_000_000_001_239_000, 1_700_000_000_123),
+        ] {
+            assert_eq!(filetime_ms(filetime), expected, "{filetime}");
+        }
+        assert_eq!(join_u32(1, 2), 0x1_0000_0002);
+        assert_eq!(join_u32(u32::MAX, u32::MAX), u64::MAX);
     }
 
     #[test]

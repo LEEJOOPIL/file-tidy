@@ -9,6 +9,7 @@ pub mod annotate;
 pub mod backup;
 pub mod db;
 mod error;
+pub mod organize;
 pub mod platform;
 pub mod roots;
 pub mod scan;

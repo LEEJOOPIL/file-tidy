@@ -34,6 +34,15 @@ pub enum Error {
     InvalidTagName,
     /// 화면이 읽은 뒤에 메모가 바뀌어, 덮어쓰지 않으려고 저장하지 않았다.
     MemoChanged,
+    /// 정리용 폴더에 넣을 수 없는 것. 폴더나 링크다.
+    NotAFile,
+    /// 없는 정리용 폴더.
+    FolderNotFound(i64),
+    NoteNotFound(i64),
+    /// 비어 있거나 한 줄로 보일 수 없는 정리용 폴더 이름이나 노트 제목.
+    InvalidName,
+    /// 화면이 읽은 뒤에 노트가 바뀌어, 덮어쓰지 않으려고 저장하지 않았다.
+    NoteChanged,
     /// 백업 사본으로 지금 쓰는 DB를 가리켰다.
     BackupIsDatabase,
     /// 내용이 손상된 DB나 사본. 손상된 내용으로 성한 쪽을 덮어쓰지 않았다.
@@ -45,7 +54,7 @@ pub enum Error {
     /// DB의 오류가 아니다.
     BackupIo(rusqlite::Error),
     NoBackup,
-    /// 지금 DB에 태그나 메모가 있어, 덮어쓰지 않으려고 복구하지 않았다.
+    /// 지금 DB에 태그나 메모, 정리용 폴더가 있어, 덮어쓰지 않으려고 복구하지 않았다.
     HasAnnotations,
 }
 
@@ -91,6 +100,16 @@ impl fmt::Display for Error {
             Error::MemoChanged => {
                 write!(f, "다른 곳에서 메모를 먼저 고쳐서 저장하지 않았습니다")
             }
+            Error::NotAFile => write!(f, "폴더나 링크는 정리용 폴더에 넣을 수 없습니다"),
+            Error::FolderNotFound(id) => write!(f, "정리용 폴더를 찾을 수 없습니다: {id}"),
+            Error::NoteNotFound(id) => write!(f, "노트를 찾을 수 없습니다: {id}"),
+            Error::InvalidName => write!(
+                f,
+                "이름이나 제목이 비어 있거나 줄바꿈 같은 제어 문자가 들어 있습니다"
+            ),
+            Error::NoteChanged => {
+                write!(f, "다른 곳에서 노트를 먼저 고쳐서 저장하지 않았습니다")
+            }
             Error::BackupIsDatabase => {
                 write!(f, "지금 쓰는 DB를 백업 사본으로 쓸 수 없습니다")
             }
@@ -99,7 +118,10 @@ impl fmt::Display for Error {
             Error::BackupIo(e) => write!(f, "백업 사본의 디스크 오류: {e}"),
             Error::NoBackup => write!(f, "백업 사본이 없습니다"),
             Error::HasAnnotations => {
-                write!(f, "지금 DB에 태그나 메모가 있어 복구하지 않았습니다")
+                write!(
+                    f,
+                    "지금 DB에 태그나 메모, 정리용 폴더가 있어 복구하지 않았습니다"
+                )
             }
         }
     }
