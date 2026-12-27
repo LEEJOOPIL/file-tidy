@@ -259,6 +259,41 @@ fn only_the_dialogs_delete_folders_and_notes() {
     }
 }
 
+/// 답을 기다리는 동안에도 글을 쓸 수 있으므로, 보이던 파일이나 노트를 바꾸는 곳은 모두 바로
+/// 앞에서 저장하지 않은 글이 있는지 본다. 글을 버리는 것은 버릴지 물은 뒤뿐이다.
+#[test]
+fn unsaved_text_is_checked_right_before_closing() {
+    let body = |start: &str| {
+        let (_, after) = APP_JS.split_once(start).unwrap();
+        after.split_once("\n}").unwrap().0
+    };
+    // 닫는 곳은 하나뿐이고, 쓴 글이 있으면 닫지 않는다.
+    assert_eq!(APP_JS.matches("opened = null;").count(), 2);
+    assert!(APP_JS.contains("let opened = null;"));
+    let close = body("function closeDetails() {");
+    let (before, _) = close.split_once("opened = null;").unwrap();
+    assert!(
+        before.contains("if (opened === null || hasUnsaved()) {"),
+        "{close}"
+    );
+    // 다른 것을 여는 곳도 하나뿐이다.
+    assert_eq!(APP_JS.matches("showItem(").count(), 2);
+    let open = body("async function openDetails(");
+    let (before, _) = open.split_once("showItem(").unwrap();
+    assert!(
+        before
+            .trim_end()
+            .ends_with("if (isOpened(item) || !hasUnsaved()) {"),
+        "{open}"
+    );
+    // 버릴지 묻는 창과, 쓴 글도 사라진다고 알린 노트 지우기.
+    assert_eq!(APP_JS.matches("discard()").count(), 3);
+    for name in ["leave-discard", "delete-note-confirm"] {
+        let start = format!(r#"onPress(byId("{name}"), "#);
+        assert!(body(&start).contains("discard();"), "{name}");
+    }
+}
+
 /// 검색어도 고른 태그도 없으면 폴더 목록을 보이고 찾지 않는다.
 #[test]
 fn search_needs_a_query_or_a_tag() {

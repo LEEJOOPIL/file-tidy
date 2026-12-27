@@ -721,7 +721,7 @@ const noteFailed = byId("note-failed");
 let noteOld = { title: "", body: "" };
 let noteClean = { title: "", body: "" };
 /** 보이는 파일이나 노트. 노트에는 `kind`가 있고, 정리용 폴더에서 고른 파일에는 `within`에
- * 그 폴더의 번호가 있다. */
+ * 그 폴더의 번호가 있다. 폴더에서 뺐지만 쓰던 글이 있어 남긴 파일은 `loose`다. */
 let opened = null;
 /** 정보를 묻고 답을 기다리는 파일이나 노트. 보이는 것과 다를 수 있다. */
 let reading = null;
@@ -731,6 +731,8 @@ let detailsTurn = 0;
 let visit = 0;
 /** 고치는 명령의 답을 기다리는지. 한 번에 하나만 고친다. */
 let saving = false;
+/** 지우고 답을 기다리는 노트. 곧 사라질 칸에 글을 쓰지 못하게 한다. */
+let erasing = null;
 
 /** 폴더와 노트, 파일은 번호가 같을 수 있어 종류까지 넣는다. */
 function itemKey(item) {
@@ -785,7 +787,7 @@ function allowEdit() {
   allow(saveMemo, able && memoChanged());
   allow(saveNote, able && noteChanged());
   for (const box of [tagBox, memoBox, noteTitle, noteBody]) {
-    box.readOnly = stranded !== "";
+    box.readOnly = stranded !== "" || (erasing !== null && isOpened(erasing));
   }
   // 저장할 수 없게 된 글이 보여도 폴더와 노트는 새로 만들 수 있다.
   const free = phase === "ready" && !latest.editBlocked && !saving;
@@ -844,9 +846,8 @@ function leaveThen(action) {
   leaveDialog.showModal();
 }
 
-onPress(byId("leave-stay"), () => leaveDialog.close());
-onPress(byId("leave-discard"), () => {
-  leaveDialog.close();
+/** 저장하지 않은 글을 버린다. 버려도 되는지 물은 뒤에만 부른다. */
+function discard() {
   // 저장하던 글의 답이 늦게 와도 버린 칸을 고치지 않게 한다.
   visit += 1;
   tagBox.value = "";
@@ -856,6 +857,12 @@ onPress(byId("leave-discard"), () => {
   noteMemo();
   tellNote();
   allowEdit();
+}
+
+onPress(byId("leave-stay"), () => leaveDialog.close());
+onPress(byId("leave-discard"), () => {
+  leaveDialog.close();
+  discard();
   leave();
 });
 
@@ -933,12 +940,15 @@ function showItem(item, answer) {
   }
 }
 
-/** 파일이나 노트를 닫는다. 오른쪽에는 고른 폴더가 보인다. */
+/**
+ * 파일이나 노트를 닫는다. 오른쪽에는 고른 폴더가 보인다. 저장하지 않은 글이 있으면 닫지 않는다.
+ * 답을 기다리는 동안에도 쓸 수 있으므로 부르기 전에 본 것으로는 모자란다.
+ */
 function closeDetails() {
   // 기다리던 답이 와도 다시 열지 않는다.
   detailsTurn += 1;
   reading = null;
-  if (opened === null) {
+  if (opened === null || hasUnsaved()) {
     return;
   }
   const focused = details.contains(document.activeElement);
@@ -983,6 +993,10 @@ async function openDetails(item, then = () => {}) {
         "새로 읽지 못했습니다. 폴더에서 뺐거나 지웠을 수 있습니다. 쓴 글은 그대로 있습니다. 저장되지 않으면 복사해 두세요.",
       );
     } else {
+      if (opened.loose) {
+        // 방금 저장한 글이 사라진 것으로 보이지 않게 한다.
+        setText(changed, "폴더에서 뺀 파일이라 닫았습니다. 저장한 태그와 메모는 남아 있습니다.");
+      }
       closeDetails();
     }
   }
@@ -1544,13 +1558,21 @@ function enter(item) {
   }
 }
 
+// 두 줄에 걸쳐 끌면 누른 곳이 줄이 아니라 표가 된다.
 itemRows.addEventListener("click", (event) => {
   const row = event.target.closest("tr");
-  setCurrentItem(row);
-  row.focus();
-  choose(rowItems.get(row));
+  if (row) {
+    setCurrentItem(row);
+    row.focus();
+    choose(rowItems.get(row));
+  }
 });
-itemRows.addEventListener("dblclick", (event) => enter(rowItems.get(event.target.closest("tr"))));
+itemRows.addEventListener("dblclick", (event) => {
+  const row = event.target.closest("tr");
+  if (row) {
+    enter(rowItems.get(row));
+  }
+});
 itemRows.addEventListener("keydown", (event) => {
   const row = event.target.closest("tr");
   const rows = itemRows.children;
@@ -1833,12 +1855,12 @@ onPress(renameFolder, () => {
   });
 });
 
-/** 지우거나 뺀 다음에 `then`을 하고 결과를 알린다. */
+/** 지우거나 뺀 다음에 `then`을 하고 결과를 알린다. `then`이 준 말이 있으면 덧붙인다. */
 async function remove(item, request, then) {
   const told = await change(request, (failure) => showNotOpened(item.name, failure));
   if (told !== null) {
-    then();
-    setText(changed, told);
+    const more = then();
+    setText(changed, more ? `${told} ${more}` : told);
   }
 }
 
@@ -1877,8 +1899,9 @@ onPress(byId("delete-folder-confirm"), () => {
   deleteFolderDialog.close();
   // 지운 폴더가 보이고 있었으면 목록을 다시 읽을 때 상위 폴더로 옮긴다.
   remove(deleting, invoke("delete_tidy_folder", { id, epoch }), () => {
-    // 단추가 사라졌으면 초점을 목록으로 옮긴다.
-    if (deleteFolder.closest("[hidden]") || document.activeElement === document.body) {
+    // 초점이 사라진 단추에 있었을 때만 목록으로 옮긴다. 기다리는 동안 다른 칸으로 갔을 수 있다.
+    const focused = document.activeElement;
+    if (focused === document.body || focused.closest("[hidden]")) {
       focusItems();
     }
   });
@@ -1895,20 +1918,45 @@ onPress(byId("delete-note-confirm"), () => {
   const { id, epoch } = deleting;
   const item = deleting;
   deleteNoteDialog.close();
-  remove(item, invoke("delete_note", { id, epoch }), () => closeIfOpened(item));
+  erasing = item;
+  const erased = remove(item, invoke("delete_note", { id, epoch }), () => {
+    if (isOpened(item)) {
+      // 저장하지 않은 글도 사라진다고 확인 창에서 알렸다.
+      discard();
+      closeDetails();
+    }
+  });
+  erased.then(() => {
+    erasing = null;
+    allowEdit();
+  });
 });
 
-function closeIfOpened(item) {
-  if (isOpened(item)) {
-    closeDetails();
+/** 파일을 폴더에서 뺀 다음에 한다. 그동안 쓴 글이 있으면 닫지 않고 알릴 말을 준다. */
+function afterUnlink(item) {
+  if (!isOpened(item)) {
+    return "";
   }
+  opened = { ...opened, within: undefined, loose: true };
+  showAside();
+  if (reading !== null && !isOpened(reading)) {
+    // 그사이 고른 다른 것의 답이 오면 그것을 보인다. 쓴 글이 있으면 그때 묻는다.
+    return "";
+  }
+  if (!hasUnsaved()) {
+    closeDetails();
+    return "";
+  }
+  // 아직 볼 수 있는 파일인지 확인한다. 볼 수 없어도 태그와 메모는 저장된다.
+  openDetails(opened);
+  return "쓰던 글은 그대로 두었습니다. 저장하면 이 파일의 태그와 메모로 남습니다.";
 }
 
 onPress(unlink, () =>
   leaveThen(() => {
     const item = opened;
     const { within: folder, id, epoch } = item;
-    remove(item, invoke("unlink_file", { folder, id, epoch }), () => closeIfOpened(item));
+    remove(item, invoke("unlink_file", { folder, id, epoch }), () => afterUnlink(item));
   }),
 );
 
@@ -2197,13 +2245,8 @@ function showWork(status) {
     // 열린 창과 물을 것은 이제 다른 것을 가리킬 수 있는 옛 번호를 갖고 있다.
     epoch = status.epoch;
     questions = [];
-    if (hasUnsaved()) {
-      // 저장할 수 없게 된 글은 복사할 수 있게 남긴다. 기다리던 답은 버린다.
-      detailsTurn += 1;
-      reading = null;
-    } else {
-      closeDetails();
-    }
+    // 저장할 수 없게 된 글은 복사할 수 있게 남는다. 기다리던 답은 버린다.
+    closeDetails();
     forgetFolders();
     stopDeciding();
     for (const dialog of document.querySelectorAll("dialog[open]")) {
