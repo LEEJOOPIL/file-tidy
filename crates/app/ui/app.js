@@ -97,6 +97,14 @@ function focusTo(target) {
   target.focus();
 }
 
+/** 접어 둔 폴더 칸에 있어 초점을 받지 못하면 검색칸으로 옮긴다. */
+function focusOrSearch(target) {
+  target?.focus();
+  if (!target || document.activeElement !== target) {
+    searchBox.focus();
+  }
+}
+
 // 단추. 못 쓰는 동안에도 초점을 잃지 않게 disabled 대신 aria-disabled를 쓴다.
 // 못 쓰는 이유는 진행 문구에 보인다.
 
@@ -118,8 +126,9 @@ function onPress(button, action) {
 
 /** 이 화면이 시킨 작업이 끝나지 않았는지. */
 let working = false;
-/** 프로그램이 작업을 거부한 이유. */
+/** 프로그램이 작업을 거부했거나 답하지 않은 이유. */
 let refused = "";
+const NO_ANSWER = byId("disconnected").textContent;
 
 async function work(call) {
   if (working) {
@@ -141,13 +150,29 @@ async function work(call) {
 onPress(addFolder, () => work(() => invoke("add_folder")));
 onPress(startScan, () => work(() => invoke("start_scan")));
 onPress(cancelScan, async () => {
-  await invoke("cancel_scan");
+  refused = "";
+  try {
+    await invoke("cancel_scan");
+  } catch {
+    refused = NO_ANSWER;
+  }
   refresh();
 });
 
 // 폴더 목록과 빼기 확인 창.
 
+const folderPane = byId("folder-pane");
 const folderList = byId("folders");
+/** 폴더 칸을 검색 옆에 둘 만큼 넓은지. style.css의 폭과 같아야 한다. */
+const wide = window.matchMedia("(min-width: 801px)");
+
+/** 좁으면 폴더 칸을 접는다. 등록한 폴더가 없으면 추가할 수 있게 펼쳐 둔다. */
+function fitFolders() {
+  folderPane.open = wide.matches || folderList.children.length === 0;
+}
+
+wide.addEventListener("change", fitFolders);
+
 const removeDialog = byId("remove-dialog");
 let removingId = null;
 
@@ -245,7 +270,15 @@ function placeList(name) {
       close();
       return;
     }
-    const report = await invoke("scan_report");
+    refused = "";
+    let report;
+    try {
+      report = await invoke("scan_report");
+    } catch {
+      refused = NO_ANSWER;
+      refresh();
+      return;
+    }
     // 받는 사이에 새로 훑었으면 옛 목록이다. 두 번 눌러 이미 펼쳤을 수도 있다.
     if (report.version !== reportVersion || !list.hidden) {
       return;
@@ -270,7 +303,7 @@ function placeList(name) {
     text.textContent = summary ?? "";
     box.hidden = summary === null;
     if (focused) {
-      (box.hidden ? startScan : toggle).focus();
+      focusOrSearch(box.hidden ? startScan : toggle);
     }
   };
 }
@@ -288,6 +321,299 @@ function showReport(report) {
   showUnsure(report.unsure);
   byId("report").hidden = report.unseen === null && report.unsure === null;
 }
+
+// 찾은 파일. 이름과 경로는 글자로만 넣는다.
+
+const searchBox = byId("query");
+const fileRows = byId("rows");
+const moreFiles = byId("more-files");
+const notOpened = byId("not-opened");
+const openDialog = byId("open-dialog");
+const dateText = new Intl.DateTimeFormat("ko-KR", { dateStyle: "medium" });
+
+function modifiedDay(ms) {
+  const date = new Date(ms);
+  // 화면이 다룰 수 없는 먼 날짜면 여기서 오류가 나 목록을 그리지 못한다.
+  return Number.isNaN(date.getTime()) ? "알 수 없음" : dateText.format(date);
+}
+
+/** Windows에 맡기고 답을 기다리는 것. 같은 단추를 거듭 눌러 여러 번 열지 않게 한다. */
+const handing = new Set();
+
+function showNotOpened(name, text) {
+  byId("not-opened-name").textContent = name;
+  byId("not-opened-text").textContent = text;
+  notOpened.hidden = text === "";
+}
+
+async function handOver(key, name, call) {
+  const allowButtons = () => {
+    for (const button of fileRows.querySelectorAll(`[data-key="${key}"]`)) {
+      allow(button, !handing.has(key));
+    }
+  };
+  handing.add(key);
+  allowButtons();
+  showNotOpened("", "");
+  try {
+    return await call();
+  } catch (text) {
+    showNotOpened(name, text);
+    // DB의 문제로 막혔을 수 있다.
+    refresh();
+    return null;
+  } finally {
+    handing.delete(key);
+    allowButtons();
+  }
+}
+
+let asking = null;
+
+async function openFile({ id, name }) {
+  const question = await handOver(`open-${id}`, name, () =>
+    invoke("open_file", { id, confirmed: false }),
+  );
+  if (question && phase === "ready" && !document.querySelector("dialog[open]")) {
+    asking = { id, name };
+    byId("open-name").textContent = name;
+    byId("open-detail").textContent = question;
+    openDialog.showModal();
+  }
+}
+
+onPress(byId("open-cancel"), () => openDialog.close());
+onPress(byId("open-confirm"), () => {
+  const { id, name } = asking;
+  openDialog.close();
+  handOver(`open-${id}`, name, () => invoke("open_file", { id, confirmed: true }));
+});
+
+function showInFolder({ id, name }) {
+  handOver(`show-${id}`, name, () => invoke("show_in_folder", { id }));
+}
+
+function fileButton(text, file, key, action) {
+  const button = element("button", text);
+  button.type = "button";
+  button.tabIndex = -1;
+  button.dataset.key = `${key}-${file.id}`;
+  button.setAttribute("aria-label", `${file.name} ${text}`);
+  allow(button, !handing.has(button.dataset.key));
+  onPress(button, () => {
+    // 확인 창을 닫으면 이 단추로 초점이 돌아온다.
+    button.focus();
+    action(file);
+  });
+  return button;
+}
+
+function cell(tag, role, name, ...content) {
+  const made = document.createElement(tag);
+  made.setAttribute("role", role);
+  made.className = name;
+  made.append(...content);
+  return made;
+}
+
+function fileRow(file) {
+  const row = document.createElement("tr");
+  row.setAttribute("role", "row");
+  const name = cell("th", "rowheader", "name", pathElement(file.name));
+  name.scope = "row";
+  if (file.missing) {
+    const mark = element("span", file.missing);
+    mark.className = "mark";
+    name.append(" ", mark);
+  }
+  row.append(
+    name,
+    cell("td", "cell", "folder", pathElement(file.folder)),
+    cell("td", "cell", "size", file.size),
+    cell("td", "cell", "day", modifiedDay(file.modifiedMs)),
+    cell(
+      "td",
+      "cell",
+      "actions",
+      fileButton("열기", file, "open", openFile),
+      fileButton("폴더에서 보기", file, "show", showInFolder),
+    ),
+  );
+  return row;
+}
+
+// 탭 키로는 한 줄의 단추에만 멈춘다. 줄은 위아래 화살표로 옮긴다.
+let currentRow = null;
+
+function setCurrentRow(row) {
+  for (const [of, index] of [[currentRow, -1], [row, 0]]) {
+    for (const button of of?.querySelectorAll("button") ?? []) {
+      button.tabIndex = index;
+    }
+  }
+  currentRow = row;
+}
+
+/** `column`은 그 줄에서 초점을 줄 단추의 순서다. */
+function focusRow(row, column = 0) {
+  focusOrSearch(row?.querySelectorAll("button")[column]);
+}
+
+function focusedColumn(row) {
+  return [...row.querySelectorAll("button")].indexOf(document.activeElement);
+}
+
+fileRows.addEventListener("focusin", (event) => setCurrentRow(event.target.closest("tr")));
+fileRows.addEventListener("keydown", (event) => {
+  if (event.key !== "ArrowDown" && event.key !== "ArrowUp") {
+    return;
+  }
+  event.preventDefault();
+  // 아래쪽에 붙은 안내가 초점이 간 줄을 가리지 않게 한다.
+  showNotOpened("", "");
+  if (event.key === "ArrowUp" && currentRow === fileRows.firstElementChild) {
+    searchBox.focus();
+    return;
+  }
+  const next =
+    event.key === "ArrowDown" ? currentRow.nextElementSibling : currentRow.previousElementSibling;
+  if (next) {
+    focusRow(next, focusedColumn(currentRow));
+  }
+});
+
+onPress(byId("not-opened-close"), () => {
+  showNotOpened("", "");
+  focusRow(currentRow);
+});
+
+/** `toNew`면 새로 나온 첫 줄로 초점을 옮긴다. */
+function showFiles(files, toNew) {
+  const key = JSON.stringify(files);
+  if (shown.get(fileRows) === key) {
+    return;
+  }
+  shown.set(fileRows, key);
+  const before = [...fileRows.children];
+  const focused = before.findIndex((row) => row.contains(document.activeElement));
+  const column = focused < 0 ? 0 : focusedColumn(before[focused]);
+  const button = document.activeElement.dataset.key;
+  fileRows.replaceChildren(...files.map(fileRow));
+  const rows = fileRows.children;
+  setCurrentRow(rows[0] ?? null);
+  if (focused >= 0) {
+    const same = [...rows].find((row) => row.querySelector(`[data-key="${button}"]`));
+    focusRow(same ?? rows[Math.min(focused, rows.length - 1)], column);
+  } else if (toNew) {
+    focusRow(rows[before.length]);
+  }
+}
+
+// 검색. 한 번에 하나만 묻고, 기다리는 사이에 바뀐 검색어는 마지막 것만 다시 묻는다.
+
+let limit = PAGE;
+let searchTimer = 0;
+let searching = false;
+let searchAgain = false;
+/** 한글처럼 여러 번 눌러 한 글자를 만드는 중인지. */
+let composing = false;
+/** 보이는 목록을 찾은 때의 버전. */
+let listVersion = null;
+
+function showFound(found, failure) {
+  // 글자를 만드는 중에는 잠시 맞는 파일이 없을 수 있다. 다 만들면 다시 찾는다.
+  if (composing && found?.files.length === 0) {
+    return;
+  }
+  setText(byId("search-failed"), failure);
+  setText(byId("found"), found?.summary ?? "");
+  setText(byId("query-hint"), found?.hint ?? "");
+  setText(byId("capped"), found?.capped ?? "");
+  const more = found?.more ?? "";
+  const files = found?.files ?? [];
+  byId("files").hidden = files.length === 0;
+  // 더 보일 것이 없으면 단추가 사라지므로 그 단추에 있던 초점을 옮긴다.
+  showFiles(files, more === "" && document.activeElement === moreFiles);
+  moreFiles.textContent = more;
+  moreFiles.hidden = more === "";
+  if (failure) {
+    // DB의 문제로 막혔을 수 있다.
+    refresh();
+  }
+}
+
+async function searchNow() {
+  clearTimeout(searchTimer);
+  if (searching) {
+    searchAgain = true;
+    return;
+  }
+  searching = true;
+  do {
+    searchAgain = false;
+    const query = searchBox.value;
+    const asked = limit;
+    let found = null;
+    let failure = "";
+    try {
+      found = await invoke("search", { query, limit });
+    } catch (text) {
+      failure = text;
+    }
+    // 기다리는 사이에 검색어나 목록이 바뀌었으면 늦게 온 옛 결과다.
+    if (!searchAgain && query === searchBox.value && asked === limit) {
+      showFound(found, failure);
+    }
+  } while (searchAgain);
+  searching = false;
+}
+
+function searchSoon() {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(searchNow, 200);
+}
+
+searchBox.addEventListener("input", () => {
+  limit = PAGE;
+  showNotOpened("", "");
+  searchSoon();
+});
+searchBox.addEventListener("compositionstart", () => {
+  composing = true;
+});
+searchBox.addEventListener("compositionend", () => {
+  composing = false;
+  searchSoon();
+});
+searchBox.addEventListener("keydown", (event) => {
+  // 글자를 만드는 중의 첫 키는 그 글자를 마치는 데 쓰인다.
+  if (event.isComposing) {
+    return;
+  }
+  if (event.key === "Enter") {
+    searchNow();
+  } else if (event.key === "ArrowDown" && fileRows.firstElementChild) {
+    event.preventDefault();
+    focusRow(fileRows.firstElementChild);
+  }
+});
+
+onPress(moreFiles, () => {
+  limit += PAGE;
+  searchNow();
+});
+
+document.addEventListener("keydown", (event) => {
+  // 한글 자판에서는 key가 "ㄹ"이라 자리로 본다.
+  const isFind = event.code === "KeyF" && (event.ctrlKey || event.metaKey);
+  if (isFind && !event.altKey && !event.shiftKey && phase === "ready") {
+    event.preventDefault();
+    if (!document.querySelector("dialog[open]")) {
+      searchBox.focus();
+      searchBox.select();
+    }
+  }
+});
 
 function showTold(told) {
   const done = byId("done");
@@ -312,13 +638,21 @@ function showTold(told) {
 function showWork(status) {
   const ready = phase === "ready";
   const idle = ready && !status.busy && !working;
-  byId("folder-pane").hidden = !ready;
+  const appeared = ready && folderPane.hidden;
+  for (const part of [folderPane, byId("search"), byId("results")]) {
+    part.hidden = !ready;
+  }
   document.body.classList.toggle("with-folders", ready);
-  if (!ready && removeDialog.open) {
-    removeDialog.close();
+  for (const dialog of [removeDialog, openDialog]) {
+    if (!ready && dialog.open) {
+      dialog.close();
+    }
   }
   setText(byId("remove-detail"), status.removeDetail);
   showFolders(ready ? status.folders : []);
+  if (appeared) {
+    fitFolders();
+  }
   allow(addFolder, idle);
   allow(startScan, idle && status.folders.length > 0);
   for (const button of folderList.querySelectorAll("button")) {
@@ -329,7 +663,7 @@ function showWork(status) {
   count.hidden = status.count === null;
   count.textContent = status.count ?? "";
   if (!status.scanning && document.activeElement === cancelScan) {
-    startScan.focus();
+    focusOrSearch(startScan);
   }
   cancelScan.hidden = !status.scanning;
   allow(cancelScan, status.canCancel);
@@ -346,6 +680,11 @@ function show(status) {
   const problem = byId("problem");
   if (fill(problem, status.problem) && status.problem) {
     focusTo(problem.querySelector("h2"));
+  }
+  if (phase === "ready" && status.listVersion !== listVersion) {
+    listVersion = status.listVersion;
+    // 결과는 기다리지 않는다. 준비 신호는 검색과 상관없다.
+    searchNow();
   }
 }
 
@@ -370,6 +709,9 @@ async function refresh() {
   }
   show(status);
   if (phase === "ready" && !painted) {
+    if (document.activeElement === document.body) {
+      searchBox.focus();
+    }
     // 두 번째 콜백이 불리면 이 화면은 이미 그려졌다.
     requestAnimationFrame(() =>
       requestAnimationFrame(() => {

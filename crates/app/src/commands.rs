@@ -1,11 +1,12 @@
-//! 화면이 부르는 명령. 화면에서 받는 값은 등록한 폴더의 번호뿐이고 경로는 받지 않는다.
-//! `async`여야 화면 스레드가 아닌 곳에서 실행된다.
+//! 화면이 부르는 명령. 화면에서 받는 값은 폴더나 파일의 번호, 검색어, 보일 수, 확인 여부
+//! 뿐이고 경로는 받지 않는다. `async`여야 화면 스레드가 아닌 곳에서 실행된다.
 
+use file_tidy_core::platform::online_only;
 use tauri::{AppHandle, Manager, State, WebviewWindow, async_runtime::spawn_blocking};
 
 use crate::{
-    message, native,
-    state::{AppState, ScanReport, Status},
+    message, native, open,
+    state::{AppState, Found, ScanReport, Status},
 };
 
 #[tauri::command(async)]
@@ -41,16 +42,65 @@ pub async fn start_scan(app: AppHandle) -> Result<(), String> {
     wait_for(app, AppState::start_scan).await
 }
 
-/// 오래 걸리는 작업을 하고 끝나기를 기다린다. 다른 명령이 쓰는 스레드를 붙잡지 않는다.
-/// 거부한 이유만 오류로 돌려주고, 작업의 결과는 `status`로 알린다.
-async fn wait_for(
+#[tauri::command]
+pub async fn search(app: AppHandle, query: String, limit: usize) -> Result<Found, String> {
+    wait_for(app, move |state| state.search(&query, limit)).await
+}
+
+/// 온라인 전용이라 먼저 물어야 하면 열지 않고 물을 말을 돌려준다.
+#[tauri::command]
+pub async fn open_file(
     app: AppHandle,
-    work: impl FnOnce(&AppState) -> Result<(), &'static str> + Send + 'static,
-) -> Result<(), String> {
+    id: i64,
+    confirmed: bool,
+) -> Result<Option<&'static str>, String> {
+    with_file(app, id, move |path| {
+        open::open(
+            path,
+            confirmed,
+            native::is_dangerous,
+            online_only,
+            native::open_file,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn show_in_folder(app: AppHandle, id: i64) -> Result<(), String> {
+    with_file(app, id, |path| {
+        open::show_in_folder(path, online_only, native::show_in_folder)
+    })
+    .await
+}
+
+/// 번호로 찾은 파일의 경로로 `work`를 한다. 느린 드라이브에서 오래 걸려도 아무것도 잠그지
+/// 않는다.
+async fn with_file<T: Send + 'static>(
+    app: AppHandle,
+    id: i64,
+    work: impl FnOnce(&str) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    wait_for(app, move |state| {
+        let path = state.file_path(id)?;
+        if cfg!(not(windows)) {
+            return Err(message::ONLY_WINDOWS.into());
+        }
+        work(&path)
+    })
+    .await
+}
+
+/// 오래 걸리는 작업을 하고 끝나기를 기다린다. 다른 명령이 쓰는 스레드를 붙잡지 않는다.
+/// 한 번에 하나만 하는 작업은 거부한 이유만 오류로 돌려주고, 결과는 `status`로 알린다.
+async fn wait_for<T: Send + 'static, E: Into<String> + Send + 'static>(
+    app: AppHandle,
+    work: impl FnOnce(&AppState) -> Result<T, E> + Send + 'static,
+) -> Result<T, String> {
     spawn_blocking(move || work(&app.state::<AppState>()))
         .await
         .map_err(|_| message::job_crashed().text)?
-        .map_err(String::from)
+        .map_err(E::into)
 }
 
 #[tauri::command(async)]

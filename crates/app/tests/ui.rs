@@ -59,10 +59,31 @@ fn no_remote_address() {
     }
 }
 
-/// 화면에서 값을 받는 명령. 값은 등록한 폴더의 번호 `id` 하나뿐이다.
-const WITH_ID: [&str; 1] = ["remove_folder"];
+/// 화면에서 값을 받는 명령과, 화면이 넘기는 모양, 명령이 받는 값. 경로는 어디에도 없다.
+/// 파일을 여는 명령은 확인 여부도 그대로 적어, 묻지 않고 확인했다고 하는 것이 드러나게 한다.
+const WITH_VALUES: [(&str, &[&str], &[&str]); 4] = [
+    ("remove_folder", &["{ id }"], &["id: i64"]),
+    (
+        "search",
+        &["{ query, limit }"],
+        &["query: String", "limit: usize"],
+    ),
+    (
+        "open_file",
+        &["{ id, confirmed: false }", "{ id, confirmed: true }"],
+        &["id: i64", "confirmed: bool"],
+    ),
+    ("show_in_folder", &["{ id }"], &["id: i64"]),
+];
 
-/// 화면이 부르는 명령과 등록한 명령이 같고, 화면은 정해 둔 명령에 번호만 넘긴다.
+fn values_of(command: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
+    WITH_VALUES
+        .iter()
+        .find(|(name, ..)| *name == command)
+        .map(|(_, sent, received)| (*sent, *received))
+}
+
+/// 화면이 부르는 명령과 등록한 명령이 같고, 화면은 정해 둔 명령에 정해 둔 값만 넘긴다.
 #[test]
 fn called_commands_are_registered() {
     let (_, list) = MAIN.split_once("generate_handler![").unwrap();
@@ -81,11 +102,14 @@ fn called_commands_are_registered() {
                 .strip_prefix('"')
                 .and_then(|rest| rest.split_once('"'))
                 .unwrap_or_else(|| panic!("이름을 바로 적어야 한다: invoke({rest:.40}"));
-            let value = match WITH_ID.contains(&name) {
-                true => ", { id })",
-                false => ")",
+            let allowed = match values_of(name) {
+                Some((sent, _)) => sent.iter().map(|value| format!(", {value})")).collect(),
+                None => vec![")".to_string()],
             };
-            assert!(rest.starts_with(value), "invoke(\"{name}\"{rest:.40}");
+            assert!(
+                allowed.iter().any(|value| rest.starts_with(value)),
+                "invoke(\"{name}\"{rest:.40}"
+            );
             name
         })
         .collect();
@@ -99,10 +123,24 @@ fn called_commands_are_registered() {
     assert!(!APP_JS.contains("__TAURI_INTERNALS__"));
 }
 
-/// 명령이 화면에서 받는 값은 숫자 번호뿐이다. 나머지 인자는 Tauri가 채우고 화면의 값을
+/// 온라인 전용 파일은 먼저 물어야 한다. 확인했다고 하는 곳은 확인 창의 [열기]뿐이다.
+#[test]
+fn only_the_dialog_confirms_opening() {
+    assert_eq!(APP_JS.matches("confirmed").count(), 2);
+    assert_eq!(APP_JS.matches("confirmed: true").count(), 1);
+    let (_, after) = APP_JS
+        .split_once(r#"onPress(byId("open-confirm"), () => {"#)
+        .unwrap();
+    let (action, _) = after.split_once("\n});").unwrap();
+    assert!(action.contains("confirmed: true"), "{action}");
+    // 처음 초점은 취소에 있다.
+    assert!(INDEX_HTML.contains(r#"<button id="open-cancel" type="button" autofocus>"#));
+}
+
+/// 명령이 화면에서 받는 값은 정해 둔 것뿐이다. 나머지 인자는 Tauri가 채우고 화면의 값을
 /// 받지 않는 타입이어야 한다.
 #[test]
-fn commands_take_only_a_number() {
+fn commands_take_only_the_agreed_values() {
     let commands: Vec<(&str, Vec<&str>)> = COMMANDS
         .split("#[tauri::command")
         .skip(1)
@@ -110,7 +148,7 @@ fn commands_take_only_a_number() {
             let (_, rest) = rest.split_once(" fn ").unwrap();
             let (name, rest) = rest.split_once('(').unwrap();
             let (arguments, _) = rest.split_once(')').unwrap();
-            let arguments = arguments.split(", ").map(str::trim);
+            let arguments = arguments.split(',').map(str::trim);
             (name, arguments.filter(|a| !a.is_empty()).collect())
         })
         .collect();
@@ -128,12 +166,20 @@ fn commands_take_only_a_number() {
                 .contains(argument)
             })
             .collect();
-        let allowed: &[&str] = match WITH_ID.contains(&name) {
-            true => &["id: i64"],
-            false => &[],
-        };
+        let allowed = values_of(name).map_or(&[][..], |(_, received)| received);
         assert_eq!(values, allowed, "{name}");
     }
+}
+
+/// 폭과 검색어의 길이는 두 곳에 적혀 있다.
+#[test]
+fn numbers_written_twice_are_the_same() {
+    assert!(APP_JS.contains(r#"matchMedia("(min-width: 801px)")"#));
+    assert!(FILES[2].1.contains("@media (max-width: 800px)"));
+    assert!(INDEX_HTML.contains(r#"maxlength="200""#));
+    assert!(include_str!("../src/state.rs").contains("const MAX_QUERY: usize = 200;"));
+    assert!(APP_JS.contains("const PAGE = 100;"));
+    assert!(include_str!("../src/state.rs").contains("const PAGE: usize = 100;"));
 }
 
 /// CSP가 막는 style 속성을 화면 코드가 쓰지 않는다.

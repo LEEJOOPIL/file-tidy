@@ -1,6 +1,9 @@
 //! Windows 함수를 직접 부르는 곳. 앱에서 `unsafe`는 여기에만 둔다.
 
-pub use sys::{is_first_instance, open_folder, pick_folder, show_message};
+pub use sys::{
+    is_dangerous, is_first_instance, open_file, open_folder, pick_folder, show_in_folder,
+    show_message,
+};
 
 #[cfg(windows)]
 mod sys {
@@ -9,6 +12,7 @@ mod sys {
         io,
         os::windows::ffi::OsStringExt,
         path::{Path, PathBuf},
+        ptr::null_mut,
         thread,
     };
 
@@ -27,9 +31,11 @@ mod sys {
             },
             UI::{
                 Shell::{
-                    FOS_DONTADDTORECENT, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST,
-                    FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SEE_MASK_FLAG_NO_UI,
-                    SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH, ShellExecuteExW,
+                    AssocIsDangerous, FOS_DONTADDTORECENT, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
+                    FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+                    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+                    SHOpenFolderAndSelectItems, SHParseDisplayName, SIGDN_FILESYSPATH,
+                    ShellExecuteExW,
                 },
                 WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW, SW_SHOWNORMAL},
             },
@@ -67,6 +73,37 @@ mod sys {
         }
         let folder = HSTRING::from(folder);
         with_com(move || open_in_shell(&folder))
+    }
+
+    /// Windows가 열 때 경고하는 종류의 파일인지. `extension`은 점으로 시작한다.
+    pub fn is_dangerous(extension: &str) -> bool {
+        let extension = HSTRING::from(extension);
+        // SAFETY: 문자열은 0으로 끝나고 호출이 끝날 때까지 살아 있다.
+        unsafe { AssocIsDangerous(&extension) }.as_bool()
+    }
+
+    /// 파일을 연결된 프로그램으로 연다. 열어도 되는지는 `open.rs`가 먼저 본다.
+    pub fn open_file(file: &Path) -> io::Result<()> {
+        let file = HSTRING::from(file);
+        with_com(move || open_in_shell(&file))
+    }
+
+    /// 파일이 있는 폴더를 파일 탐색기로 열고 그 파일을 고른다. 파일은 실행되지 않는다.
+    pub fn show_in_folder(file: &Path) -> io::Result<()> {
+        let file = HSTRING::from(file);
+        with_com(move || select_in_folder(&file))
+    }
+
+    fn select_in_folder(file: &HSTRING) -> io::Result<()> {
+        let mut item = null_mut();
+        // SAFETY: `file`은 0으로 끝나고 호출이 끝날 때까지 살아 있다. `item`은 이 호출만 쓴다.
+        unsafe { SHParseDisplayName(file, None, &raw mut item, 0, None) }?;
+        // 고를 항목을 따로 넘기지 않으면 `item`의 상위 폴더를 열고 `item`을 고른다.
+        // SAFETY: 위에서 성공했으므로 `item`은 유효하고, `with_com`이 COM을 켠 스레드다.
+        let result = unsafe { SHOpenFolderAndSelectItems(item, None, 0) };
+        // SAFETY: 셸이 준 `item`은 받은 쪽이 한 번 놓아야 하고, 뒤에서 다시 쓰지 않는다.
+        unsafe { CoTaskMemFree(Some(item.cast_const().cast())) };
+        Ok(result?)
     }
 
     /// 정리할 폴더를 사용자가 고르게 한다. 취소하면 `None`이다. 사용자가 닫을 때까지
@@ -128,12 +165,14 @@ mod sys {
         .unwrap_or_else(|_| Err(io::Error::other("셸을 부르는 스레드가 패닉했다")))
     }
 
-    fn open_in_shell(folder: &HSTRING) -> io::Result<()> {
+    /// 폴더나 파일을 기본 동작으로 연다. 명령줄 인자는 넘기지 않는다. 인터넷에서 받은
+    /// 파일에 대한 Windows의 보안 확인은 끄지 않는다.
+    fn open_in_shell(target: &HSTRING) -> io::Result<()> {
         let mut info = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
             // 메시지 루프가 없는 스레드라서 NOASYNC가 있어야 한다.
             fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-            lpFile: PCWSTR(folder.as_ptr()),
+            lpFile: PCWSTR(target.as_ptr()),
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         };
@@ -166,6 +205,18 @@ mod sys {
     }
 
     pub fn open_folder(_folder: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub fn is_dangerous(_extension: &str) -> bool {
+        false
+    }
+
+    pub fn open_file(_file: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub fn show_in_folder(_file: &Path) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
 }
