@@ -121,7 +121,7 @@ fn uninstaller_never_deletes_app_data() {
 
 // SPEC-20261227-windows-installer AC-6
 #[test]
-fn installer_tells_what_happens_to_memos() {
+fn installer_tells_what_happens_to_written_text() {
     let config = config();
     let name = config["productName"].as_str().unwrap();
     let lines = installer_lines(include_str!("../installer/Korean.nsh"));
@@ -137,13 +137,13 @@ fn installer_tells_what_happens_to_memos() {
     };
     assert_eq!(
         text("deleteAppData"),
-        r#""태그와 메모는 지우지 않습니다(선택해도 PC에 남음)""#
+        r#""정리한 내용은 지우지 않습니다(선택해도 PC에 남음)""#
     );
     let running = text("appRunningOkKill");
     for part in [
         "{{product_name}}",
         "'확인'을 누르면",
-        "저장하지 않은 메모는 사라집니다",
+        "저장하지 않은 메모와 노트는 사라집니다",
         "'취소'를 누르",
     ] {
         assert!(running.contains(part), "{part}: {running}");
