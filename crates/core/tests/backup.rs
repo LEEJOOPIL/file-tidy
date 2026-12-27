@@ -992,6 +992,75 @@ impl Fixture {
     }
 }
 
+/// 태그 `tags`개와 메모 둘, 폴더 둘과 노트 둘, 연결 `links`개가 있고 사본도 만든 상태.
+fn with_groups(tags: u32, links: u32) -> Fixture {
+    let f = Fixture::new();
+    for i in 0..tags.max(links) {
+        f.file(&format!("f{i}"));
+    }
+    f.conn
+        .execute_batch(&format!(
+            "UPDATE files SET memo = '메모' WHERE id <= 2;
+             INSERT INTO tags VALUES (1, 'x', 'x');
+             INSERT INTO file_tags SELECT id, 1 FROM files WHERE id <= {tags};
+             INSERT INTO folders (id, name) VALUES (1, '가'), (2, '나');
+             INSERT INTO notes (id, folder_id, title) VALUES (1, 1, '다'), (2, 2, '라');
+             INSERT INTO folder_files SELECT 1, id FROM files WHERE id <= {links};"
+        ))
+        .unwrap();
+    assert_eq!(f.daily(), Outcome::Made);
+    f.set_day("2000-01-01");
+    f
+}
+
+const LOSE_FOLDERS: &str = "DELETE FROM notes; DELETE FROM folder_files; DELETE FROM folders;";
+
+/// 한 묶음을 모두 잃었는데 다른 묶음이 많다고 해서 사본을 덮어쓰면 안 된다.
+#[test]
+fn losing_one_group_is_not_hidden_by_the_others() {
+    let lose_tags = "DELETE FROM file_tags; UPDATE files SET memo = '';";
+    let mut overwritten = vec![];
+    for (state, tags, links, sql) in [
+        ("태그와 메모", 2, 40, lose_tags),
+        ("폴더와 노트", 38, 0, LOSE_FOLDERS),
+        ("연결", 34, 4, "DELETE FROM folder_files;"),
+    ] {
+        let f = with_groups(tags, links);
+        let total = (tags + 2 + 4 + links) as usize;
+        let before = f.copy_state();
+        f.conn.execute_batch(sql).unwrap();
+        assert_eq!(f.compared().1, 4, "{state}");
+        // 수는 묶음이 아니라 모든 항목의 합계다.
+        let kept = f.daily() == Outcome::Kept { lost: 4, total };
+        if !kept || f.copy_state() != before {
+            overwritten.push(state);
+        }
+    }
+    assert!(overwritten.is_empty(), "{overwritten:?}");
+}
+
+#[test]
+fn exactly_half_of_every_group_still_updates_the_copy() {
+    let half = "DELETE FROM file_tags; DELETE FROM notes;
+                DELETE FROM folder_files WHERE file_id <= 2;";
+    for (one_more, lost) in [
+        ("", 6),
+        ("UPDATE files SET memo = '' WHERE id = 1", 7),
+        ("DELETE FROM folders WHERE id = 2", 7),
+        ("DELETE FROM folder_files WHERE file_id = 3", 7),
+    ] {
+        let f = with_groups(2, 4);
+        f.conn.execute_batch(half).unwrap();
+        f.conn.execute_batch(one_more).unwrap();
+        assert_eq!(f.compared().1, lost, "{one_more}");
+        let expected = match lost {
+            6 => Outcome::Made,
+            _ => Outcome::Kept { lost, total: 12 },
+        };
+        assert_eq!(f.daily(), expected, "{one_more}");
+    }
+}
+
 #[test]
 fn folders_links_and_notes_are_restored() {
     let old = Fixture::with_folders();

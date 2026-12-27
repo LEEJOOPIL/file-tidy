@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{MAIN_SEPARATOR, Path, PathBuf},
+    time::{Duration, SystemTime},
+};
 
 use file_tidy_core::{
     Error,
@@ -11,6 +14,7 @@ use file_tidy_core::{
     platform::FileIds,
     roots, scan,
     search::{file, search},
+    walk::walk,
 };
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -29,6 +33,12 @@ fn read(path: &Path) -> Vec<u8> {
 #[allow(clippy::disallowed_methods)]
 fn delete(path: &Path) {
     std::fs::remove_file(path).unwrap();
+}
+
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+fn set_modified(path: &Path, time: SystemTime) {
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(time).unwrap();
 }
 
 /// 임시 폴더와 그 안의 DB. 경로는 모두 임시 폴더 기준으로 적는다.
@@ -370,6 +380,86 @@ fn link_file(target: &Path, link: &Path) {
     std::os::unix::fs::symlink(target, link).unwrap();
     #[cfg(windows)]
     std::os::windows::fs::symlink_file(target, link).unwrap();
+}
+
+/// 훑기가 목록에 넣는 파일은 끌어다 놓아도 받고, 크기와 시각도 같게 읽는다. 링크로 본 것은
+/// 똑같이 링크로 본다.
+#[test]
+fn dropped_files_are_read_as_a_walk_reads_them() {
+    let mut fx = Fixture::new();
+    let folder = fx.folder(None, "폴더");
+    let epoch = SystemTime::UNIX_EPOCH;
+    let part = Duration::from_micros(900);
+    let now = Duration::from_millis(1_700_000_000_123);
+    for (name, content, time) in [
+        ("빈 파일", &b""[..], epoch),
+        ("a.txt", b"0123", epoch + now + part),
+        ("옛 파일", b"x", epoch - Duration::from_millis(1500) - part),
+        (
+            "a. b [1] 100%",
+            &[7; 70_000],
+            epoch + Duration::from_secs(1),
+        ),
+    ] {
+        let path = fx.put(&format!("자료/{name}"));
+        put(&path, content);
+        set_modified(&path, time);
+    }
+    let root = fx.path("자료");
+    link_file(&root.join("a.txt"), &root.join("링크"));
+    // Windows가 아니면 훑기가 특수 파일도 목록에 넣는다.
+    #[cfg(unix)]
+    let _socket = std::os::unix::net::UnixListener::bind(root.join("s")).unwrap();
+
+    let walk = walk(&root, FileIds::Off, || false).unwrap();
+    assert_eq!(walk.files.len(), if cfg!(unix) { 5 } else { 4 });
+    for expected in &walk.files {
+        fx.link(folder, &[Path::new(&expected.path)]);
+        let files = fx.contents(folder).files;
+        let dropped = files.iter().find(|f| f.path == expected.path).unwrap();
+        assert_eq!(
+            (&dropped.name, dropped.size, dropped.modified_ms),
+            (&expected.name, expected.size, expected.modified_ms)
+        );
+    }
+    assert_eq!(walk.links, [root.join("링크")]);
+    let result = add_files(&mut fx.conn, folder, &walk.links);
+    assert!(matches!(result, Err(Error::NotAFile)), "{result:?}");
+}
+
+/// Windows의 기존 경로 길이 제한(260자)을 넘는 파일도 넣을 수 있다.
+#[test]
+fn long_path_can_be_dropped() {
+    let mut fx = Fixture::new();
+    let folder = fx.folder(None, "폴더");
+    let path = fx.put(&format!("{}a.txt", "d/".repeat(200)));
+    assert!(path.as_os_str().len() > 260);
+    fx.link(folder, &[&path]);
+    assert_eq!(fx.contents(folder).files[0].path, path.to_str().unwrap());
+}
+
+#[test]
+fn spare_separators_and_dots_do_not_make_another_file() {
+    let mut fx = Fixture::new();
+    let folder = fx.folder(None, "폴더");
+    let path = fx.put("안/a.txt");
+    let (parent, s) = (path.parent().unwrap().display(), MAIN_SEPARATOR);
+    let mut spellings = vec![
+        format!("{parent}{s}{s}a.txt"),
+        format!("{parent}{s}.{s}a.txt"),
+        format!("{}{s}", path.display()),
+        path.display().to_string(),
+    ];
+    if cfg!(windows) {
+        spellings.push(path.display().to_string().replace('\\', "/"));
+    }
+    for spelling in spellings {
+        fx.link(folder, &[Path::new(&spelling)]);
+        let files = fx.contents(folder).files;
+        assert_eq!(files.len(), 1, "{spelling}");
+        // 훑기가 만드는 경로와 같아야 다시 훑을 때 같은 행으로 이어진다.
+        assert_eq!(files[0].path, path.to_str().unwrap(), "{spelling}");
+    }
 }
 
 #[test]

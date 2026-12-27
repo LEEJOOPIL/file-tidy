@@ -1,8 +1,7 @@
 //! 폴더 훑기. 목록 정보만 모으고 파일은 열지 않는다.
 
 use std::{
-    ffi::OsStr,
-    fs::{self, DirEntry, Metadata},
+    fs::{self, DirEntry},
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -157,36 +156,27 @@ fn inspect(entry: &DirEntry, path: &Path) -> Result<Found> {
     if kind.is_symlink() {
         return Ok(Found::Link);
     }
-    if path.to_str().is_none() {
-        return Err(Error::NonUnicodePath);
-    }
+    let text = path.to_str().ok_or(Error::NonUnicodePath)?;
     let attributes = platform::listed_attributes(entry)?;
     if kind.is_dir() {
         platform::check_folder(attributes)?;
         return Ok(Found::Folder);
     }
     // 특수 파일도 말없이 빠지지 않도록 `is_file`로 거르지 않는다.
+    let metadata = entry.metadata()?;
+    let name = entry.file_name();
     Ok(Found::File(FileEntry {
+        path: text.to_owned(),
+        name: name.to_str().ok_or(Error::NonUnicodePath)?.to_owned(),
+        size: i64::try_from(metadata.len()).unwrap_or(i64::MAX),
+        modified_ms: unix_ms(metadata.modified()?),
         online_only: platform::is_online_only(attributes),
-        ..file_entry(path, &entry.file_name(), &entry.metadata()?)?
+        file_id: None,
     }))
 }
 
-/// 이미 읽은 목록 정보로 만든다. 온라인 전용인지와 파일 ID는 채우지 않는다.
-pub(crate) fn file_entry(path: &Path, name: &OsStr, metadata: &Metadata) -> Result<FileEntry> {
-    let text = |s: Option<&str>| s.map(str::to_owned).ok_or(Error::NonUnicodePath);
-    Ok(FileEntry {
-        path: text(path.to_str())?,
-        name: text(name.to_str())?,
-        size: i64::try_from(metadata.len()).unwrap_or(i64::MAX),
-        modified_ms: unix_ms(metadata.modified()?),
-        online_only: false,
-        file_id: None,
-    })
-}
-
 /// 유닉스 시각(밀리초). 밀리초보다 작은 부분은 0 쪽으로 버린다.
-fn unix_ms(time: SystemTime) -> i64 {
+pub(crate) fn unix_ms(time: SystemTime) -> i64 {
     match time.duration_since(SystemTime::UNIX_EPOCH) {
         Ok(after) => i64::try_from(after.as_millis()).unwrap_or(i64::MAX),
         Err(e) => i64::try_from(e.duration().as_millis()).map_or(i64::MIN, |ms| -ms),

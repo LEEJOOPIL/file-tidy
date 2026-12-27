@@ -4,7 +4,7 @@
 
 use std::{
     collections::HashMap,
-    fs,
+    ffi::OsStr,
     path::{Component, Path, PathBuf},
 };
 
@@ -13,11 +13,11 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use crate::{
     Error, Result,
     annotate::one_line,
-    platform::io_path,
+    platform::{find_entry, is_online_only},
     roots,
     search::{FileRow, file_row},
     text::search_key,
-    walk::{FileEntry, file_entry},
+    walk::FileEntry,
 };
 
 /// 정리용 폴더. 맨 위 폴더는 `parent_id`가 없다.
@@ -162,7 +162,7 @@ pub fn contents(conn: &Connection, folder_id: i64) -> Result<Contents> {
 
 /// 파일들을 폴더에 넣는다. 원본은 목록 정보만 읽고 그대로 둔다. 이미 든 파일은 그대로 두고,
 /// 목록에 있는 파일이면 그 행을 써서 태그와 메모가 이어진다.
-/// 일반 파일이 아니거나 확인할 수 없는 것이 하나라도 있으면 아무것도 넣지 않는다.
+/// 폴더나 링크, 확인할 수 없는 것이 하나라도 있으면 아무것도 넣지 않는다.
 pub fn add_files(conn: &mut Connection, folder_id: i64, paths: &[PathBuf]) -> Result<()> {
     // 느린 드라이브일 수 있으므로 파일을 보는 동안에는 DB를 잠그지 않는다.
     let files = paths
@@ -183,15 +183,23 @@ fn look_up(path: &Path) -> Result<FileEntry> {
     if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
         return Err(Error::NotAbsolute);
     }
-    // 드라이브만 `io_path`로 바꾸고 나머지는 그대로 붙인다. 전체를 넘기면 점이나 공백으로
-    // 끝나는 이름이 다른 이름으로 바뀐다.
-    let drive = path.ancestors().last().unwrap_or(path);
-    let rest = path.strip_prefix(drive).unwrap_or(path);
-    let metadata = fs::symlink_metadata(io_path(drive)?.join(rest))?;
-    match path.file_name() {
-        Some(name) if metadata.is_file() => file_entry(path, name, &metadata),
-        _ => Err(Error::NotAFile),
+    // 겹친 구분자나 `.`이 있어도 훑기가 만드는 경로와 글자까지 같게 한다.
+    let path: PathBuf = path.components().collect();
+    let text = |s: &OsStr| s.to_str().map(str::to_owned).ok_or(Error::NonUnicodePath);
+    // 드라이브 자체에는 이름이 없다.
+    let name = text(path.file_name().ok_or(Error::NotAFile)?)?;
+    let entry = find_entry(&path)?;
+    if entry.is_folder || entry.is_link {
+        return Err(Error::NotAFile);
     }
+    Ok(FileEntry {
+        path: text(path.as_os_str())?,
+        name,
+        size: i64::try_from(entry.size).unwrap_or(i64::MAX),
+        modified_ms: entry.modified_ms,
+        online_only: is_online_only(entry.attributes),
+        file_id: None,
+    })
 }
 
 /// `ignore_case`면 대소문자만 다른 경로도 같은 파일로 본다.

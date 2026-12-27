@@ -34,7 +34,7 @@ pub enum Error {
     InvalidTagName,
     /// 화면이 읽은 뒤에 메모가 바뀌어, 덮어쓰지 않으려고 저장하지 않았다.
     MemoChanged,
-    /// 정리용 폴더에 넣을 수 없는 것. 폴더, 링크, 특수 파일이다.
+    /// 정리용 폴더에 넣을 수 없는 것. 폴더나 링크다.
     NotAFile,
     /// 없는 정리용 폴더.
     FolderNotFound(i64),

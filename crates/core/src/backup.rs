@@ -25,9 +25,10 @@ pub enum Outcome {
     Made,
     /// 오늘 만든 사본이 이미 있다.
     AlreadyMade,
-    /// 사본의 항목 `total`개 중 절반이 넘는 `lost`개가 지금 DB에 없어서
-    /// 사본을 그대로 두었다. 사용자가 `replace`나 `restore`를 고를 때까지 백업이 멈추고,
-    /// 그동안 `daily`는 처음 센 수로 같은 결과를 낸다.
+    /// 사본의 태그와 메모, 폴더와 노트, 폴더에 든 파일 중 한 묶음이라도 절반이 넘게 지금 DB에
+    /// 없어서 사본을 그대로 두었다. 수는 묶음이 아니라 모든 항목의 합계로, `total`개 중
+    /// `lost`개가 없다. 그래서 `lost`가 절반이 안 될 수도 있다. 사용자가 `replace`나
+    /// `restore`를 고를 때까지 백업이 멈추고, 그동안 `daily`는 처음 센 수로 같은 결과를 낸다.
     Kept {
         lost: usize,
         total: usize,
@@ -59,9 +60,10 @@ pub fn daily(conn: &Connection, copy: &Path) -> Result<Outcome> {
             return Ok(kept);
         }
         let saved = annotations(&to).map_err(blame_copy)?;
-        let (lost, total) = (count_lost(&saved, &annotations(&from)?), saved.len());
+        let losses = losses(&saved, &annotations(&from)?);
         // 잃은 것은 되도록 빨리 알려야 하므로 오늘 만든 사본이어도 먼저 비교한다.
-        if lost * 2 > total {
+        if losses.iter().any(|&(lost, total)| lost * 2 > total) {
+            let (lost, total) = (losses.iter().map(|l| l.0).sum(), saved.len());
             // 읽기 전용이거나 잠긴 사본이라 표시하지 못해도 잃었다는 것은 알려야 한다.
             // 표시가 없으면 다음 실행에서 다시 비교한다.
             return Ok(match mark_kept(&mut to, lost, total) {
@@ -111,7 +113,7 @@ pub fn compare(conn: &Connection, copy: &Path) -> Result<Comparison> {
     let now = annotations(conn)?;
     Ok(Comparison {
         saved: saved.len(),
-        lost: count_lost(&saved, &now),
+        lost: losses(&saved, &now).iter().map(|l| l.0).sum(),
         now: now.len(),
         stamp: format!(
             "{} {before:016x} {after:016x}",
@@ -336,6 +338,18 @@ enum Item {
     Note(Vec<u8>),
 }
 
+impl Item {
+    /// 잃었는지 따로 세는 묶음의 순번. 연결처럼 수가 많은 항목에 섞으면 태그와 메모를 모두
+    /// 잃어도 절반이 안 될 수 있다.
+    fn group(&self) -> usize {
+        match self {
+            Item::Tag(_) | Item::Memo => 0,
+            Item::Folder(_) | Item::Note(_) => 1,
+            Item::InFolder(_) => 2,
+        }
+    }
+}
+
 /// 정리용 폴더와 노트의 표가 있는 DB인지. 버전 1에만 없다. 그 뒤 버전인데 표가 없으면
 /// 폴더가 없다고 보지 않고 손상으로 다룬다.
 fn has_folders(conn: &Connection) -> Result<bool> {
@@ -400,19 +414,24 @@ fn annotations(conn: &Connection) -> Result<Vec<Annotation>> {
     Ok(found)
 }
 
-/// `saved` 중에서 같은 파일의 같은 항목이 `now`에 없는 것의 수.
+/// `Item::group`마다, `saved` 중에서 같은 파일의 같은 항목이 `now`에 없는 것의 수와 전체 수.
 /// DB를 새로 만들면 같은 번호가 다른 파일에 붙으므로 행 번호로 비교하지 않는다.
-fn count_lost(saved: &[Annotation], now: &[Annotation]) -> usize {
+fn losses(saved: &[Annotation], now: &[Annotation]) -> [(usize, usize); 3] {
     let paths: HashSet<_> = now.iter().map(|a| (&a.path_key, &a.item)).collect();
     let files: HashSet<_> = now
         .iter()
         .filter_map(|a| Some((a.file.as_ref()?, &a.item)))
         .collect();
-    let remains = |a: &&Annotation| {
+    let mut losses = [(0, 0); 3];
+    for a in saved {
         let same_file = |file| files.contains(&(file, &a.item));
-        paths.contains(&(&a.path_key, &a.item)) || a.file.as_ref().is_some_and(same_file)
-    };
-    saved.len() - saved.iter().filter(remains).count()
+        let remains =
+            paths.contains(&(&a.path_key, &a.item)) || a.file.as_ref().is_some_and(same_file);
+        let (lost, total) = &mut losses[a.item.group()];
+        *lost += usize::from(!remains);
+        *total += 1;
+    }
+    losses
 }
 
 /// 사본을 만든 날. 날짜를 쓰기 전에 중단되었으면 없다.
