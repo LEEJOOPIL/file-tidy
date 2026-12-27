@@ -54,6 +54,9 @@ pub enum Error {
     /// DB의 오류가 아니다.
     BackupIo(rusqlite::Error),
     NoBackup,
+    /// `db::open`이 이전 버전의 DB에 새 표를 더하기 전에 사본을 남기지 못해, DB를 바꾸지 않았다.
+    /// 값은 사본을 남기지 못한 이유다.
+    NoCopyBeforeUpgrade(Box<Error>),
     /// 지금 DB에 태그나 메모, 정리용 폴더가 있어, 덮어쓰지 않으려고 복구하지 않았다.
     HasAnnotations,
 }
@@ -72,6 +75,14 @@ impl Error {
             ),
             _ => false,
         }
+    }
+}
+
+impl Error {
+    /// 백신이나 암호화 프로그램처럼 다른 프로그램이 파일을 잡고 있어서 났을 수 있는지.
+    /// Windows의 접근 거부(5), 공유 위반(32), 잠금 위반(33)이다. 권한이 없을 때도 5가 난다.
+    pub fn may_be_in_use(&self) -> bool {
+        matches!(self, Error::Io(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)))
     }
 }
 
@@ -117,6 +128,9 @@ impl fmt::Display for Error {
             Error::DamagedBackup => write!(f, "백업 사본이 손상되었습니다"),
             Error::BackupIo(e) => write!(f, "백업 사본의 디스크 오류: {e}"),
             Error::NoBackup => write!(f, "백업 사본이 없습니다"),
+            Error::NoCopyBeforeUpgrade(e) => {
+                write!(f, "새 버전으로 바꾸기 전에 사본을 남기지 못했습니다: {e}")
+            }
             Error::HasAnnotations => {
                 write!(
                     f,
@@ -132,6 +146,7 @@ impl std::error::Error for Error {
         match self {
             Error::Sqlite(e) | Error::BackupIo(e) => Some(e),
             Error::Io(e) => Some(e),
+            Error::NoCopyBeforeUpgrade(e) => Some(e),
             _ => None,
         }
     }

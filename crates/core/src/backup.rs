@@ -8,6 +8,8 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     io::ErrorKind,
     path::Path,
+    thread,
+    time::Duration,
 };
 
 use rusqlite::{
@@ -18,6 +20,11 @@ use rusqlite::{
 };
 
 use crate::{Error, Result, db};
+
+/// 다른 프로그램이 잡은 파일을 놓을 때까지 쉬는 시간과 횟수. 모두 2초다. 그동안 쓰기 잠금을
+/// 잡고 있고 다른 연결은 5초까지만 기다리므로, 사본을 쓰는 시간을 남겨 둔다.
+const PAUSE: Duration = Duration::from_millis(100);
+const MAX_PAUSES: u32 = 20;
 
 /// 백업한 결과.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +95,99 @@ pub fn daily(conn: &Connection, copy: &Path) -> Result<Outcome> {
         return Err(e);
     }
     Ok(Outcome::Made)
+}
+
+/// 버전이 `version`인 DB의 구조를 바꾸기 전에 `meta-v1.db`처럼 버전을 적은 사본을 남긴다.
+/// `daily`의 사본은 새 구조로 바뀌어 이전 버전으로 열 수 없으므로 따로 둔다. 부르는 쪽은 그동안
+/// 다른 연결이 쓰지 못하게 쓰기 잠금을 잡고 있어야 한다.
+///
+/// 이미 있는 사본에는 지금 DB에서 지운 것이 있을 수 있어 덮거나 지우지 않는다. 내용이 같으면 그
+/// 사본으로 충분하고, 다르거나 읽을 수 없으면 `meta-v1-2.db`처럼 다음 이름으로 하나 더 만든다.
+///
+/// 지금 DB의 내용을 검사하다 난 오류는 손상이든 아니든 그대로 낸다. DB를 읽으려고 여는 것과
+/// 사본을 쓰는 것이 실패하면 `NoCopyBeforeUpgrade`다.
+pub(crate) fn before_upgrade(db: &Path, version: i64) -> Result<()> {
+    let failed = |e| Error::NoCopyBeforeUpgrade(Box::new(e));
+    // 쓰기 잠금을 잡은 연결은 백업의 원본이 될 수 없어 읽는 연결을 따로 연다. -wal까지 읽는다.
+    let (from, _) = db::connect(db, OpenFlags::empty()).map_err(failed)?;
+    let stamp = check_usable(&from)?;
+    keep_old(&from, db, version, stamp).map_err(failed)
+}
+
+// 앱의 데이터 폴더에 이 함수가 만드는 임시 파일만 옮기고 지운다. 사용자 파일이 아니므로 허용한다.
+#[allow(clippy::disallowed_methods)]
+fn keep_old(from: &Connection, db: &Path, version: i64, stamp: u64) -> Result<()> {
+    let beside = |suffix: &str| {
+        let mut name = db.file_stem().unwrap_or_default().to_owned();
+        name.push(format!("-v{version}{suffix}"));
+        db.with_file_name(name)
+    };
+    let mut copy = beside(".db");
+    let mut number = 1;
+    loop {
+        match fs::symlink_metadata(&copy) {
+            Err(e) if e.kind() == ErrorKind::NotFound => break,
+            Err(e) => return Err(e.into()),
+            Ok(_) if peek(&copy).is_ok_and(|(_, _, saved)| saved == stamp) => return Ok(()),
+            Ok(_) => number += 1,
+        }
+        copy = beside(&format!("-{number}.db"));
+    }
+
+    // 쓰다 만 파일이 사본으로 보이지 않게, 다 쓰고 검사한 다음에 이름을 바꾼다.
+    let temporary = beside(".tmp");
+    let clear = |retry: &mut Retry<'_>| {
+        for suffix in [".tmp", ".tmp-journal", ".tmp-wal", ".tmp-shm"] {
+            retry.run(|| match fs::remove_file(beside(suffix)) {
+                Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
+                _ => Ok(()),
+            })?;
+        }
+        Ok(())
+    };
+    // 백신이나 암호화 프로그램은 방금 만든 파일을 잠깐 잡고 있곤 한다.
+    let mut pause = || thread::sleep(PAUSE);
+    let mut retry = Retry {
+        pauses_left: MAX_PAUSES,
+        pause: &mut pause,
+    };
+    clear(&mut retry)?;
+    let save = |retry: &mut Retry<'_>| {
+        let mut to = Connection::open(&temporary)?;
+        write(from, &mut to, &today(from)?)?;
+        // Windows에서는 열린 파일의 이름을 바꿀 수 없다.
+        to.close().map_err(|(_, e)| e)?;
+        if peek(&temporary)?.2 != stamp {
+            return Err(Error::DamagedBackup);
+        }
+        retry.run(|| Ok(fs::rename(&temporary, &copy)?))
+    };
+    let saved = save(&mut retry);
+    if saved.is_err() {
+        // 디스크가 가득 찼을 수 있어 자리를 비운다. 지우지 못해도 다음에 다시 지운다.
+        let _: Result<()> = clear(&mut retry);
+    }
+    saved
+}
+
+/// 다른 프로그램이 잡고 있는 파일에 잠깐씩 쉬며 다시 해 본다. 쉬는 횟수는 모든 일이 나누어 쓴다.
+struct Retry<'a> {
+    pauses_left: u32,
+    pause: &'a mut dyn FnMut(),
+}
+
+impl Retry<'_> {
+    fn run(&mut self, work: impl Fn() -> Result<()>) -> Result<()> {
+        loop {
+            match work() {
+                Err(e) if e.may_be_in_use() && self.pauses_left > 0 => {
+                    self.pauses_left -= 1;
+                    (self.pause)();
+                }
+                result => return result,
+            }
+        }
+    }
 }
 
 /// 지금 DB와 사본에 든 항목의 수를 견준 결과.
@@ -550,5 +650,103 @@ fn check_content(conn: &Connection) -> Result<()> {
         Ok(result) if result == "ok" => Ok(()),
         Err(e) if e.sqlite_error_code() != Some(ErrorCode::DatabaseCorrupt) => Err(e.into()),
         _ => Err(Error::DamagedDatabase),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::Cell, io};
+
+    use super::*;
+
+    /// `code`로 `failures`번 실패한 다음 성공하는 일을 해 보고, 결과와 쉰 횟수를 돌려준다.
+    fn paused(retry_limit: u32, code: i32, failures: u32) -> (bool, u32) {
+        let (tries, mut pauses) = (Cell::new(0), 0);
+        let mut pause = || pauses += 1;
+        let mut retry = Retry {
+            pauses_left: retry_limit,
+            pause: &mut pause,
+        };
+        let result = retry.run(|| {
+            tries.set(tries.get() + 1);
+            match tries.get() > failures {
+                true => Ok(()),
+                false => Err(io::Error::from_raw_os_error(code).into()),
+            }
+        });
+        if let Err(e) = &result {
+            assert!(matches!(e, Error::Io(e) if e.raw_os_error() == Some(code)));
+        }
+        // 쉴 때마다 한 번 더 한다.
+        assert_eq!(tries.get(), pauses + 1);
+        (result.is_ok(), pauses)
+    }
+
+    #[test]
+    fn only_files_in_use_are_tried_again() {
+        for code in [5, 32, 33] {
+            assert_eq!(paused(4, code, 0), (true, 0), "{code}");
+            assert_eq!(paused(4, code, 4), (true, 4), "{code}");
+            assert_eq!(paused(4, code, 5), (false, 4), "{code}");
+            assert_eq!(paused(0, code, 1), (false, 0), "{code}");
+        }
+        // 없는 파일, 없는 폴더, 가득 찬 디스크.
+        for code in [2, 3, 112] {
+            assert_eq!(paused(4, code, 1), (false, 0), "{code}");
+        }
+    }
+
+    /// 파일마다 따로 세면 쓰기 잠금을 너무 오래 잡는다.
+    #[test]
+    fn pauses_are_shared_by_all_the_work() {
+        let mut pauses = 0;
+        let mut pause = || pauses += 1;
+        let mut retry = Retry {
+            pauses_left: 3,
+            pause: &mut pause,
+        };
+        for _ in 0..4 {
+            let result = retry.run(|| Err(io::Error::from_raw_os_error(32).into()));
+            assert!(result.is_err());
+        }
+        assert_eq!(pauses, 3);
+        // 다른 연결은 쓰기 잠금을 5초까지 기다린다.
+        assert!(PAUSE * MAX_PAUSES <= Duration::from_secs(2));
+    }
+
+    /// 실제로 잡힌 파일의 오류로도 다시 하는지 본다. 시간이 아니라 쉰 횟수로 놓아준다.
+    #[cfg(windows)]
+    #[test]
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+    fn held_file_is_moved_and_deleted_once_released() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        fs::write(&old, "a").unwrap();
+        let after_release = |path: &Path, work: &dyn Fn() -> io::Result<()>| {
+            // 읽기(1)와 쓰기(2)만 함께 쓰게 하고 삭제(4)는 막는다.
+            let mut options = fs::OpenOptions::new();
+            options.read(true).share_mode(1 | 2);
+            let mut held = Some(options.open(path).unwrap());
+            let mut pauses = 0;
+            let mut pause = || {
+                pauses += 1;
+                if pauses == 3 {
+                    drop(held.take());
+                }
+                thread::sleep(PAUSE);
+            };
+            let mut retry = Retry {
+                pauses_left: MAX_PAUSES,
+                pause: &mut pause,
+            };
+            retry.run(|| Ok(work()?)).unwrap();
+            assert!(pauses >= 3, "{pauses}");
+        };
+        after_release(&old, &|| fs::rename(&old, &new));
+        assert!(!old.exists() && new.exists());
+        after_release(&new, &|| fs::remove_file(&new));
+        assert!(!new.exists());
     }
 }

@@ -1421,6 +1421,70 @@ mod tests {
         }
     }
 
+    /// 버전 1 프로그램으로 백업한 뒤에 메모를 고친 상태.
+    fn version_1_edited_after_the_backup() -> Data {
+        let data = Data::new();
+        fs::create_dir_all(data.folder()).unwrap();
+        for path in [data.copy(), data.db()] {
+            let conn = Connection::open(path).unwrap();
+            conn.execute_batch(include_str!("../../core/tests/schema_v1.sql"))
+                .unwrap();
+            conn.close().unwrap();
+        }
+        let conn = Connection::open(data.db()).unwrap();
+        // 버전 1 프로그램도 WAL로 쓴다.
+        conn.pragma_update(None, "journal_mode", "wal").unwrap();
+        conn.execute("UPDATE files SET memo = '백업한 뒤에 쓴 메모'", [])
+            .unwrap();
+        conn.close().unwrap();
+        data
+    }
+
+    fn version_and_memo(path: &Path) -> (i64, String) {
+        let conn = Connection::open(path).unwrap();
+        let sql = "SELECT (SELECT user_version FROM pragma_user_version), memo FROM files";
+        conn.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+    }
+
+    /// 새 버전의 백업은 이전 버전으로 열 수 없으므로, 바꾸기 전의 사본은 따로 남는다.
+    #[test]
+    fn upgrade_keeps_a_separate_copy_of_the_old_db() {
+        let data = version_1_edited_after_the_backup();
+        let old = data.folder().join("meta-v1.db");
+        let expected = (1, "백업한 뒤에 쓴 메모".to_string());
+        let state = data.start();
+        assert_eq!(notice(&state), None);
+        assert_eq!(stored(&state), Some(Outcome::Made));
+        assert_eq!(version_and_memo(&old), expected);
+        assert_eq!(version_and_memo(&data.copy()).0, db::SCHEMA_VERSION);
+        drop(state);
+
+        // 다음 백업도 이 사본을 바꾸지 않는다.
+        let before = bytes(&old);
+        let conn = Connection::open(data.copy()).unwrap();
+        conn.execute("UPDATE backup SET day = '2000-01-01'", [])
+            .unwrap();
+        conn.close().unwrap();
+        assert_eq!(stored(&data.start()), Some(Outcome::Made));
+        assert!(bytes(&old) == before);
+    }
+
+    #[test]
+    fn upgrade_without_a_copy_stops_and_changes_nothing() {
+        let data = version_1_edited_after_the_backup();
+        fs::create_dir(data.folder().join("meta-v1.tmp")).unwrap();
+        let (db, copy) = (bytes(&data.db()), bytes(&data.copy()));
+        let shown = problem(&data.start());
+        assert!(
+            shown.title.contains("사본을 남기지 못했습니다"),
+            "{shown:?}"
+        );
+        assert!(bytes(&data.db()) == db);
+        assert!(bytes(&data.copy()) == copy);
+        assert_eq!(version_and_memo(&data.db()).0, 1);
+    }
+
     #[test]
     fn first_start_makes_db_and_copy() {
         let data = Data::new();

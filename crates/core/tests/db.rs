@@ -22,6 +22,11 @@ fn put(path: &Path, content: &[u8]) {
     std::fs::write(path, content).unwrap();
 }
 
+#[allow(clippy::disallowed_methods)]
+fn remove_empty_folder(path: &Path) {
+    std::fs::remove_dir(path).unwrap();
+}
+
 fn temp_db() -> (TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     // URI에서 뜻이 있는 글자와 한글, 공백이 든 이름도 열려야 한다.
@@ -125,6 +130,241 @@ fn version_1_db_gets_new_tables_and_keeps_tags_and_memos() {
         assert_eq!(schema(&conn), schema(&db::open(&new).unwrap()));
         conn.close().unwrap();
     }
+}
+
+/// 구조를 바꾸기 전에 남기는 사본. `n`번째로 만든 것이다.
+fn upgrade_copy(path: &Path, n: u32) -> PathBuf {
+    let stem = path.file_stem().unwrap().to_str().unwrap();
+    path.with_file_name(match n {
+        1 => format!("{stem}-v1.db"),
+        n => format!("{stem}-v1-{n}.db"),
+    })
+}
+
+fn set_memo(path: &Path, memo: &str) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute("UPDATE files SET memo = ?1 WHERE path = 'a'", [memo])
+        .unwrap();
+    conn.close().unwrap();
+}
+
+/// 메모 `나중에 쓴 메모`가 아직 -wal에만 있는 버전 1 DB. 앱이 강제 종료되면 이렇게 남는다.
+fn put_v1_db_with_wal(path: &Path) {
+    let (_dir, running) = temp_db();
+    put_v1_db(&running);
+    let conn = Connection::open(&running).unwrap();
+    conn.pragma_update(None, "journal_mode", "wal").unwrap();
+    let main = bytes(&running);
+    conn.execute(
+        "UPDATE files SET memo = '나중에 쓴 메모' WHERE path = 'a'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(bytes(&running), main);
+    put(path, &main);
+    put(&wal_of(path), &bytes(&wal_of(&running)));
+}
+
+/// 버전 1 프로그램이 열 수 있는 온전한 파일인지 보고 메모를 돌려준다.
+fn memo_in_v1_copy(copy: &Path) -> String {
+    let conn = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_eq!(pragma(&conn, "user_version"), "1");
+    assert_eq!(pragma(&conn, "application_id"), 0x4654_4459.to_string());
+    assert_eq!(pragma(&conn, "integrity_check"), "ok");
+    // 파일 하나로 끝나야 옮겨도 잃는 것이 없다.
+    assert_eq!(pragma(&conn, "journal_mode"), "delete");
+    let new_tables = "SELECT count(*) FROM sqlite_master WHERE name IN ('folders', 'notes')";
+    let count: i64 = conn.query_row(new_tables, [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 0);
+    let (memo, tag) = annotated(&conn);
+    assert_eq!(tag, "계약");
+    memo
+}
+
+// SPEC-20261227-windows-installer: 구조를 바꾸는 새 버전은 바꾸기 전에 스스로 백업한다.
+#[test]
+fn upgrade_first_keeps_a_copy_with_what_is_only_in_the_wal() {
+    let (dir, path) = temp_db();
+    put_v1_db_with_wal(&path);
+    let conn = db::open(&path).unwrap();
+    assert_eq!(pragma(&conn, "user_version"), SCHEMA_VERSION.to_string());
+    assert_eq!(annotated(&conn).0, "나중에 쓴 메모");
+    conn.close().unwrap();
+
+    let copy = upgrade_copy(&path, 1);
+    assert_eq!(memo_in_v1_copy(&copy), "나중에 쓴 메모");
+    // 임시 파일은 남지 않고, 새 버전이 된 DB를 다시 열어도 사본을 건드리지 않는다.
+    let (names, before) = (file_names(&dir), bytes(&copy));
+    assert_eq!(names.len(), 2, "{names:?}");
+    db::open(&path).unwrap().close().unwrap();
+    assert_eq!(file_names(&dir), names);
+    assert_eq!(bytes(&copy), before);
+}
+
+#[test]
+fn no_copy_is_made_when_nothing_is_upgraded() {
+    let (dir, path) = temp_db();
+    for _ in 0..2 {
+        db::open(&path).unwrap().close().unwrap();
+        assert_eq!(file_names(&dir).len(), 1);
+    }
+}
+
+/// 사본이 없으면 되돌릴 수 없으므로 버전 1 그대로 둔다.
+#[test]
+fn db_is_not_upgraded_without_a_copy() {
+    let (_dir, path) = temp_db();
+    put_v1_db_with_wal(&path);
+    let before = (bytes(&path), bytes(&wal_of(&path)));
+    // 사본을 쓸 자리에 폴더가 있으면 어느 운영체제에서도 파일을 만들 수 없다.
+    let blocker = path.with_file_name("메타 100%25#-v1.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    for _ in 0..2 {
+        let err = db::open(&path).expect_err("열리면 안 된다");
+        assert!(matches!(err, Error::NoCopyBeforeUpgrade(_)), "{err:?}");
+        assert!(!err.is_damaged_db());
+        assert_eq!((bytes(&path), bytes(&wal_of(&path))), before);
+        assert!(!upgrade_copy(&path, 1).exists());
+    }
+
+    // 막던 것이 없어지면 이어서 바꾼다.
+    remove_empty_folder(&blocker);
+    db::open(&path).unwrap().close().unwrap();
+    assert_eq!(memo_in_v1_copy(&upgrade_copy(&path, 1)), "나중에 쓴 메모");
+}
+
+/// 백신처럼 삭제를 막고 여는 프로그램이 임시 파일을 잡은 것처럼 한다.
+#[cfg(windows)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+fn hold_temporary(path: &Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let temporary = path.with_file_name("메타 100%25#-v1.tmp");
+    put(&temporary, b"left");
+    // 읽기(1)와 쓰기(2)만 함께 쓰게 하고 삭제(4)는 막는다.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).share_mode(1 | 2);
+    options.open(&temporary).unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn file_released_soon_does_not_stop_the_upgrade() {
+    let (_dir, path) = temp_db();
+    put_v1_db_with_wal(&path);
+    let held = hold_temporary(&path);
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            thread::sleep(std::time::Duration::from_millis(300));
+            drop(held);
+        });
+        db::open(&path).unwrap().close().unwrap();
+    });
+    assert_eq!(memo_in_v1_copy(&upgrade_copy(&path, 1)), "나중에 쓴 메모");
+}
+
+#[cfg(windows)]
+#[test]
+fn file_held_to_the_end_leaves_the_version_1_db() {
+    let (_dir, path) = temp_db();
+    put_v1_db_with_wal(&path);
+    let before = (bytes(&path), bytes(&wal_of(&path)));
+    let held = hold_temporary(&path);
+    let err = db::open(&path).expect_err("열리면 안 된다");
+    let Error::NoCopyBeforeUpgrade(cause) = &err else {
+        panic!("{err:?}");
+    };
+    assert!(cause.may_be_in_use(), "{err:?}");
+    assert_eq!((bytes(&path), bytes(&wal_of(&path))), before);
+    assert!(!upgrade_copy(&path, 1).exists());
+
+    drop(held);
+    db::open(&path).unwrap().close().unwrap();
+    assert_eq!(memo_in_v1_copy(&upgrade_copy(&path, 1)), "나중에 쓴 메모");
+}
+
+/// 손상된 내용을 온전한 사본이라고 남기지 않고, 손상된 DB의 구조도 바꾸지 않는다.
+#[test]
+fn broken_version_1_db_is_neither_copied_nor_upgraded() {
+    let (dir, path) = temp_db();
+    put_v1_db(&path);
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("UPDATE files SET memo = CAST(X'FF' AS TEXT)")
+        .unwrap();
+    conn.close().unwrap();
+    let err = db::open(&path).expect_err("열리면 안 된다");
+    assert!(err.is_damaged_db(), "{err:?}");
+    assert_eq!(
+        pragma(&Connection::open(&path).unwrap(), "user_version"),
+        "1"
+    );
+    assert!(file_names(&dir).iter().all(|name| !name.contains("-v1")));
+}
+
+/// 이미 있는 사본은 지금 DB에 없는 것을 담고 있을 수 있어 덮지 않는다.
+#[test]
+fn earlier_copy_is_kept_and_a_different_db_gets_another_one() {
+    let (dir, path) = temp_db();
+    let replace = |memo| {
+        put(&path, b"");
+        put_v1_db(&path);
+        set_memo(&path, memo);
+    };
+    for (memo, files) in [("첫째", 2), ("둘째", 3), ("첫째", 3), ("둘째", 3)] {
+        replace(memo);
+        let conn = db::open(&path).unwrap();
+        assert_eq!(annotated(&conn).0, memo);
+        conn.close().unwrap();
+        // 내용이 같은 사본이 있으면 또 만들지 않는다.
+        assert_eq!(file_names(&dir).len(), files, "{memo}");
+    }
+    assert_eq!(memo_in_v1_copy(&upgrade_copy(&path, 1)), "첫째");
+    assert_eq!(memo_in_v1_copy(&upgrade_copy(&path, 2)), "둘째");
+
+    // 알 수 없는 파일이 그 이름을 쓰고 있어도 그대로 두고 다음 이름을 쓴다.
+    put(&upgrade_copy(&path, 1), b"other");
+    replace("첫째");
+    db::open(&path).unwrap().close().unwrap();
+    assert_eq!(bytes(&upgrade_copy(&path, 1)), b"other");
+    assert_eq!(memo_in_v1_copy(&upgrade_copy(&path, 3)), "첫째");
+}
+
+/// 사본을 쓰다 강제 종료되면 쓰다 만 임시 파일들이 남는다.
+#[test]
+fn leftover_temporary_files_do_not_stop_the_upgrade() {
+    let (dir, path) = temp_db();
+    put_v1_db_with_wal(&path);
+    for name in ["-v1.tmp", "-v1.tmp-journal", "-v1.tmp-wal", "-v1.tmp-shm"] {
+        put(
+            &path.with_file_name(format!("메타 100%25#{name}")),
+            &[7; 5000],
+        );
+    }
+    db::open(&path).unwrap().close().unwrap();
+    assert_eq!(memo_in_v1_copy(&upgrade_copy(&path, 1)), "나중에 쓴 메모");
+    assert_eq!(file_names(&dir).len(), 2);
+}
+
+#[test]
+fn opening_together_upgrades_once_with_one_copy() {
+    let (dir, path) = temp_db();
+    put_v1_db_with_wal(&path);
+    let barrier = Barrier::new(4);
+    let open = || {
+        barrier.wait();
+        db::open(&path).unwrap()
+    };
+    // 먼저 연 쪽이 닫으면서 -wal을 합치지 않게 모두 열 때까지 닫지 않는다.
+    let opened: Vec<Connection> = thread::scope(|scope| {
+        let threads: Vec<_> = (0..4).map(|_| scope.spawn(open)).collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    for conn in opened {
+        assert_eq!(annotated(&conn).0, "나중에 쓴 메모");
+    }
+    assert_eq!(memo_in_v1_copy(&upgrade_copy(&path, 1)), "나중에 쓴 메모");
+    assert!(!upgrade_copy(&path, 2).exists());
+    assert_eq!(file_names(&dir).len(), 2);
 }
 
 /// 새 표를 만들다 실패하면 이전 버전의 프로그램으로도 열 수 있게 그대로 남아야 한다.
