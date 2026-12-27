@@ -297,7 +297,8 @@ fn refuse_same_file(conn: &Connection, copy: &Path) -> Result<()> {
     Ok(())
 }
 
-fn today(conn: &Connection) -> Result<String> {
+/// 이 PC의 시간대로 오늘. `2026-01-31`처럼 적는다. `daily`는 이 날짜로 하루를 나눈다.
+pub fn today(conn: &Connection) -> Result<String> {
     Ok(conn.query_row("SELECT date('now', 'localtime')", [], |r| r.get(0))?)
 }
 

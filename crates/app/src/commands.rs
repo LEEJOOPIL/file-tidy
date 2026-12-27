@@ -1,6 +1,6 @@
 //! 화면이 부르는 명령. 화면에서 받는 값은 폴더나 파일의 번호와 그 번호를 준 때, 검색어,
-//! 보일 수, 확인 여부, 확인한 내용의 지문뿐이고 경로는 받지 않는다. `async`여야 화면
-//! 스레드가 아닌 곳에서 실행된다.
+//! 보일 수, 태그 이름, 확인 여부, 확인한 내용의 지문뿐이고 경로는 받지 않는다. `async`여야
+//! 화면 스레드가 아닌 곳에서 실행된다.
 
 use file_tidy_core::platform::online_only;
 use tauri::{AppHandle, Manager, State, WebviewWindow, async_runtime::spawn_blocking};
@@ -8,7 +8,7 @@ use tauri::{AppHandle, Manager, State, WebviewWindow, async_runtime::spawn_block
 use crate::{
     message::{self, Choice},
     native, open,
-    state::{AppState, Found, ScanReport, Status},
+    state::{AppState, Details, Found, ScanReport, Status},
 };
 
 #[tauri::command(async)]
@@ -47,6 +47,37 @@ pub async fn start_scan(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub async fn search(app: AppHandle, query: String, limit: usize) -> Result<Found, String> {
     wait_for(app, move |state| state.search(&query, limit)).await
+}
+
+#[tauri::command]
+pub async fn file_details(app: AppHandle, id: i64, epoch: u64) -> Result<Details, String> {
+    wait_for(app, move |state| state.file_details(id, epoch)).await
+}
+
+/// 결과를 알리는 문장을 돌려준다.
+#[tauri::command]
+pub async fn add_tag(
+    app: AppHandle,
+    id: i64,
+    epoch: u64,
+    name: String,
+) -> Result<&'static str, String> {
+    wait_for(app, move |state| state.add_tag(id, epoch, &name)).await
+}
+
+#[tauri::command]
+pub async fn remove_tag(
+    app: AppHandle,
+    id: i64,
+    epoch: u64,
+    name: String,
+) -> Result<&'static str, String> {
+    wait_for(app, move |state| state.remove_tag(id, epoch, &name)).await
+}
+
+#[tauri::command]
+pub async fn retry_backup(app: AppHandle) -> Result<(), String> {
+    wait_for(app, AppState::retry_backup).await
 }
 
 /// 멈춘 백업을 어떻게 할지 고르는 창의 내용.

@@ -41,6 +41,19 @@ pub const FILE_GONE: &str = "마지막으로 훑을 때 없었음";
 const NO_FILES: &str = "등록한 폴더에서 찾은 파일이 없습니다. [다시 훑기]를 눌러 보세요.";
 const NO_FILES_YET: &str = "아직 목록에 파일이 없습니다. 훑기를 마치면 여기에 나옵니다.";
 
+// 태그 고치기.
+pub const SAVED: &str = "저장했습니다.";
+pub const TAG_ALREADY: &str = "이미 달려 있는 태그입니다.";
+pub const TAG_TOO_LONG: &str = "태그는 100자까지 쓸 수 있습니다.";
+const BAD_TAG: &str = "태그를 한 글자 이상 입력하세요. 줄바꿈은 쓸 수 없습니다.";
+const EDIT_BUSY: &str = "목록을 고치는 중이거나 다른 프로그램이 쓰고 있어서 저장하지 못했습니다. 잠시 뒤에 다시 해 주세요.";
+// 태그를 고칠 수 없는 이유.
+pub const EDIT_CHECKING: &str = "백업을 확인한 뒤에 태그를 고칠 수 있습니다.";
+pub const EDIT_UNDECIDED: &str =
+    "백업을 어떻게 할지 정한 뒤에 태그를 고칠 수 있습니다. 위쪽 알림의 [결정하기]를 눌러 주세요.";
+pub const EDIT_NO_BACKUP: &str =
+    "백업하지 못해서 태그를 고칠 수 없습니다. 위쪽 알림을 확인한 뒤 [다시 백업하기]를 눌러 주세요.";
+
 // 파일 열기와 폴더에서 보기.
 pub const ONLY_WINDOWS: &str = "파일 열기와 폴더에서 보기는 Windows에서만 됩니다.";
 pub const LIST_CHANGED: &str = "목록이 바뀌었습니다. 다시 검색해 주세요.";
@@ -480,15 +493,15 @@ pub fn backup_failed(error: &Error) -> Message {
     }
 }
 
-const RETRY: &str = "앱을 다시 켜면 다시 백업해 봅니다.";
+const RETRY: &str = "잠시 뒤에 [다시 백업하기]를 눌러 주세요.";
 
-/// 다시 켜기만 해서는 풀리지 않는 백업 오류에서 데이터 폴더를 열어 먼저 할 일.
+/// 다시 해 보기만 해서는 풀리지 않는 백업 오류에서 데이터 폴더를 열어 먼저 할 일.
 fn fix_first(error: &Error) -> Option<&'static str> {
     let no_permission = matches!(error, Error::Io(e) if e.kind() == ErrorKind::PermissionDenied);
     match sqlite_code(error) {
         // 머리말이 깨진 파일도 읽기 전용이라는 오류를 낸다.
         Some(READ_ONLY) => Some(
-            "데이터 폴더와 meta-backup.db가 읽기 전용이면 읽기 전용을 푼 뒤 앱을 다시 켜 주세요. 읽기 전용이 아닌데도 이 안내가 계속 나오면 백업 파일이 손상되었을 수 있습니다. 데이터 폴더의 파일은 옮기거나 지우지 말고 그대로 두세요.",
+            "데이터 폴더와 meta-backup.db가 읽기 전용이면 읽기 전용을 푼 뒤 [다시 백업하기]를 눌러 주세요. 읽기 전용이 아닌데도 이 안내가 계속 나오면 백업 파일이 손상되었을 수 있습니다. 데이터 폴더의 파일은 옮기거나 지우지 말고 그대로 두세요.",
         ),
         Some(PERMISSION | CANT_OPEN) => Some(ASK_PERMISSION),
         _ if no_permission => Some(ASK_PERMISSION),
@@ -496,7 +509,8 @@ fn fix_first(error: &Error) -> Option<&'static str> {
     }
 }
 
-const ASK_PERMISSION: &str = "데이터 폴더와 meta-backup.db를 읽고 쓸 권한이 있는지 확인한 뒤 앱을 다시 켜면 다시 백업해 봅니다.";
+const ASK_PERMISSION: &str =
+    "데이터 폴더와 meta-backup.db를 읽고 쓸 권한이 있는지 확인한 뒤 [다시 백업하기]를 눌러 주세요.";
 
 /// 머리말이 깨진 DB도 읽기 전용이라는 오류를 낸다.
 const NOT_READ_ONLY: &str = "읽기 전용이 아닌데도 이 안내가 계속 나오면 meta.db가 손상되었을 수 있습니다. 데이터 폴더의 파일은 옮기거나 지우지 말고 그대로 두세요.";
@@ -617,6 +631,42 @@ pub fn lookup_failed(error: &Error) -> Told {
         Error::FileNotFound(_) => Told::failed(LIST_CHANGED),
         _ => Told::failed(format!("파일을 열지 못했습니다. ({})", reason(error))),
     }
+}
+
+/// 파일의 정보와 태그, 메모를 읽지 못했을 때.
+pub fn details_failed(error: &Error) -> Told {
+    match error {
+        Error::FileNotFound(_) => Told::failed(LIST_CHANGED),
+        _ => Told::failed(format!(
+            "태그와 메모를 읽지 못했습니다. ({})",
+            reason(error)
+        )),
+    }
+}
+
+/// 태그를 저장하지 못했을 때.
+pub fn edit_failed(error: &Error) -> Told {
+    match error {
+        Error::InvalidTagName => Told::failed(BAD_TAG),
+        Error::FileNotFound(_) => Told::failed(LIST_CHANGED),
+        _ if matches!(sqlite_code(error), Some(BUSY | LOCKED | PROTOCOL)) => {
+            Told::failed(EDIT_BUSY)
+        }
+        _ => Told::failed(format!(
+            "저장하지 못했습니다. 잠시 뒤에 다시 해 주세요. ({})",
+            reason(error)
+        )),
+    }
+}
+
+/// 다시 백업해 봤지만 되지 않았을 때. 이유는 위쪽 알림에 있다.
+pub fn still_no_backup() -> Told {
+    Told::failed("이번에도 백업하지 못했습니다. 위쪽 알림을 확인해 주세요.")
+}
+
+/// 백업을 시작하지도 못했을 때.
+pub fn retry_failed(error: &Error) -> Told {
+    Told::failed(format!("백업하지 못했습니다. ({})", reason(error)))
 }
 
 /// 찾은 파일의 수.
@@ -1007,6 +1057,9 @@ mod tests {
                 reload_failed(&error),
                 search_failed(&error),
                 lookup_failed(&error),
+                details_failed(&error),
+                edit_failed(&error),
+                retry_failed(&error),
                 choice_failed(&error),
                 restore_failed(&error),
                 replace_failed(&error),
