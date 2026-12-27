@@ -1,0 +1,207 @@
+name: pc-tools
+
+# 개발 도구가 없는 Windows PC에서 쓸 확인용 실행 파일을 만들고 실행해 본다.
+on:
+  pull_request:
+    paths:
+      - crates/core/examples/**
+      - crates/core/Cargo.toml
+      - .github/workflows/pc-tools.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tools:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # 버전과 구성 요소는 rust-toolchain.toml에서 읽는다.
+      - name: toolchain
+        run: rustup toolchain install --no-self-update
+      # Visual C++ 런타임이 없는 PC에서도 실행되게 정적으로 링크한다.
+      - name: build
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build -p file-tidy-core --release --locked --examples
+      # 확인은 다른 폴더의 사본으로 한다. 러너의 결과 파일이 아티팩트에 섞이지 않는다.
+      # `zq-`는 화면과 결과 파일에 이름이나 경로가 나오는지 찾기 위한 표시다.
+      - name: collect
+        shell: pwsh
+        run: |
+          foreach ($name in 'pc-tools', 'zq-check/zq-tools') {
+            $dir = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP $name)
+            Copy-Item -LiteralPath target/release/examples/bench.exe, target/release/examples/folder_check.exe -Destination $dir
+          }
+      # 한글을 쓰므로 UTF-8이 기본인 pwsh로 실행한다.
+      # 로그에는 이 스크립트의 원문도 나온다. 확인 결과의 문구가 원문에 그대로 있으면 안 된다.
+      - name: check
+        shell: pwsh
+        run: |
+          $base = Join-Path $env:RUNNER_TEMP 'zq-check'
+          $tools = Join-Path $base 'zq-tools'
+          $temp = (New-Item -ItemType Directory -Path (Join-Path $base 'zq-temp')).FullName
+          $practice = (New-Item -ItemType Directory -Path (Join-Path $base 'zq-practice')).FullName
+          $screens = [System.Collections.Generic.List[string]]::new()
+
+          function Confirm-Check([string] $name, [bool] $passed) {
+            if (-not $passed) {
+              Write-Host "CHECK FAILED $name"
+              exit 1
+            }
+            Write-Host "CHECK ${name}: ok"
+          }
+
+          # 도구를 실행하고 $answer를 입력한 뒤 입력을 끊는다. 임시 폴더는 $temp를 쓰게 한다.
+          # 도구는 폴더를 확인한 다음에 첫 줄을 쓴다. $beforeAnswer는 그 줄을 받은 뒤에 실행한다.
+          function Invoke-Tool([string] $exe, [string[]] $arguments, [string] $answer, [scriptblock] $beforeAnswer) {
+            $info = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $tools $exe))
+            foreach ($argument in $arguments) { $info.ArgumentList.Add($argument) }
+            $info.Environment['TEMP'] = $temp
+            $info.Environment['TMP'] = $temp
+            $info.RedirectStandardInput = $true
+            $info.RedirectStandardOutput = $true
+            $info.RedirectStandardError = $true
+            $info.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+            $info.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+            $process = [System.Diagnostics.Process]::Start($info)
+            $errors = $process.StandardError.ReadToEndAsync()
+            $screen = $process.StandardOutput.ReadLine() + "`n"
+            if ($beforeAnswer) { & $beforeAnswer }
+            $process.StandardInput.Write($answer)
+            $process.StandardInput.Close()
+            $screen += $process.StandardOutput.ReadToEnd() + $errors.Result
+            $process.WaitForExit()
+            Write-Host $screen
+            $screens.Add($screen)
+            [pscustomobject]@{ Code = $process.ExitCode; Screen = $screen }
+          }
+
+          function Read-Result([string] $name) {
+            Get-Content -LiteralPath (Join-Path $tools $name) -Encoding utf8
+          }
+
+          # 끝까지 성공했고 결과 파일의 모든 줄이 화면에도 있는지.
+          function Test-Complete($run, [string[]] $lines) {
+            $unshown = @($lines | Where-Object { -not $run.Screen.Contains($_) })
+            ($run.Code -eq 0) -and ($lines[-1] -ceq '완료: 예') -and ($unshown.Count -eq 0)
+          }
+
+          # Windows는 폴더 목록에 든 시각을 늦게 갱신한다. 목록의 값 대신 하나씩 직접 읽는다.
+          function Get-Snapshot {
+            $items = Get-ChildItem -LiteralPath $practice -Recurse -Force | Sort-Object -Property FullName
+            $lines = foreach ($item in $items) {
+              $path = $item.FullName
+              $content = if ($item.PSIsContainer) { '' } else { [System.Convert]::ToHexString([System.IO.File]::ReadAllBytes($path)) }
+              "$path|$([System.IO.File]::GetLastWriteTimeUtc($path).Ticks)|$([int] [System.IO.File]::GetAttributes($path))|$content"
+            }
+            $lines -join "`n"
+          }
+
+          # 동적으로 링크하면 실행 파일에 이 DLL의 이름이 들어 있다.
+          $dynamic = @('bench.exe', 'folder_check.exe' | Where-Object {
+            $bytes = [System.IO.File]::ReadAllBytes((Join-Path $tools $_))
+            [System.Text.Encoding]::Latin1.GetString($bytes) -match 'VCRUNTIME140'
+          })
+          Confirm-Check 'static-runtime' ($dynamic.Count -eq 0)
+
+          $null = New-Item -ItemType Directory -Path (Join-Path $practice 'zq-inner')
+          foreach ($name in 'zq-one.hwp', 'zq-inner/zq-two.pdf', 'zq-offline.docx') {
+            [System.IO.File]::WriteAllText((Join-Path $practice $name), $name)
+          }
+          attrib +O (Join-Path $practice 'zq-offline.docx')
+          $before = Get-Snapshot
+
+          foreach ($case in @(
+            @{ Name = 'folder-off'; Answer = "1`n"; File = 'folder-result-1.txt'; Ids = 0 }
+            @{ Name = 'folder-on'; Answer = "2`n"; File = 'folder-result-2.txt'; Ids = 3 }
+          )) {
+            $run = Invoke-Tool 'folder_check.exe' @($practice) $case.Answer
+            $lines = Read-Result $case.File
+            $expected = @(
+              '  파일: 3개'
+              '  온라인 전용 파일: 1개'
+              "  파일 ID를 얻은 파일: $($case.Ids)개"
+              '  확인하지 못한 곳: 0개(온라인 전용 폴더 0개 포함)'
+              '  두 번의 목록: 같음'
+            )
+            $missing = @($expected | Where-Object { $lines -cnotcontains $_ })
+            Confirm-Check $case.Name ((Test-Complete $run $lines) -and ($missing.Count -eq 0))
+          }
+          $after = Get-Snapshot
+          if ($after -cne $before) { Write-Host "전:`n$before`n후:`n$after" }
+          Confirm-Check 'folder-unchanged' ($after -ceq $before)
+
+          # $temp와 $tools는 자기 자신을 고른 경우이고, $base는 둘 다 든 폴더다.
+          $refusals = @(
+            @{ Exe = 'folder_check.exe'; Arguments = @(); Answer = "1`n" }
+            @{ Exe = 'folder_check.exe'; Arguments = @((Join-Path $practice 'zq-one.hwp')); Answer = "1`n" }
+            @{ Exe = 'folder_check.exe'; Arguments = @((Join-Path $practice 'zq-offline.docx')); Answer = "1`n" }
+            @{ Exe = 'folder_check.exe'; Arguments = @((Join-Path $practice 'zq-missing')); Answer = "1`n" }
+            @{ Exe = 'folder_check.exe'; Arguments = @($practice, $practice); Answer = "1`n" }
+            @{ Exe = 'folder_check.exe'; Arguments = @($temp); Answer = "1`n" }
+            @{ Exe = 'folder_check.exe'; Arguments = @($tools); Answer = "1`n" }
+            @{ Exe = 'folder_check.exe'; Arguments = @($base); Answer = "1`n" }
+            @{ Exe = 'folder_check.exe'; Arguments = @($practice); Answer = '' }
+            @{ Exe = 'folder_check.exe'; Arguments = @($practice); Answer = "`n" }
+            @{ Exe = 'folder_check.exe'; Arguments = @($practice); Answer = "3`n" }
+            @{ Exe = 'bench.exe'; Arguments = @(); Answer = '' }
+            @{ Exe = 'bench.exe'; Arguments = @($practice); Answer = "`n" }
+          )
+          $accepted = @($refusals | Where-Object { (Invoke-Tool $_.Exe $_.Arguments $_.Answer).Code -ne 1 })
+          # 거부했으면 결과 파일도 만들지 않는다. 지금까지의 결과는 앞에서 만든 두 개뿐이다.
+          $results = @(Get-ChildItem -LiteralPath $tools -Filter '*-result-*.txt')
+          Confirm-Check 'refuses' (($accepted.Count -eq 0) -and ($results.Count -eq 2))
+
+          # 고른 폴더가 확인한 뒤에 사라지면 임시 폴더를 만든 다음에 실패한다.
+          $gone = (New-Item -ItemType Directory -Path (Join-Path $base 'zq-gone')).FullName
+          $failed = Invoke-Tool 'folder_check.exe' @($gone) "1`n" { Remove-Item -LiteralPath $gone }
+          Confirm-Check 'error' (($failed.Code -eq 1) -and ((Read-Result 'folder-result-3.txt')[-1] -ceq '완료: 아니요'))
+
+          $run = Invoke-Tool 'bench.exe' @() "`n"
+          $lines = Read-Result 'bench-result-1.txt'
+          $measured = @(
+            '^  검색 p95\(.+\): [\d.]+ ms \(목표'
+            '^  첫 색인: [\d.]+ 초 \(목표'
+            '^  변경 없는 다시 훑기\(.+\): [\d.]+ 초 \(목표'
+            '^  DB 크기\(닫은 뒤\): [\d.]+ MB \(목표'
+          )
+          $missing = @($measured | Where-Object { @($lines -match $_).Count -ne 1 })
+          Confirm-Check 'bench' ((Test-Complete $run $lines) -and ($missing.Count -eq 0))
+
+          $texts = @($screens) + @(Get-ChildItem -LiteralPath $tools -Filter '*-result-*.txt' | ForEach-Object { Get-Content -Raw -LiteralPath $_.FullName -Encoding utf8 })
+          $names = 'zq-', '\', $env:USERNAME, $env:COMPUTERNAME
+          $leaks = @(foreach ($text in $texts) {
+            $names | Where-Object { $text.Contains($_, [System.StringComparison]::OrdinalIgnoreCase) }
+          })
+          # 빈 문자열은 모든 글에 들어 있으므로, 이름을 읽지 못하면 이 확인은 실패한다.
+          Confirm-Check 'no-names' ($leaks.Count -eq 0)
+
+          Confirm-Check 'no-leftovers' (@(Get-ChildItem -LiteralPath $temp -Force).Count -eq 0)
+      - name: summary
+        shell: pwsh
+        run: |
+          $lines = @(
+            '## REFERENCE ONLY'
+            ''
+            'GitHub 러너에서 잰 참고값이다. 메모리 8GB PC에서 목표를 달성했는지는 이 값으로 판정하지 않는다.'
+            ''
+            '```text'
+            Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'zq-check/zq-tools/bench-result-1.txt') -Encoding utf8
+            '```'
+          )
+          $lines | Out-File -LiteralPath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Write-Host 'REFERENCE ONLY: these are runner values, not a verdict for an 8 GB PC.'
+      # 앞 단계가 하나라도 실패하면 올리지 않는다.
+      - name: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pc-tools
+          path: ${{ runner.temp }}/pc-tools
+          if-no-files-found: error
+          retention-days: 90
