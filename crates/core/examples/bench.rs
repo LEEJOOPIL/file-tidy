@@ -7,43 +7,65 @@
 
 use std::{
     collections::HashSet,
-    env,
-    error::Error,
-    fs,
+    env, fs, io,
     path::{Path, PathBuf},
+    process::ExitCode,
     time::Instant,
 };
 
-use file_tidy_core::{db, platform::FileIds, roots, scan, search::search, text::search_key};
+use file_tidy_core::{db, platform::FileIds, roots, scan, text::search_key};
 use rusqlite::Connection;
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+mod shared;
+
+use shared::{Failure, LIMIT, RUNS, Report, Result, megabytes, time_search};
 
 const FILES: usize = 100_000;
-const RUNS: usize = 100;
-/// 화면에 한 번에 보여 줄 만한 개수.
-const LIMIT: usize = 200;
 
 const SEARCH_P95_MS: f64 = 100.0;
 const FIRST_INDEX_S: f64 = 60.0;
 const RESCAN_S: f64 = 20.0;
 const DB_MB: f64 = 100.0;
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
+    shared::end(run())
+}
+
+fn run() -> Result<()> {
     if env::args_os().len() > 1 {
-        return Err("인자를 받지 않습니다. 스스로 만든 임시 폴더만 씁니다".into());
+        return Err(Failure::Fixed(
+            "인자를 받지 않습니다. 스스로 만든 임시 폴더만 씁니다",
+        ));
     }
     if cfg!(debug_assertions) {
-        return Err("디버그 빌드로는 재지 않습니다. --release로 실행하세요".into());
+        return Err(Failure::Fixed(
+            "디버그 빌드로는 재지 않습니다. --release로 실행하세요",
+        ));
     }
 
-    // 연결보다 먼저 선언해, 중간에 실패해도 연결이 모두 닫힌 뒤에 지운다.
-    let dir = tempfile::tempdir()?;
-    let root = dir.path().join("root");
-    let db_path = dir.path().join("meta.db");
-    println!("파일 {FILES}개를 만드는 중(측정하지 않음)");
+    println!("임시 폴더에 빈 파일 {FILES}개를 만들어 검색과 훑기의 속도를 잽니다.");
+    println!("다른 폴더는 보지 않습니다. 보안 프로그램이 이상 행동으로 볼 수 있으므로");
+    println!("회사 PC에서는 IT 담당자에게 허락받은 뒤에만 실행하세요.");
+    println!("끝나면 만든 파일을 지웁니다. 중간에 창을 닫으면 남으므로 끝날 때까지 닫지 마세요.");
+    println!("\n시작하려면 Enter를 누르세요. 그만두려면 지금 창을 닫으세요.");
+    if shared::ask(&mut io::stdin().lock())?.is_none() {
+        return Err(Failure::Fixed("재지 않았습니다. Enter 입력이 없습니다"));
+    }
+    shared::record(
+        &shared::exe_folder()?,
+        "bench-result",
+        "file-tidy-bench-",
+        run_in,
+    )
+}
+
+fn run_in(dir: &Path, report: &mut Report) -> Result<()> {
+    let root = dir.join("root");
+    let db_path = dir.join("meta.db");
+    println!("\n파일 {FILES}개를 만드는 중(측정하지 않음)");
     create_files(&root)?;
 
+    println!("훑는 중");
     let mut conn = db::open(&db_path)?;
     roots::add(&mut conn, &root)?;
     let first_index = rescan(&mut conn)?;
@@ -59,10 +81,10 @@ fn main() -> Result<()> {
     conn.close().map_err(|(_, e)| e)?;
 
     let conn = db::open(&db_path)?;
-    println!("\n검색({RUNS}번씩, 결과 {LIMIT}개까지)");
+    report.line(format_args!("\n검색({RUNS}번씩, 결과 {LIMIT}개까지)"))?;
     let mut slowest = ("", 0.0);
     for case in &CASES {
-        let p95 = measure(&conn, case)?;
+        let p95 = measure(&conn, case, report)?;
         if p95 > slowest.1 {
             slowest = (case.kind, p95);
         }
@@ -70,25 +92,25 @@ fn main() -> Result<()> {
     conn.close().map_err(|(_, e)| e)?;
     let closed_db = megabytes(&db_path)?;
 
-    println!("\n목표와 비교");
+    report.line("\n목표와 비교")?;
     let kind = format!("검색 p95(가장 느린 종류: {})", slowest.0);
-    compare(&kind, slowest.1, SEARCH_P95_MS, "ms");
-    compare("첫 색인", first_index, FIRST_INDEX_S, "초");
-    compare(
+    report.line(compare(&kind, slowest.1, SEARCH_P95_MS, "ms"))?;
+    report.line(compare("첫 색인", first_index, FIRST_INDEX_S, "초"))?;
+    report.line(compare(
         "변경 없는 다시 훑기(3번 중 최대)",
         slowest_rescan,
         RESCAN_S,
         "초",
-    );
-    compare("DB 크기(닫은 뒤)", closed_db, DB_MB, "MB");
-    println!("\n참고");
-    println!("  평균 경로 길이: {path_chars:.1}자");
-    println!("  열려 있을 때: DB {open_db:.1} MB, -wal {open_wal:.1} MB");
-    println!("  1 MB는 1,000,000바이트다.");
-    println!("이 값은 참고용이다. 목표를 달성했는지는 메모리 8GB PC에서 잰 값으로 판정한다.");
-
-    dir.close()?;
-    Ok(())
+    ))?;
+    report.line(compare("DB 크기(닫은 뒤)", closed_db, DB_MB, "MB"))?;
+    report.line("\n참고")?;
+    report.line(format_args!("  평균 경로 길이: {path_chars:.1}자"))?;
+    report.line(format_args!(
+        "  열려 있을 때: DB {open_db:.1} MB, -wal {open_wal:.1} MB"
+    ))?;
+    report.line("  1 MB는 1,000,000바이트다.")?;
+    report.line("  파일 ID도 읽었다. 파일 ID를 끈 앱보다 하는 일이 많다.")?;
+    report.line("이 값은 참고용이다. 목표를 달성했는지는 메모리 8GB PC에서 잰 값으로 판정한다.\n")
 }
 
 /// 업무 폴더와 비슷한 이름으로 빈 파일을 만든다.
@@ -153,7 +175,10 @@ fn rescan(conn: &mut Connection) -> Result<f64> {
     let report = scan::rescan(conn, FileIds::On, || false)?;
     let seconds = start.elapsed().as_secs_f64();
     if !report.unseen.is_empty() {
-        return Err(format!("확인하지 못한 곳이 있습니다: {:?}", report.unseen).into());
+        return Err(Failure::Count(
+            "확인하지 못한 곳이 있습니다",
+            report.unseen.len(),
+        ));
     }
     Ok(seconds)
 }
@@ -239,51 +264,35 @@ const CASES: [Case; 8] = [
 ];
 
 /// 한 종류를 여러 번 찾아 걸린 시간을 적고 p95(밀리초)를 돌려준다.
-fn measure(conn: &Connection, case: &Case) -> Result<f64> {
+fn measure(conn: &Connection, case: &Case, report: &mut Report) -> Result<f64> {
     let tags: Vec<String> = case.tag.map(str::to_owned).into_iter().collect();
-    let mut times = Vec::new();
-    let mut total = 0;
-    for _ in 0..RUNS {
-        let start = Instant::now();
-        let found = search(conn, case.query, &tags, LIMIT)?;
-        times.push(start.elapsed().as_secs_f64() * 1000.0);
-        total = found.total;
-        let wrong = match case.expected {
-            Some(expected) => total != expected,
-            // 하나도 못 찾으면 재려던 검색이 아니다.
-            None => total == 0,
-        };
-        if wrong || found.files.len() != total.min(LIMIT) {
-            let (kind, expected) = (case.kind, case.expected);
-            return Err(format!("{kind}: 결과가 {total}개입니다(예상 {expected:?})").into());
-        }
+    let timing = time_search(conn, case.query, &tags)?;
+    report.line(format_args!("  {}: {timing}", case.kind))?;
+    let wrong = match case.expected {
+        Some(expected) => timing.total != expected,
+        // 하나도 못 찾으면 재려던 검색이 아니다.
+        None => timing.total == 0,
+    };
+    if wrong {
+        return Err(Failure::Count(
+            "검색 결과 수가 예상과 다릅니다",
+            timing.total,
+        ));
     }
-    times.sort_by(f64::total_cmp);
-    // 전체의 percent%가 이 값 이하다.
-    let at = |percent: usize| times[(RUNS * percent).div_ceil(100) - 1];
-    let (median, p95, max) = (at(50), at(95), at(100));
-    println!(
-        "  {}: 중앙값 {median:.1} ms, p95 {p95:.1} ms, 최대 {max:.1} ms, 결과 {total}개",
-        case.kind
-    );
-    Ok(p95)
+    Ok(timing.p95)
 }
 
-fn compare(what: &str, value: f64, target: f64, unit: &str) {
+fn compare(what: &str, value: f64, target: f64, unit: &str) -> String {
     let verdict = if value <= target {
         "목표 이내"
     } else {
         "목표 초과"
     };
-    println!("  {what}: {value:.2} {unit} (목표 {target} {unit} 이하) - {verdict}");
+    format!("  {what}: {value:.2} {unit} (목표 {target} {unit} 이하) - {verdict}")
 }
 
 fn wal_of(db: &Path) -> PathBuf {
     let mut path = db.as_os_str().to_owned();
     path.push("-wal");
     path.into()
-}
-
-fn megabytes(path: &Path) -> Result<f64> {
-    Ok(fs::metadata(path)?.len() as f64 / 1e6)
 }

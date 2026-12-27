@@ -15,3 +15,8 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Stora
 # 백업이 비교와 복사를 하는 사이에 다른 연결이 끼어드는 상황을 만든다.
 rusqlite = { version = "0.44.0", features = ["hooks"] }
 tempfile = "3.27.0"
+
+# 예제 안의 테스트는 이 설정이 있어야 `cargo test`가 실행한다.
+[[example]]
+name = "folder_check"
+test = true
