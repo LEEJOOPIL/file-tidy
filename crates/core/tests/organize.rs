@@ -471,20 +471,18 @@ fn one_refused_path_cancels_the_whole_drop() {
     link_file(&good, &link);
     let before = fx.dump();
 
-    let mut cases = vec![
+    #[cfg(unix)]
+    let not_unicode = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"bad\xff");
+    let cases = [
         ("상대 경로", PathBuf::from("a.txt")),
         ("빈 경로", PathBuf::new()),
         ("..", fx.path("안/../안/a.txt")),
         ("폴더", fx.path("안")),
         ("링크", link),
         ("없는 파일", fx.path("없음.txt")),
+        #[cfg(unix)]
+        ("유니코드 아님", fx.dir.path().join(not_unicode)),
     ];
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let name = std::ffi::OsStr::from_bytes(b"bad\xff");
-        cases.push(("유니코드 아님", fx.dir.path().join(name)));
-    }
     for (state, bad) in cases {
         for paths in [[good.clone(), bad.clone()], [bad, good.clone()]] {
             let err = add_files(&mut fx.conn, folder, &paths).expect_err(state);
