@@ -44,3 +44,34 @@ fn page_is_local_only() {
     assert_eq!(config()["build"]["frontendDist"], "ui");
     assert!(!CONFIG.replace("http://ipc.localhost", "").contains("://"));
 }
+
+// SPEC-20261227-windows-installer AC-6
+// 이름이 정해지면 설정의 `productName`만 바꾼다. 화면과 문구에 이름이 있으면 옛 이름이 남는다.
+#[test]
+fn app_name_is_only_in_the_config() {
+    let config = config();
+    let name = config["productName"].as_str().unwrap();
+    assert!(!name.is_empty());
+    // 화면이 창에 보내는 두 신호는 보이지 않는 값이라 이름이 아니다.
+    let script = include_str!("../ui/app.js")
+        .replace("file-tidy-ready", "")
+        .replace("file-tidy-csp-off", "");
+    for (file, text) in [
+        ("index.html", include_str!("../ui/index.html")),
+        ("app.js", &script),
+        ("message.rs", include_str!("../src/message.rs")),
+    ] {
+        assert!(!text.contains(name), "{file}");
+    }
+}
+
+// SPEC-20261227-windows-installer AC-6
+// 데이터 폴더의 위치와 중복 실행 확인이 이 값으로 정해진다. 바꾸면 쓰던 태그와 메모가 보이지
+// 않는다.
+#[test]
+fn identifier_is_fixed() {
+    let identifier = "io.github.leejoopil.file-tidy";
+    assert_eq!(config()["identifier"], identifier);
+    let mutex = format!(r#"w!(r"Local\{identifier}")"#);
+    assert!(include_str!("../src/native.rs").contains(&mutex));
+}

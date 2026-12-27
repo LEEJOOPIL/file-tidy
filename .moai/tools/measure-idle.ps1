@@ -1,4 +1,4 @@
-# Measures startup time, idle memory and idle CPU of the empty file-tidy window.
+# Measures startup time, idle memory and idle CPU of the empty app window.
 # SPEC-20261226-idle-measure. The SPEC explains how to run it on a real PC.
 #
 # Runs on Windows PowerShell 5.1. Keep this file ASCII only: 5.1 reads a file
@@ -25,7 +25,8 @@ $CpuWindowSeconds = 30
 $CloseTimeoutSeconds = 10
 $TreePollSeconds = 2
 
-$ReadyTitle = 'file-tidy-ready'
+# "<app name> <version>". The app adds the version only when the window is ready.
+$ReadyTitle = '^.+ \d+\.\d+\.\d+$'
 $CspOffTitle = 'file-tidy-csp-off'
 $WebViewName = 'msedgewebview2.exe'
 
@@ -114,7 +115,7 @@ function Wait-Ready($App, $Clock) {
         $App.Root.Refresh()
         $title = [string]$App.Root.MainWindowTitle
         if ($title -ceq $CspOffTitle) { throw 'csp-off: the inline script was not blocked by the CSP' }
-        if ($title -ceq $ReadyTitle -and $App.Root.Responding -eq $true) {
+        if ($title -cmatch $ReadyTitle -and $App.Root.Responding -eq $true) {
             return $Clock.Elapsed.TotalSeconds
         }
         if ($title -ne '') { $lastTitle = $title }

@@ -62,21 +62,21 @@ mod sys {
     }
 
     /// 창이 없을 때 쓰는 알림. 사용자가 닫을 때까지 기다린다.
-    pub fn show_message(text: &str) {
-        let text = HSTRING::from(text);
+    pub fn show_message(title: &str, text: &str) {
+        let (title, text) = (HSTRING::from(title), HSTRING::from(text));
         // SAFETY: 두 문자열은 0으로 끝나고 호출이 끝날 때까지 살아 있다. 부모 창은 없어도 된다.
-        unsafe { MessageBoxW(None, &text, w!("file-tidy"), MB_OK | MB_ICONINFORMATION) };
+        unsafe { MessageBoxW(None, &text, &title, MB_OK | MB_ICONINFORMATION) };
     }
 
     /// 앱 창 위에서 [예], [아니요]로 묻고 기다린다. 화면 스레드에서 부르지 않는다. 묻지
     /// 못하면 창을 닫을 길이 없어지지 않게 [예]로 본다.
-    pub fn confirm(owner: &Window, text: &str) -> bool {
+    pub fn confirm(owner: &Window, title: &str, text: &str) -> bool {
         let owner = owner.hwnd().ok();
-        let text = HSTRING::from(text);
+        let (title, text) = (HSTRING::from(title), HSTRING::from(text));
         let style = MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING;
         // SAFETY: 두 문자열은 0으로 끝나고 호출이 끝날 때까지 살아 있다. 앱 창이 이미
         // 닫혔으면 오류가 난다.
-        unsafe { MessageBoxW(owner, &text, w!("file-tidy"), style) != IDNO }
+        unsafe { MessageBoxW(owner, &text, &title, style) != IDNO }
     }
 
     /// 앱 데이터 폴더를 파일 탐색기로 연다. 정리하는 파일을 여는 데 쓰지 않는다.
@@ -210,8 +210,8 @@ mod sys {
         true
     }
 
-    pub fn confirm(_owner: &Window, text: &str) -> bool {
-        eprintln!("{text}");
+    pub fn confirm(_owner: &Window, title: &str, text: &str) -> bool {
+        eprintln!("{title}: {text}");
         true
     }
 
@@ -219,8 +219,8 @@ mod sys {
         Err(io::ErrorKind::Unsupported.into())
     }
 
-    pub fn show_message(text: &str) {
-        eprintln!("{text}");
+    pub fn show_message(title: &str, text: &str) {
+        eprintln!("{title}: {text}");
     }
 
     pub fn open_folder(_folder: &Path) -> io::Result<()> {
