@@ -753,6 +753,7 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-build",
+ "tauri-runtime-wry",
  "tempfile",
  "windows",
 ]

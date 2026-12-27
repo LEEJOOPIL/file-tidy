@@ -1,7 +1,7 @@
 "use strict";
 
 // 없으면 아래 refresh에서 답이 없다고 알린다.
-const { invoke } = window.__TAURI__?.core ?? {};
+const { invoke, Channel } = window.__TAURI__?.core ?? {};
 const byId = (id) => document.getElementById(id);
 
 // 준비 신호. CSP가 동작하는 것을 확인하고, DB를 연 뒤의 첫 화면까지 그려야 제목을 바꾼다.
@@ -477,7 +477,8 @@ function showNotOpened(name, text) {
   notOpened.hidden = text === "";
 }
 
-async function handOver(key, name, call) {
+/** `quiet`면 실패해도 말하지 않는다. */
+async function handOver(key, name, call, quiet = false) {
   const allowButtons = () => {
     for (const button of document.querySelectorAll(`button[data-key="${key}"]`)) {
       allow(button, !handing.has(key));
@@ -489,7 +490,9 @@ async function handOver(key, name, call) {
   try {
     return await call();
   } catch (text) {
-    showNotOpened(name, text);
+    if (!quiet) {
+      showNotOpened(name, text);
+    }
     // DB의 문제로 막혔을 수 있다.
     refresh();
     return null;
@@ -972,9 +975,10 @@ async function openDetails(item, then = () => {}) {
   const turn = detailsTurn;
   reading = item;
   const { id, epoch, name } = item;
-  const answer = await handOver(itemKey(item), name, () =>
-    item.kind === "note" ? invoke("read_note", { id, epoch }) : invoke("file_details", { id, epoch }),
-  );
+  const read = () =>
+    item.kind === "note" ? invoke("read_note", { id, epoch }) : invoke("file_details", { id, epoch });
+  // 폴더에서 뺀 파일은 목록에 없는 것이 당연하다. 저장할 수 있다는 안내만 남긴다.
+  const answer = await handOver(itemKey(item), name, read, item.loose);
   if (turn !== detailsTurn) {
     return;
   }
@@ -988,10 +992,12 @@ async function openDetails(item, then = () => {}) {
     }
   } else if (isOpened(item)) {
     if (hasUnsaved()) {
-      setText(
-        item.kind === "note" ? noteFailed : memoFailed,
-        "새로 읽지 못했습니다. 폴더에서 뺐거나 지웠을 수 있습니다. 쓴 글은 그대로 있습니다. 저장되지 않으면 복사해 두세요.",
-      );
+      if (!item.loose) {
+        setText(
+          item.kind === "note" ? noteFailed : memoFailed,
+          "새로 읽지 못했습니다. 폴더에서 뺐거나 지웠을 수 있습니다. 쓴 글은 그대로 있습니다. 저장되지 않으면 복사해 두세요.",
+        );
+      }
     } else {
       if (opened.loose) {
         // 방금 저장한 글이 사라진 것으로 보이지 않게 한다.
@@ -1157,6 +1163,13 @@ const listing = byId("listing");
 const itemRows = byId("item-rows");
 const empty = byId("empty");
 const changed = byId("changed");
+const dropFailed = byId("drop-failed");
+
+/** 앞서 한 일의 결과를 지운다. */
+function clearTold() {
+  setText(changed, "");
+  setText(dropFailed, "");
+}
 
 /** 번호로 찾는 폴더. 이름 순서로 들어 있다. */
 let tidy = new Map();
@@ -1367,7 +1380,7 @@ function showPlace() {
 function arrive() {
   asideFolder = here();
   closeDetails();
-  setText(changed, "");
+  clearTold();
   showNotOpened("", "");
   for (const id of pathTo(here()).slice(1, -1)) {
     expanded.add(id);
@@ -1481,7 +1494,7 @@ function showItems() {
   } else if (items.length === 0 && folder === null) {
     text = "아직 폴더가 없습니다. 위의 [새 폴더]를 눌러 첫 폴더를 만드세요. 원본 파일은 옮기거나 고치지 않습니다.";
   } else if (items.length === 0) {
-    text = "이 폴더는 비어 있습니다. 위의 [새 폴더]나 [새 노트]를 눌러 만드세요.";
+    text = "이 폴더는 비어 있습니다. 파일을 여기에 끌어다 놓거나, 위의 [새 폴더]나 [새 노트]를 눌러 만드세요. 파일을 놓아도 원본은 옮기지 않습니다.";
   }
   setText(empty, text);
   const rows = [...itemRows.children];
@@ -1535,7 +1548,7 @@ async function loadContents() {
 
 /** 한 번 눌렀을 때. 오른쪽에 보인다. */
 function choose(item) {
-  setText(changed, "");
+  clearTold();
   if (item.kind !== "folder") {
     openDetails(item);
     return;
@@ -1722,7 +1735,7 @@ function forgetFolders() {
  */
 async function change(request, tell) {
   saving = true;
-  setText(changed, "");
+  clearTold();
   allowEdit();
   let answer = null;
   let failure = "";
@@ -1959,6 +1972,126 @@ onPress(unlink, () =>
     remove(item, invoke("unlink_file", { folder, id, epoch }), () => afterUnlink(item));
   }),
 );
+
+// 창 밖에서 끌어온 파일. 프로그램은 자리만 알려 준다. 놓으면 그 자리의 폴더를 찾아 번호로
+// 알리고, 경로는 화면이 알지 못한다.
+
+const middle = byId("middle");
+const dropHint = byId("drop-hint");
+/** 놓으면 들어갈 곳으로 강조한 요소. */
+let dropMark = null;
+
+/** 지금은 어디에도 놓을 수 없는 이유. */
+function dropBlocked() {
+  if (phase !== "ready") {
+    return "지금은 파일을 넣을 수 없습니다. 화면의 안내를 먼저 확인해 주세요.";
+  }
+  if (latest.editBlocked) {
+    return latest.editBlocked;
+  }
+  if (dialogIsOpen()) {
+    return "열려 있는 창을 닫은 뒤에 다시 끌어다 놓아 주세요.";
+  }
+  return saving ? "저장하는 중입니다. 잠시 뒤에 다시 끌어다 놓아 주세요." : "";
+}
+
+/** 그 자리에 놓으면 들어갈 폴더와 강조할 요소, 또는 놓을 수 없는 이유. */
+function dropTarget({ x, y }) {
+  const blocked = dropBlocked();
+  if (blocked) {
+    return { reason: blocked };
+  }
+  // 자리는 창에서의 비율로 온다.
+  const spot = document.elementFromPoint(x * window.innerWidth, y * window.innerHeight);
+  const branch = spot?.closest("#tree .row");
+  const row = spot?.closest("#item-rows tr");
+  let id = here();
+  let mark = middle;
+  if (branch) {
+    id = treeId(branch.parentElement);
+    mark = branch;
+  } else if (!middle.contains(spot)) {
+    return { reason: "여기에는 넣을 수 없습니다. 가운데의 목록이나 왼쪽의 폴더에 놓아 주세요." };
+  } else if (isSearching()) {
+    return { reason: "검색 결과에는 넣을 수 없습니다. 왼쪽의 폴더에 놓거나 검색을 지워 주세요." };
+  } else if (row && rowItems.get(row).kind === "folder") {
+    id = rowItems.get(row).id;
+    mark = row;
+  }
+  if (id !== null) {
+    return { id, name: nameOf(id), mark };
+  }
+  return {
+    reason:
+      tidy.size === 0
+        ? "먼저 위의 [새 폴더]로 폴더를 만든 뒤 그 폴더에 놓아 주세요."
+        : "[내 정리]에는 폴더만 있습니다. 넣을 폴더 위에 놓아 주세요.",
+  };
+}
+
+/** 들어갈 곳을 강조하고 글로도 알린다. 끄는 동안 자주 불리므로 바뀐 것만 고친다. */
+function showDrop(target) {
+  const mark = target?.mark ?? null;
+  if (mark !== dropMark) {
+    dropMark?.classList.remove("drop-here");
+    mark?.classList.add("drop-here");
+    dropMark = mark;
+  }
+  const key = JSON.stringify([target?.reason, target?.name]);
+  if (shown.get(dropHint) === key) {
+    return;
+  }
+  shown.set(dropHint, key);
+  dropHint.hidden = target === null;
+  dropHint.classList.toggle("refused", Boolean(target?.reason));
+  if (target?.reason) {
+    dropHint.replaceChildren(target.reason);
+  } else if (target) {
+    dropHint.replaceChildren(pathElement(target.name), " 폴더에 넣기");
+  }
+}
+
+/** 놓은 파일을 폴더에 넣는다. 오른쪽에서 쓰던 글은 건드리지 않는다. */
+async function putFiles({ reason, id: folder, name }, ticket) {
+  if (reason) {
+    clearTold();
+    setText(dropFailed, `아무것도 넣지 않았습니다. ${reason}`);
+    // 알리지 못해도 다음에 놓을 때 버린다.
+    invoke("forget_drop", { ticket }).catch(() => {});
+    return;
+  }
+  const told = await change(invoke("link_dropped", { ticket, folder, epoch }), (failure) => {
+    if (failure) {
+      dropFailed.replaceChildren(pathElement(name), `: ${failure}`);
+    }
+  });
+  if (told !== null) {
+    changed.replaceChildren(pathElement(name), `: ${told}`);
+  }
+}
+
+function onDragged({ kind, at: spot, ticket }) {
+  const target = kind === "leave" ? null : dropTarget(spot);
+  showDrop(kind === "over" ? target : null);
+  if (kind === "over") {
+    // 다시 끌기 시작하면 앞서 넣지 못한 이유는 지난 일이다.
+    setText(dropFailed, "");
+  }
+  if (kind === "drop") {
+    putFiles(target, ticket);
+  }
+}
+
+async function watchDrops() {
+  try {
+    const channel = new Channel(onDragged);
+    await invoke("watch_drops", { channel });
+  } catch {
+    // 프로그램에서 답이 없으면 아래 refresh에서 알린다.
+  }
+}
+
+watchDrops();
 
 // 검색. 한 번에 하나만 묻고, 기다리는 사이에 바뀐 검색어는 마지막 것만 다시 묻는다.
 

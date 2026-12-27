@@ -8,6 +8,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod drag;
+mod drops;
 mod message;
 #[allow(unsafe_code)]
 mod native;
@@ -16,6 +18,7 @@ mod state;
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+use drag::DragPlugin;
 use state::AppState;
 use tauri::{Manager, Url, WebviewUrl, WebviewWindowBuilder, Window, WindowEvent};
 
@@ -48,6 +51,9 @@ fn main() -> tauri::Result<()> {
             commands::rename_tidy_folder,
             commands::tidy_folder_size,
             commands::delete_tidy_folder,
+            commands::watch_drops,
+            commands::forget_drop,
+            commands::link_dropped,
             commands::unlink_file,
             commands::create_note,
             commands::read_note,
@@ -62,6 +68,8 @@ fn main() -> tauri::Result<()> {
             commands::open_data_folder
         ])
         .setup(|app| {
+            // 창에 놓은 파일을 Tauri가 열어 보지 않게 먼저 받는다.
+            app.wry_plugin(DragPlugin(app.handle().clone()));
             WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
                 .title(&app.package_info().name)
                 .inner_size(960.0, 640.0)

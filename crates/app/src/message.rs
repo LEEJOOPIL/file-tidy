@@ -65,6 +65,13 @@ pub const RENAMED: &str = "이름을 바꿨습니다.";
 pub const FOLDER_DELETED: &str = "폴더를 지웠습니다. 원본 파일은 그대로입니다.";
 pub const NOTE_DELETED: &str = "노트를 지웠습니다.";
 pub const UNLINKED: &str = "폴더에서 뺐습니다. 원본 파일과 그 파일에 단 태그, 메모는 그대로입니다.";
+/// 한 번 쓴 번호나 옛 번호로 넣으려고 했을 때.
+pub const DROP_GONE: &str = "아무것도 넣지 않았습니다. 파일을 다시 끌어다 놓아 주세요.";
+const ONLY_FILES: &str =
+    "파일만 넣을 수 있습니다. 폴더나 링크는 넣을 수 없어 아무것도 넣지 않았습니다.";
+const BAD_PATH: &str = "이름이나 경로를 읽을 수 없는 파일이 있어 아무것도 넣지 않았습니다.";
+const DROPPED_MISSING: &str =
+    "찾을 수 없는 파일이 있어 아무것도 넣지 않았습니다. 다시 끌어다 놓아 주세요.";
 const BAD_NAME: &str = "이름이나 제목을 한 글자 이상 입력하세요. 줄바꿈은 쓸 수 없습니다.";
 const FOLDER_GONE: &str = "이 폴더가 목록에 없습니다. 목록에서 다시 골라 주세요.";
 const NOTE_GONE: &str = "이 노트가 목록에 없습니다. 쓴 글이 있으면 복사해 두세요.";
@@ -710,6 +717,21 @@ pub fn delete_folder_detail(size: FolderSize) -> Vec<String> {
     ]
 }
 
+/// 창에 놓은 파일을 정리용 폴더에 넣은 뒤. `added`는 새로 넣은 수, `total`은 놓은 수다.
+pub fn linked(added: usize, total: usize) -> String {
+    if added == 0 {
+        return "이미 모두 들어 있어 새로 넣은 파일이 없습니다.".into();
+    }
+    let rest = match added < total {
+        true => " 나머지는 이미 들어 있습니다.",
+        false => "",
+    };
+    format!(
+        "파일 {}개를 넣었습니다.{rest} 원본은 옮기지 않았습니다.",
+        number(added as u64)
+    )
+}
+
 /// 정리용 폴더나 노트를 읽지 못했을 때.
 pub fn tidy_failed(error: &Error) -> Told {
     match error {
@@ -732,6 +754,14 @@ pub fn edit_failed(error: &Error) -> Told {
         Error::FolderNotFound(_) => Told::failed(FOLDER_GONE),
         Error::NoteNotFound(_) => Told::failed(NOTE_GONE),
         Error::FileNotFound(_) => Told::failed(LIST_CHANGED),
+        // 아래 세 가지는 끌어다 놓은 파일을 넣을 때만 난다.
+        Error::NotAFile => Told::failed(ONLY_FILES),
+        Error::NonUnicodePath | Error::NotAbsolute => Told::failed(BAD_PATH),
+        Error::Io(e) if e.kind() == ErrorKind::NotFound => Told::failed(DROPPED_MISSING),
+        Error::Io(_) => Told::failed(format!(
+            "확인하지 못한 파일이 있어 아무것도 넣지 않았습니다. ({})",
+            reason(error)
+        )),
         _ if matches!(sqlite_code(error), Some(BUSY | LOCKED | PROTOCOL)) => {
             Told::failed(EDIT_BUSY)
         }
@@ -1359,6 +1389,33 @@ mod tests {
         let changed = edit_failed(&Error::NoteChanged).text;
         assert!(changed.contains("덮어쓰지 않았습니다"), "{changed}");
         assert!(changed.contains("복사"), "{changed}");
+    }
+
+    /// 새로 넣은 수만 말하고, 넣지 못했으면 아무것도 넣지 않았다고 한다.
+    #[test]
+    fn dropped_files_are_told_as_they_are() {
+        let all = linked(1_234, 1_234);
+        assert!(all.starts_with("파일 1,234개를 넣었습니다."), "{all}");
+        assert!(all.contains("원본은 옮기지 않았습니다"), "{all}");
+        let some = linked(2, 5);
+        assert!(some.starts_with("파일 2개를 넣었습니다."), "{some}");
+        assert!(some.contains("나머지는 이미"), "{some}");
+        let none = linked(0, 5);
+        assert!(!none.contains("넣었습니다"), "{none}");
+        assert!(none.contains("이미"), "{none}");
+
+        for error in [
+            Error::NotAFile,
+            Error::NonUnicodePath,
+            Error::NotAbsolute,
+            Error::Io(ErrorKind::NotFound.into()),
+            Error::Io(ErrorKind::PermissionDenied.into()),
+        ] {
+            let told = edit_failed(&error).text;
+            assert!(told.contains("아무것도 넣지 않았습니다."), "{told}");
+        }
+        let folder = edit_failed(&Error::NotAFile).text;
+        assert!(folder.starts_with("파일만 넣을 수 있습니다."), "{folder}");
     }
 
     /// 원본 폴더를 등록하지 않아도 쓸 수 있으므로 등록부터 하라고 하지 않는다.

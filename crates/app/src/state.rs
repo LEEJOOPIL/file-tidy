@@ -23,7 +23,10 @@ use file_tidy_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::message::{self, Choice, Message, NOT_CONTENT, Told};
+use crate::{
+    drops::Drops,
+    message::{self, Choice, Message, NOT_CONTENT, Told},
+};
 
 /// 화면에 한 번에 더 보이는 파일의 수와, 모두 합쳐 보이는 수의 한도.
 const PAGE: usize = 100;
@@ -118,6 +121,8 @@ pub struct AppState {
     /// 화면에 저장하지 않은 글이 있는지. 창을 닫을 때 화면에 묻지 않고 이것을 보므로, 화면이
     /// 멈춰도 닫을 수 있다.
     unsaved: AtomicBool,
+    /// 창에 끌어다 놓은 파일. 되살리면 버린다.
+    pub drops: Drops,
     /// 작업이 쓰는 연결. 작업하는 동안 잠겨 있으므로 작업이 아닌 것은 기다리지 않는다.
     writer: Mutex<Option<Connection>>,
     /// 정리한 내용을 고치는 연결. 훑는 동안에도 고칠 수 있게 `writer`와 따로 두고, 다른 연결이 쓰는
@@ -280,6 +285,7 @@ impl AppState {
             cancel: AtomicBool::new(false),
             checked: AtomicU64::new(0),
             unsaved: AtomicBool::new(false),
+            drops: Drops::default(),
             writer: Mutex::new(None),
             editor: Mutex::new(None),
             reader: Mutex::new(None),
@@ -549,6 +555,24 @@ impl AppState {
         Ok(message::FOLDER_DELETED)
     }
 
+    /// 창에 놓은 파일을 정리용 폴더에 넣고 결과를 알리는 문장을 돌려준다. `ticket`은 놓을 때
+    /// 화면에 알린 번호로, 넣지 못해도 다시 쓸 수 없다.
+    pub fn link_dropped(&self, ticket: u64, folder: i64, epoch: u64) -> Result<String, String> {
+        let paths = self.drops.take(ticket).ok_or(message::DROP_GONE)?;
+        let added = self.edit(epoch, |conn| {
+            // 파일이 아닌 것만 놓으면 경로가 하나도 없을 수 있다.
+            if paths.is_empty() {
+                return Err(Error::NotAFile);
+            }
+            // 이미 든 파일은 그대로 두므로 연결의 수로 새로 넣은 수를 안다. 고치는 연결은
+            // 하나뿐이라 그사이 다른 곳에서 넣거나 빼지 않는다.
+            let before = organize::folder_size(conn, folder)?.files;
+            organize::add_files(conn, folder, &paths)?;
+            Ok(organize::folder_size(conn, folder)?.files - before)
+        })?;
+        Ok(message::linked(added as usize, paths.len()))
+    }
+
     /// 정리용 폴더에서 파일을 뺀다. 연결만 지운다.
     pub fn unlink_file(&self, folder: i64, id: i64, epoch: u64) -> Result<&'static str, String> {
         self.edit(epoch, |conn| organize::remove_file(conn, folder, id))?;
@@ -742,6 +766,7 @@ impl AppState {
                         })
                     }));
                     if job == Job::Restore && !outdated {
+                        self.drops.forget();
                         let mut inner = lock(&self.inner);
                         // 되살린 뒤의 마무리에서 실패해도 번호는 이미 바뀌었을 수 있다.
                         inner.epoch += 1;
@@ -1136,7 +1161,7 @@ impl Drop for JobGuard<'_> {
 }
 
 /// 잠근 채 패닉한 스레드가 있어도 계속 쓴다. 여기 있는 값은 한 번에 통째로 바꾼다.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -1173,15 +1198,18 @@ fn can_go_on(error: &Error) -> bool {
 #[cfg(test)]
 mod tests {
     use std::{
+        slice,
         sync::{Arc, mpsc},
         thread,
         time::{Duration, Instant},
     };
 
     use file_tidy_core::annotate::{add_tag, set_memo};
+    use tauri::ipc::{Channel, InvokeResponseBody};
     use tempfile::TempDir;
 
     use super::*;
+    use crate::drops::Spot;
     use crate::message::{
         BUSY, CANT_OPEN, FULL, IO, LOCKED, NO_MEMORY, PERMISSION, PROTOCOL, READ_ONLY,
     };
@@ -3564,7 +3592,95 @@ mod tests {
         }
     }
 
-    /// 파일을 정리용 폴더에 넣는다. 화면에서 넣는 기능은 아직 없다.
+    /// 창에 놓은 것처럼 경로를 보관하고 번호를 돌려준다. `state`마다 처음 부르면 1이다.
+    fn drop_files(state: &AppState, paths: &[PathBuf]) -> u64 {
+        let ticket = Arc::new(AtomicU64::new(0));
+        let seen = ticket.clone();
+        state.drops.watch(Channel::new(move |body| {
+            let InvokeResponseBody::Json(text) = body else {
+                panic!("JSON이 아니다");
+            };
+            let told: serde_json::Value = serde_json::from_str(&text).unwrap();
+            seen.store(told["ticket"].as_u64().unwrap(), Relaxed);
+            Ok(())
+        }));
+        let at = Spot::new((1.0, 1.0), (2, 2), 1.0, false).unwrap();
+        state.drops.drop(at, paths.to_vec());
+        ticket.load(Relaxed)
+    }
+
+    /// 놓은 파일을 넣고, 새로 넣은 수를 사실대로 알린다. 원본은 그대로 있다.
+    #[test]
+    fn dropped_files_are_linked_and_counted() {
+        let data = Data::new();
+        let state = data.start();
+        let files = data.files("문서", &["a.txt", "b.txt", "c.txt"]);
+        let path = |name: &str| files.join(name);
+        let top = state.create_tidy_folder(None, 0, "A").unwrap();
+        let inner = state.create_tidy_folder(Some(top), 0, "안쪽").unwrap();
+        // 하위 폴더에 든 파일은 이 폴더에 든 것이 아니다.
+        link(&data, inner, &path("a.txt"));
+
+        let ticket = drop_files(&state, &[path("a.txt"), path("b.txt")]);
+        let told = state.link_dropped(ticket, top, 0);
+        assert_eq!(told, Ok(message::linked(2, 2)));
+        let ticket = drop_files(&state, &[path("a.txt"), path("b.txt"), path("c.txt")]);
+        let told = state.link_dropped(ticket, top, 0);
+        assert_eq!(told, Ok(message::linked(1, 3)));
+        let ticket = drop_files(&state, &[path("c.txt")]);
+        let told = state.link_dropped(ticket, top, 0);
+        assert_eq!(told, Ok(message::linked(0, 1)));
+
+        let names: Vec<_> = contents(&state, top)
+            .files
+            .into_iter()
+            .map(|file| file.name)
+            .collect();
+        assert_eq!(names, ["a.txt", "b.txt", "c.txt"]);
+        assert_eq!(files_in(&files).len(), 3);
+        // 쓴 번호로는 다시 넣지 않는다.
+        state.unlink_file(top, 1, 0).unwrap();
+        let again = state.link_dropped(ticket, top, 0);
+        assert_eq!(again, Err(message::DROP_GONE.into()));
+        assert_eq!(contents(&state, top).files.len(), 2);
+    }
+
+    /// 하나라도 넣을 수 없으면 아무것도 넣지 않고 그렇게 알린다.
+    #[test]
+    fn drop_with_something_unusable_links_nothing() {
+        let data = Data::new();
+        let state = data.start();
+        let files = data.files("문서", &["a.txt"]);
+        let folder = state.create_tidy_folder(None, 0, "A").unwrap();
+        let good = files.join("a.txt");
+        let not_found = Error::Io(io::ErrorKind::NotFound.into());
+        for (paths, reason) in [
+            (vec![good.clone(), files.clone()], Error::NotAFile),
+            (vec![good.clone(), files.join("없음.txt")], not_found),
+            (vec![], Error::NotAFile),
+        ] {
+            let ticket = drop_files(&state, &paths);
+            let refused = state.link_dropped(ticket, folder, 0);
+            assert_eq!(refused, Err(message::edit_failed(&reason).text));
+            assert!(refused.unwrap_err().contains("아무것도 넣지 않았습니다"));
+            assert_eq!(contents(&state, folder).files, []);
+            // 거부한 뒤에도 번호는 다시 쓸 수 없다.
+            let again = state.link_dropped(ticket, folder, 0);
+            assert_eq!(again, Err(message::DROP_GONE.into()));
+        }
+    }
+
+    /// 되살리면 같은 번호가 다른 폴더에 붙으므로 놓아 둔 경로도 버린다.
+    #[test]
+    fn restore_forgets_the_dropped_files() {
+        let lost = Lost::new();
+        let state = lost.start();
+        let ticket = drop_files(&state, &[PathBuf::from("a")]);
+        restore(&state).unwrap();
+        assert_eq!(state.drops.take(ticket), None);
+    }
+
+    /// 파일을 정리용 폴더에 넣는다.
     fn link(data: &Data, folder: i64, path: &Path) {
         organize::add_files(&mut data.open(), folder, &[path.to_path_buf()]).unwrap();
     }
@@ -3815,10 +3931,11 @@ mod tests {
     fn tidy_edits_follow_the_same_rules_as_tags() {
         let data = Data::new();
         let state = data.start();
-        let file = data.files("문서", &["a.txt"]).join("a.txt");
+        let files = data.files("문서", &["a.txt", "b.txt"]);
+        let other = files.join("b.txt");
         let folder = state.create_tidy_folder(None, 0, "A").unwrap();
         let id = state.create_note(folder, 0, "메모").unwrap();
-        link(&data, folder, &file);
+        link(&data, folder, &files.join("a.txt"));
         let old = note("메모", "");
         let edits = |epoch: u64| {
             [
@@ -3828,11 +3945,14 @@ mod tests {
                 state.create_note(folder, epoch, "B").map(drop),
                 state.save_note(id, epoch, &old, &note("B", "")).map(drop),
                 state.unlink_file(folder, 1, epoch).map(drop),
+                state
+                    .link_dropped(drop_files(&state, slice::from_ref(&other)), folder, epoch)
+                    .map(drop),
                 state.delete_note(id, epoch).map(drop),
                 state.delete_tidy_folder(folder, epoch).map(drop),
             ]
         };
-        let refused = |reason: &str| [(); 8].map(|()| Err(reason.to_string()));
+        let refused = |reason: &str| [(); 9].map(|()| Err(reason.to_string()));
 
         let kept = Outcome::Kept { lost: 3, total: 4 };
         let made = lock(&state.inner).backup.replace(Ok(kept));
