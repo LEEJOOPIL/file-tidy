@@ -12,7 +12,8 @@ use std::{
 };
 
 use file_tidy_core::{
-    Connection, Error, annotate,
+    Connection, Error,
+    annotate::{self, TagCount},
     backup::{self, Outcome},
     db,
     platform::FileIds,
@@ -32,6 +33,8 @@ const MAX_QUERY: usize = 200;
 /// 태그 하나의 한도. UTF-16으로 센다. 넘는 글을 말없이 자르지 않도록 화면에는 한도를 두지
 /// 않고 여기서 거부한다.
 const MAX_TAG: usize = 100;
+/// 메모의 한도. 세는 방법과 거부하는 이유는 태그와 같다.
+const MAX_MEMO: usize = 10_000;
 
 /// 한 번에 하나만 하는 작업.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,9 +71,10 @@ enum Phase {
 struct Inner {
     phase: Phase,
     job: Option<Job>,
-    /// 마지막으로 백업한 결과. `Made`나 `AlreadyMade`가 아니면 태그를 고치지 못하게 한다.
+    /// 마지막으로 백업한 결과. `Made`나 `AlreadyMade`가 아니면 태그와 메모를 고치지 못하게
+    /// 한다.
     backup: Option<Result<Outcome, Message>>,
-    /// 마지막으로 백업해 본 날. 날이 바뀌면 태그를 고친 뒤에 다시 백업한다.
+    /// 마지막으로 백업해 본 날. 날이 바뀌면 태그나 메모를 고친 뒤에 다시 백업한다.
     backup_day: Option<String>,
     /// 백업 사본의 경로.
     copy: PathBuf,
@@ -108,9 +112,12 @@ pub struct AppState {
     /// 지금 하는 훑기를 멈추라는 표시와, 그 훑기가 지금까지 확인한 수.
     cancel: AtomicBool,
     checked: AtomicU64,
+    /// 화면에 저장하지 않은 글이 있는지. 창을 닫을 때 화면에 묻지 않고 이것을 보므로, 화면이
+    /// 멈춰도 닫을 수 있다.
+    unsaved: AtomicBool,
     /// 작업이 쓰는 연결. 작업하는 동안 잠겨 있으므로 작업이 아닌 것은 기다리지 않는다.
     writer: Mutex<Option<Connection>>,
-    /// 태그를 고치는 연결. 훑는 동안에도 고칠 수 있게 `writer`와 따로 두고, 다른 연결이 쓰는
+    /// 태그와 메모를 고치는 연결. 훑는 동안에도 고칠 수 있게 `writer`와 따로 두고, 다른 연결이 쓰는
     /// 동안 기다려도 검색이 멈추지 않게 `reader`와 따로 둔다.
     editor: Mutex<Option<Connection>>,
     /// 작업하는 동안에도 읽을 수 있는 연결. 백업을 되살리거나 바꾸는 동안만 잠겨 있다.
@@ -143,7 +150,7 @@ pub struct Status {
     can_choose: bool,
     /// 알림에 [다시 백업하기] 단추를 함께 보일지.
     can_retry: bool,
-    /// 태그를 고칠 수 없는 이유.
+    /// 태그와 메모를 고칠 수 없는 이유.
     edit_blocked: Option<&'static str>,
     problem: Option<Message>,
 }
@@ -200,6 +207,13 @@ pub struct Details {
     memo: String,
 }
 
+/// 검색 결과를 좁힐 때 고를 태그와 그 태그가 달린 파일의 수.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Tag {
+    name: String,
+    files: String,
+}
+
 impl AppState {
     pub fn new() -> Self {
         Self {
@@ -217,6 +231,7 @@ impl AppState {
             }),
             cancel: AtomicBool::new(false),
             checked: AtomicU64::new(0),
+            unsaved: AtomicBool::new(false),
             writer: Mutex::new(None),
             editor: Mutex::new(None),
             reader: Mutex::new(None),
@@ -284,9 +299,18 @@ impl AppState {
         lock(&self.inner).report.clone()
     }
 
-    /// 등록한 폴더의 파일을 찾는다. 검색어가 비었으면 모든 파일이 맞는다. 백업을 되살리거나
-    /// 바꾸는 동안에는 끝나기를 기다리고, 다른 작업은 기다리지 않는다.
-    pub fn search(&self, query: &str, limit: usize) -> Result<Found, String> {
+    pub fn set_unsaved(&self, unsaved: bool) {
+        self.unsaved.store(unsaved, Relaxed);
+    }
+
+    pub fn has_unsaved(&self) -> bool {
+        self.unsaved.load(Relaxed)
+    }
+
+    /// 등록한 폴더의 파일을 찾는다. 검색어가 비었으면 모든 파일이 맞고, `tags`가 있으면 그
+    /// 태그가 모두 달린 파일만 남긴다. 백업을 되살리거나 바꾸는 동안에는 끝나기를 기다리고,
+    /// 다른 작업은 기다리지 않는다.
+    pub fn find(&self, query: &str, tags: &[String], limit: usize) -> Result<Found, String> {
         if query.encode_utf16().count() > MAX_QUERY {
             return Err(message::QUERY_TOO_LONG.into());
         }
@@ -294,13 +318,14 @@ impl AppState {
         let (found, epoch) = self.read(
             |conn| {
                 let epoch = lock(&self.inner).epoch;
-                Ok((search::search(conn, query, &[], limit)?, epoch))
+                Ok((search::search(conn, query, tags, limit)?, epoch))
             },
             message::search_failed,
         )?;
         let (total, shown) = (found.total, found.files.len());
         let next = (total - shown).min(PAGE).min(MAX_FILES - shown);
         let summary = match total {
+            0 if !tags.is_empty() => message::none_tagged(query),
             0 => {
                 let job = lock(&self.inner).job;
                 let scanning = matches!(job, Some(Job::AddFolder | Job::Scan));
@@ -316,6 +341,16 @@ impl AppState {
             more: (next > 0).then(|| message::more(next)),
             capped: (total > shown && next == 0).then_some(message::CAPPED),
         })
+    }
+
+    /// 등록한 폴더의 파일에 달린 모든 태그.
+    pub fn tags(&self) -> Result<Vec<Tag>, String> {
+        let tags = self.read(annotate::all_tags, message::tags_failed)?;
+        let tag = |tag: TagCount| Tag {
+            name: tag.name,
+            files: message::number(tag.files.into()),
+        };
+        Ok(tags.into_iter().map(tag).collect())
     }
 
     /// 화면이 준 번호로 파일의 경로를 찾는다. 등록한 폴더의 파일만 찾는다. 번호를 받은 뒤에
@@ -363,7 +398,29 @@ impl AppState {
         Ok(message::SAVED)
     }
 
-    /// 태그를 고친다. 훑는 중에도 할 수 있다. 백업이 온전하다고 확인하지 못했거나, 번호를
+    /// 메모를 적은 그대로 저장한다. `old`는 화면이 마지막으로 읽었거나 저장한 메모다.
+    pub fn save_memo(
+        &self,
+        id: i64,
+        epoch: u64,
+        old: &str,
+        text: &str,
+    ) -> Result<&'static str, String> {
+        let length = text.encode_utf16().count();
+        if length > MAX_MEMO {
+            return Err(message::memo_too_long(length));
+        }
+        self.edit(epoch, |conn| {
+            match annotate::set_memo(conn, id, old, text) {
+                // 이미 저장하려는 글과 같으면 덮어쓸 것이 없다.
+                Err(Error::MemoChanged) if annotate::memo(conn, id)? == text => Ok(()),
+                result => result,
+            }
+        })?;
+        Ok(message::SAVED)
+    }
+
+    /// 태그나 메모를 고친다. 훑는 중에도 할 수 있다. 백업이 온전하다고 확인하지 못했거나, 번호를
     /// 받은 뒤에 백업을 되살렸으면 고치지 않는다.
     fn edit<T>(
         &self,
@@ -401,7 +458,7 @@ impl AppState {
         Ok(done)
     }
 
-    /// 다시 백업해 본다. 백업하지 못해 태그를 고칠 수 없을 때 앱을 다시 켜지 않고 푼다.
+    /// 다시 백업해 본다. 백업하지 못해 고칠 수 없을 때 앱을 다시 켜지 않고 푼다.
     pub fn retry_backup(&self) -> Result<(), &'static str> {
         self.work(Job::Backup, || {
             let copy = lock(&self.inner).copy.clone();
@@ -745,7 +802,7 @@ impl AppState {
         // 연결을 닫으면 SQLite가 -wal을 손상된 DB에 합칠 수 있어 일부러 닫지 않는다.
         // 앱이 끝나면 운영체제가 파일을 놓는다.
         mem::forget(lock(&self.reader).take());
-        // 태그를 고치는 중이면 길어도 몇 초 안에 끝난다.
+        // 태그나 메모를 고치는 중이면 길어도 몇 초 안에 끝난다.
         mem::forget(lock(&self.editor).take());
         match self.writer.try_lock() {
             Ok(mut writer) => mem::forget(writer.take()),
@@ -793,8 +850,8 @@ impl AppState {
 }
 
 impl Inner {
-    /// 태그를 고칠 수 없는 이유. 백업을 비교하지 못했거나 사용자가 답하기 전에 고치면, 백업이
-    /// 덮이거나 백업으로 되살릴 수 없게 된다.
+    /// 태그와 메모를 고칠 수 없는 이유. 백업을 비교하지 못했거나 사용자가 답하기 전에 고치면,
+    /// 백업이 덮이거나 백업으로 되살릴 수 없게 된다.
     fn edit_blocked(&self) -> Option<&'static str> {
         match self.backup {
             Some(Ok(Outcome::Made | Outcome::AlreadyMade)) => None,
@@ -1087,6 +1144,13 @@ mod tests {
         let (state, (send, receive)) = (Arc::clone(state), mpsc::channel());
         thread::spawn(move || send.send(call(&state)));
         receive.recv_timeout(LIMIT).expect("끝나지 않았다")
+    }
+
+    impl AppState {
+        /// 태그를 고르지 않고 찾는다.
+        fn search(&self, query: &str, limit: usize) -> Result<Found, String> {
+            self.find(query, &[], limit)
+        }
     }
 
     fn found_names(state: &AppState, query: &str) -> Vec<String> {
@@ -3020,6 +3084,7 @@ mod tests {
             assert_eq!(status.can_retry, can_retry);
             assert_eq!(state.add_tag(1, 0, "중요"), Err(reason.into()));
             assert_eq!(state.remove_tag(1, 0, "계약"), Err(reason.into()));
+            assert_eq!(state.save_memo(1, 0, "메모", "새"), Err(reason.into()));
             assert_eq!(rows(&state), before);
             assert!(bytes(&data.copy()) == copy);
             // 볼 수는 있다.
@@ -3067,9 +3132,109 @@ mod tests {
         assert_eq!(state.remove_tag(1, old, "계약").map(drop), changed);
         assert_eq!(state.file_details(1, old).map(drop), changed);
         assert_eq!(rows(&state), before);
+        // 두 메모가 우연히 같아도 다른 파일의 것이다.
+        let memo = state.file_details(1, state.status().epoch).unwrap().memo;
+        assert_eq!(state.save_memo(1, old, &memo, "새").map(drop), changed);
+        assert_eq!(rows(&state), before);
         let new = state.status().epoch;
         assert_eq!(state.add_tag(1, new, "새 태그"), Ok(message::SAVED));
         assert_eq!(tags(&state, 1, new), ["계약", "새 태그", "중요"]);
+    }
+
+    /// 창을 닫기 전에 물을지는 화면이 마지막으로 알린 값으로 정한다.
+    #[test]
+    fn unsaved_text_is_remembered_until_told_otherwise() {
+        let state = AppState::new();
+        assert!(!state.has_unsaved());
+        state.set_unsaved(true);
+        assert!(state.has_unsaved());
+        state.set_unsaved(false);
+        assert!(!state.has_unsaved());
+    }
+
+    #[test]
+    fn memo_is_saved_as_written() {
+        let data = Data::new();
+        let state = data.start();
+        add(&state, &data.files("문서", &["a.txt", "b.txt"])).unwrap();
+        let id = |name| state.search(name, PAGE).unwrap().files[0].id;
+        let (a, b) = (id("a.txt"), id("b.txt"));
+        let written = "  첫 줄\n\n둘째 줄 \t\n";
+        assert_eq!(state.save_memo(a, 0, "", written), Ok(message::SAVED));
+        let memo = |state: &AppState, id| state.file_details(id, 0).unwrap().memo;
+        assert_eq!(memo(&state, a), written);
+        assert_eq!(memo(&state, b), "");
+        assert_eq!(found_names(&state, "둘째"), ["a.txt"]);
+
+        // 화면이 읽은 뒤에 바뀐 메모는 덮어쓰지 않는다. 이미 같은 글이면 저장된 것이다.
+        let changed = Err(message::edit_failed(&Error::MemoChanged).text);
+        assert_eq!(state.save_memo(a, 0, "", "다른 글"), changed);
+        assert_eq!(memo(&state, a), written);
+        assert_eq!(state.save_memo(a, 0, "", written), Ok(message::SAVED));
+        drop(state);
+        let state = data.start();
+        assert_eq!(memo(&state, a), written);
+        assert_eq!(state.save_memo(a, 0, written, ""), Ok(message::SAVED));
+        assert_eq!(memo(&state, a), "");
+    }
+
+    #[test]
+    fn long_memo_is_refused_and_not_cut() {
+        let data = Data::with_backup();
+        let state = data.start();
+        // 이 이모지는 UTF-16으로 두 자다. 앞뒤의 빈칸도 저장하므로 함께 센다.
+        for (text, length) in [
+            ("가".repeat(MAX_MEMO) + " ", MAX_MEMO + 1),
+            ("😀".repeat(MAX_MEMO / 2) + "a", MAX_MEMO + 1),
+        ] {
+            let refused = state.save_memo(1, 0, "메모", &text);
+            assert_eq!(refused, Err(message::memo_too_long(length)));
+            assert_eq!(rows(&state)[0].2, "메모");
+        }
+        let longest = "가".repeat(MAX_MEMO);
+        assert_eq!(state.save_memo(1, 0, "메모", &longest), Ok(message::SAVED));
+        assert_eq!(rows(&state)[0].2, longest);
+        let text = message::memo_too_long(MAX_MEMO + 1);
+        assert!(text.contains("10,000자까지") && text.contains("10,001자"));
+    }
+
+    #[test]
+    fn picked_tags_narrow_the_search() {
+        let data = Data::new();
+        let state = data.start();
+        let folder = data.files("문서", &["a.txt", "b.txt", "c.txt"]);
+        add(&state, &folder).unwrap();
+        assert_eq!(state.tags(), Ok(vec![]));
+        let id = |name| state.search(name, PAGE).unwrap().files[0].id;
+        let (a, b) = (id("a.txt"), id("b.txt"));
+        for (id, tag) in [(a, "계약"), (b, "계약"), (b, "Work")] {
+            state.add_tag(id, 0, tag).unwrap();
+        }
+        let tags = serde_json::to_value(state.tags().unwrap()).unwrap();
+        assert_eq!(
+            tags,
+            serde_json::json!([
+                { "name": "Work", "files": "1" },
+                { "name": "계약", "files": "2" },
+            ])
+        );
+
+        let find = |query: &str, tags: &[&str]| {
+            let tags: Vec<_> = tags.iter().map(ToString::to_string).collect();
+            let found = state.find(query, &tags, PAGE).unwrap();
+            let names: Vec<_> = found.files.into_iter().map(|file| file.name).collect();
+            (names, found.summary)
+        };
+        assert_eq!(find("", &["계약"]).0, ["a.txt", "b.txt"]);
+        assert_eq!(find("", &["계약", "Work"]).0, ["b.txt"]);
+        assert_eq!(find("a.txt", &["계약"]).0, ["a.txt"]);
+        let none = (vec![], message::none_tagged("a.txt"));
+        assert_eq!(find("a.txt", &["Work"]), none);
+        assert_eq!(find("", &["없는 태그"]), (vec![], message::none_tagged("")));
+
+        // 뺀 폴더의 태그는 고를 수 없다.
+        state.remove_folder(1, 0).unwrap();
+        assert_eq!(state.tags(), Ok(vec![]));
     }
 
     /// 연결을 기다리는 사이에 되살렸거나 막혔으면 고치지 않는다.

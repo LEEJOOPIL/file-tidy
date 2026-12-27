@@ -1,7 +1,7 @@
 //! Windows 함수를 직접 부르는 곳. 앱에서 `unsafe`는 여기에만 둔다.
 
 pub use sys::{
-    is_dangerous, is_first_instance, open_file, open_folder, pick_folder, show_in_folder,
+    confirm, is_dangerous, is_first_instance, open_file, open_folder, pick_folder, show_in_folder,
     show_message,
 };
 
@@ -16,7 +16,7 @@ mod sys {
         thread,
     };
 
-    use tauri::WebviewWindow;
+    use tauri::{WebviewWindow, Window};
     use windows::{
         Win32::{
             Foundation::{
@@ -37,7 +37,10 @@ mod sys {
                     SHOpenFolderAndSelectItems, SHParseDisplayName, SIGDN_FILESYSPATH,
                     ShellExecuteExW,
                 },
-                WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW, SW_SHOWNORMAL},
+                WindowsAndMessaging::{
+                    IDNO, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO,
+                    MessageBoxW, SW_SHOWNORMAL,
+                },
             },
         },
         core::{HSTRING, PCWSTR, w},
@@ -63,6 +66,17 @@ mod sys {
         let text = HSTRING::from(text);
         // SAFETY: 두 문자열은 0으로 끝나고 호출이 끝날 때까지 살아 있다. 부모 창은 없어도 된다.
         unsafe { MessageBoxW(None, &text, w!("file-tidy"), MB_OK | MB_ICONINFORMATION) };
+    }
+
+    /// 앱 창 위에서 [예], [아니요]로 묻고 기다린다. 화면 스레드에서 부르지 않는다. 묻지
+    /// 못하면 창을 닫을 길이 없어지지 않게 [예]로 본다.
+    pub fn confirm(owner: &Window, text: &str) -> bool {
+        let owner = owner.hwnd().ok();
+        let text = HSTRING::from(text);
+        let style = MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING;
+        // SAFETY: 두 문자열은 0으로 끝나고 호출이 끝날 때까지 살아 있다. 앱 창이 이미
+        // 닫혔으면 오류가 난다.
+        unsafe { MessageBoxW(owner, &text, w!("file-tidy"), style) != IDNO }
     }
 
     /// 앱 데이터 폴더를 파일 탐색기로 연다. 정리하는 파일을 여는 데 쓰지 않는다.
@@ -190,9 +204,14 @@ mod sys {
         path::{Path, PathBuf},
     };
 
-    use tauri::WebviewWindow;
+    use tauri::{WebviewWindow, Window};
 
     pub fn is_first_instance() -> bool {
+        true
+    }
+
+    pub fn confirm(_owner: &Window, text: &str) -> bool {
+        eprintln!("{text}");
         true
     }
 

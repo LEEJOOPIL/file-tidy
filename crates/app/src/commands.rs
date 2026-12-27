@@ -1,6 +1,6 @@
 //! 화면이 부르는 명령. 화면에서 받는 값은 폴더나 파일의 번호와 그 번호를 준 때, 검색어,
-//! 보일 수, 태그 이름, 확인 여부, 확인한 내용의 지문뿐이고 경로는 받지 않는다. `async`여야
-//! 화면 스레드가 아닌 곳에서 실행된다.
+//! 보일 수, 태그 이름, 메모, 저장하지 않은 글이 있는지, 확인 여부, 확인한 내용의 지문뿐이고
+//! 경로는 받지 않는다. `async`여야 화면 스레드가 아닌 곳에서 실행된다.
 
 use file_tidy_core::platform::online_only;
 use tauri::{AppHandle, Manager, State, WebviewWindow, async_runtime::spawn_blocking};
@@ -8,7 +8,7 @@ use tauri::{AppHandle, Manager, State, WebviewWindow, async_runtime::spawn_block
 use crate::{
     message::{self, Choice},
     native, open,
-    state::{AppState, Details, Found, ScanReport, Status},
+    state::{AppState, Details, Found, ScanReport, Status, Tag},
 };
 
 #[tauri::command(async)]
@@ -24,6 +24,11 @@ pub fn scan_report(state: State<'_, AppState>) -> ScanReport {
 #[tauri::command(async)]
 pub fn cancel_scan(state: State<'_, AppState>) {
     state.cancel_scan();
+}
+
+#[tauri::command(async)]
+pub fn set_unsaved(state: State<'_, AppState>, unsaved: bool) {
+    state.set_unsaved(unsaved);
 }
 
 #[tauri::command]
@@ -45,8 +50,18 @@ pub async fn start_scan(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn search(app: AppHandle, query: String, limit: usize) -> Result<Found, String> {
-    wait_for(app, move |state| state.search(&query, limit)).await
+pub async fn search(
+    app: AppHandle,
+    query: String,
+    tags: Vec<String>,
+    limit: usize,
+) -> Result<Found, String> {
+    wait_for(app, move |state| state.find(&query, &tags, limit)).await
+}
+
+#[tauri::command]
+pub async fn all_tags(app: AppHandle) -> Result<Vec<Tag>, String> {
+    wait_for(app, AppState::tags).await
 }
 
 #[tauri::command]
@@ -73,6 +88,17 @@ pub async fn remove_tag(
     name: String,
 ) -> Result<&'static str, String> {
     wait_for(app, move |state| state.remove_tag(id, epoch, &name)).await
+}
+
+#[tauri::command]
+pub async fn save_memo(
+    app: AppHandle,
+    id: i64,
+    epoch: u64,
+    old: String,
+    text: String,
+) -> Result<&'static str, String> {
+    wait_for(app, move |state| state.save_memo(id, epoch, &old, &text)).await
 }
 
 #[tauri::command]

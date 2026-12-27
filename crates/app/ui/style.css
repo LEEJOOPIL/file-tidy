@@ -188,8 +188,10 @@ summary h2 {
   justify-content: space-between;
 }
 
-#tag-name {
+#tag-name,
+#memo {
   flex: 1;
+  width: 100%;
   min-width: 0;
   margin-bottom: 4px;
   padding: 4px 10px;
@@ -200,9 +202,54 @@ summary h2 {
   font: inherit;
 }
 
-/* 메모의 줄바꿈과 빈칸을 그대로 보인다. */
 #memo {
-  white-space: pre-wrap;
+  display: block;
+  resize: vertical;
+}
+
+/* 더는 저장할 수 없는 글은 복사만 할 수 있다. */
+#tag-name:read-only,
+#memo:read-only {
+  border-style: dashed;
+}
+
+#memo-help {
+  margin-top: 4px;
+}
+
+/* 태그가 많아도 검색 결과가 밀려나지 않게 안에서 스크롤한다. 안쪽 여백은 초점 테두리가 잘리지
+   않게 한다. */
+#filter-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  max-height: 30vh;
+  margin-bottom: 8px;
+  padding: 6px;
+  overflow-y: auto;
+}
+
+#filter-tags input {
+  margin: 0 6px 0 0;
+}
+
+#picked {
+  display: flex;
+  gap: 12px;
+  align-items: start;
+}
+
+#picked[hidden] {
+  display: none;
+}
+
+#picked p {
+  margin: 0;
+}
+
+#picked button {
+  flex: none;
+  padding: 0 10px;
 }
 
 #query {
@@ -222,7 +269,8 @@ summary h2 {
   opacity: 1;
 }
 
-#query-help {
+#query-help,
+#filter-help {
   color: var(--quiet);
   font-size: 0.875rem;
 }
@@ -431,7 +479,8 @@ p:empty {
 #failed:not(:empty),
 #search-failed:not(:empty),
 #edit-blocked:not(:empty),
-#tag-failed:not(:empty) {
+#tag-failed:not(:empty),
+#memo-failed:not(:empty) {
   padding: 8px 12px;
   border-left: 6px solid var(--notice-line);
   background: var(--notice-back);

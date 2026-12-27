@@ -41,18 +41,20 @@ pub const FILE_GONE: &str = "마지막으로 훑을 때 없었음";
 const NO_FILES: &str = "등록한 폴더에서 찾은 파일이 없습니다. [다시 훑기]를 눌러 보세요.";
 const NO_FILES_YET: &str = "아직 목록에 파일이 없습니다. 훑기를 마치면 여기에 나옵니다.";
 
-// 태그 고치기.
+// 태그와 메모 고치기.
 pub const SAVED: &str = "저장했습니다.";
 pub const TAG_ALREADY: &str = "이미 달려 있는 태그입니다.";
 pub const TAG_TOO_LONG: &str = "태그는 100자까지 쓸 수 있습니다.";
 const BAD_TAG: &str = "태그를 한 글자 이상 입력하세요. 줄바꿈은 쓸 수 없습니다.";
 const EDIT_BUSY: &str = "목록을 고치는 중이거나 다른 프로그램이 쓰고 있어서 저장하지 못했습니다. 잠시 뒤에 다시 해 주세요.";
-// 태그를 고칠 수 없는 이유.
-pub const EDIT_CHECKING: &str = "백업을 확인한 뒤에 태그를 고칠 수 있습니다.";
-pub const EDIT_UNDECIDED: &str =
-    "백업을 어떻게 할지 정한 뒤에 태그를 고칠 수 있습니다. 위쪽 알림의 [결정하기]를 눌러 주세요.";
-pub const EDIT_NO_BACKUP: &str =
-    "백업하지 못해서 태그를 고칠 수 없습니다. 위쪽 알림을 확인한 뒤 [다시 백업하기]를 눌러 주세요.";
+const MEMO_CHANGED: &str = "저장된 메모가 그사이 바뀌어 덮어쓰지 않았습니다. 쓴 글을 복사해 둔 뒤 이 파일을 닫았다가 다시 여세요.";
+// 태그와 메모를 고칠 수 없는 이유.
+pub const EDIT_CHECKING: &str = "백업을 확인한 뒤에 태그와 메모를 고칠 수 있습니다.";
+pub const EDIT_UNDECIDED: &str = "백업을 어떻게 할지 정한 뒤에 태그와 메모를 고칠 수 있습니다. 위쪽 알림의 [결정하기]를 눌러 주세요.";
+pub const EDIT_NO_BACKUP: &str = "백업하지 못해서 태그와 메모를 고칠 수 없습니다. 위쪽 알림을 확인한 뒤 [다시 백업하기]를 눌러 주세요.";
+/// 창을 닫을 때 [예], [아니요]로 묻는 말.
+pub const CLOSE_UNSAVED: &str =
+    "저장하지 않은 글이 있습니다. 지금 닫으면 그 글은 사라집니다.\n\n닫을까요?";
 
 // 파일 열기와 폴더에서 보기.
 pub const ONLY_WINDOWS: &str = "파일 열기와 폴더에서 보기는 Windows에서만 됩니다.";
@@ -478,9 +480,8 @@ pub fn backup_failed(error: &Error) -> Message {
     let steps = if move_copy {
         vec![
             OPEN_FOLDER_STEP,
-            CLOSE_STEP,
             "meta-backup.db를 다른 폴더로 옮깁니다. 지우지 마세요.",
-            "앱을 다시 켭니다.",
+            "이 알림의 [다시 백업하기]를 누릅니다.",
         ]
     } else {
         vec![]
@@ -644,10 +645,24 @@ pub fn details_failed(error: &Error) -> Told {
     }
 }
 
-/// 태그를 저장하지 못했을 때.
+/// 검색 결과를 좁힐 태그의 목록을 읽지 못했을 때.
+pub fn tags_failed(error: &Error) -> Told {
+    Told::failed(format!("태그를 읽지 못했습니다. ({})", reason(error)))
+}
+
+/// 메모가 한도를 넘었을 때. `length`는 한도와 같이 UTF-16으로 센 길이다.
+pub fn memo_too_long(length: usize) -> String {
+    format!(
+        "메모는 10,000자까지 쓸 수 있어 저장하지 않았습니다. 지금은 {}자입니다.",
+        number(length as u64)
+    )
+}
+
+/// 태그나 메모를 저장하지 못했을 때.
 pub fn edit_failed(error: &Error) -> Told {
     match error {
         Error::InvalidTagName => Told::failed(BAD_TAG),
+        Error::MemoChanged => Told::failed(MEMO_CHANGED),
         Error::FileNotFound(_) => Told::failed(LIST_CHANGED),
         _ if matches!(sqlite_code(error), Some(BUSY | LOCKED | PROTOCOL)) => {
             Told::failed(EDIT_BUSY)
@@ -690,6 +705,16 @@ pub fn none_found(query: &str, scanning: bool) -> String {
         query => format!(
             "'\u{2068}{query}\u{2069}'에 맞는 파일이 없습니다. 띄어 쓴 단어가 모두 들어 있는 파일만 나옵니다."
         ),
+    }
+}
+
+/// 고른 태그로 좁힌 결과가 없을 때.
+pub fn none_tagged(query: &str) -> String {
+    match query.trim() {
+        "" => "고른 태그가 모두 달린 파일이 없습니다.".into(),
+        query => {
+            format!("'\u{2068}{query}\u{2069}'에 맞으면서 고른 태그가 모두 달린 파일이 없습니다.")
+        }
     }
 }
 
@@ -773,7 +798,7 @@ pub fn shell_failed(error: &io::Error, path: &str) -> String {
 }
 
 /// 세 자리마다 쉼표를 넣은 수.
-fn number(value: u64) -> String {
+pub fn number(value: u64) -> String {
     let digits = value.to_string();
     let mut text = String::new();
     for (i, digit) in digits.chars().enumerate() {
@@ -998,15 +1023,22 @@ mod tests {
     /// 앱을 닫으면 나머지 순서를 볼 수 없다.
     #[test]
     fn steps_are_noted_before_closing_the_app() {
-        for m in [
-            open_failed(&Error::DamagedDatabase, true),
-            backup_failed(&Error::DamagedBackup),
-        ] {
-            let close = m.steps.iter().find(|s| s.contains("앱을 닫습니다"));
-            assert!(
-                close.unwrap().contains("적어 두거나 사진을 찍은 뒤"),
-                "{m:?}"
-            );
+        let m = open_failed(&Error::DamagedDatabase, true);
+        let close = m.steps.iter().find(|s| s.contains("앱을 닫습니다"));
+        assert!(
+            close.unwrap().contains("적어 두거나 사진을 찍은 뒤"),
+            "{m:?}"
+        );
+    }
+
+    /// 백업 파일을 옮긴 뒤에는 앱을 다시 켜지 않고 알림의 단추로 다시 백업한다.
+    #[test]
+    fn moved_copy_is_backed_up_again_without_closing_the_app() {
+        for error in [Error::DamagedBackup, Error::ForeignDatabase] {
+            let m = backup_failed(&error);
+            assert!(m.steps.last().unwrap().contains("[다시 백업하기]"), "{m:?}");
+            let text = all_text(&m);
+            assert!(!text.contains("닫") && !text.contains("다시 켭"), "{text}");
         }
     }
 
@@ -1059,6 +1091,7 @@ mod tests {
                 lookup_failed(&error),
                 details_failed(&error),
                 edit_failed(&error),
+                tags_failed(&error),
                 retry_failed(&error),
                 choice_failed(&error),
                 restore_failed(&error),
@@ -1164,6 +1197,19 @@ mod tests {
         assert!(none_found(" 계약 ", false).starts_with("'\u{2068}계약\u{2069}'에"));
         assert_eq!(none_found(" ", false), NO_FILES);
         assert_eq!(none_found("", true), NO_FILES_YET);
+        assert!(none_tagged(" 계약 ").starts_with("'\u{2068}계약\u{2069}'에"));
+        assert!(none_tagged(" ").starts_with("고른 태그가 모두"));
+    }
+
+    /// 메모도 태그와 똑같이 막히므로 이유에 둘 다 적는다.
+    #[test]
+    fn edit_refusals_name_tags_and_memos() {
+        for text in [EDIT_CHECKING, EDIT_UNDECIDED, EDIT_NO_BACKUP] {
+            assert!(text.contains("태그와 메모를 고칠 수"), "{text}");
+        }
+        let changed = edit_failed(&Error::MemoChanged).text;
+        assert!(changed.contains("덮어쓰지 않았습니다"), "{changed}");
+        assert!(changed.contains("복사"), "{changed}");
     }
 
     /// 켠 뒤의 오류도 손상되었다고 확인했고 백업이 있을 때만 DB를 옮기게 한다.
