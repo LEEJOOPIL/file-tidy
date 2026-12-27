@@ -10,6 +10,7 @@ const FILES: [(&str, &str); 3] = [
 const APP_JS: &str = FILES[0].1;
 const INDEX_HTML: &str = FILES[1].1;
 const MAIN: &str = include_str!("../src/main.rs");
+const DRAG: &str = include_str!("../src/drag.rs");
 const COMMANDS: &str = include_str!("../src/commands.rs");
 
 /// 새 화면 파일을 더하면 아래 검사에도 넣어야 한다.
@@ -232,6 +233,7 @@ fn page_never_gets_the_dropped_paths() {
     for source in [
         MAIN,
         COMMANDS,
+        DRAG,
         include_str!("../src/drops.rs"),
         include_str!("../src/state.rs"),
     ] {
@@ -241,6 +243,35 @@ fn page_never_gets_the_dropped_paths() {
     }
     // 창에 놓은 파일로 화면이 옮겨 가지 못하게 하는 것도 그대로다.
     assert!(MAIN.contains(".on_navigation(is_app_url)"));
+}
+
+/// Tauri는 놓은 파일의 핸들을 열므로 끌어다 놓기는 Tauri에 닿기 전에 가로챈다.
+#[test]
+fn tauri_never_handles_the_dropped_files() {
+    assert_eq!(MAIN.matches("app.wry_plugin(DragPlugin(").count(), 1);
+    // 창이 뜨기 전에 등록하고, Tauri가 넘겨주는 것은 기다리지 않는다.
+    let (before, _) = MAIN.split_once("WebviewWindowBuilder::new(").unwrap();
+    assert!(before.contains("app.wry_plugin(DragPlugin("));
+    assert!(!MAIN.contains("DragDrop"));
+
+    let (code, _) = DRAG.split_once("#[cfg(test)]").unwrap();
+    let (_, body) = code.split_once(") -> bool {").unwrap();
+    let (body, _) = body.split_once("\n    }").unwrap();
+    let (other, drag) = body.split_once("};").unwrap();
+    assert!(other.contains("drag_event(event) else"), "{other}");
+    assert!(other.contains("return false;"), "{other}");
+    assert!(drag.trim_end().ends_with("true"), "{drag}");
+    // 창의 이벤트로도, 웹뷰의 이벤트로도 올 수 있다.
+    for message in [
+        "SynthesizedWindowEvent::DragDrop(",
+        "Message::WebviewEvent(",
+    ] {
+        assert_eq!(code.matches(message).count(), 1, "{message}");
+    }
+    // 이벤트 루프 안에서 파일을 찾아보지 않는다.
+    for word in ["std::fs", "is_file", "is_dir", "exists(", "metadata"] {
+        assert!(!code.contains(word), "{word}");
+    }
 }
 
 /// 놓을 수 없는 곳이면 넣지 않고, 놓은 번호는 어느 쪽이든 한 번에 하나의 명령에만 쓴다.
