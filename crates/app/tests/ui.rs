@@ -483,6 +483,50 @@ fn moving_a_note_keeps_unsaved_text() {
     let (before, _) = after.split_once("closeDetails();").unwrap();
     assert!(before.contains("if (hasUnsaved()) {"), "{after}");
     assert!(!after.contains("discard("), "{after}");
+    // 닫지 않은 노트는 옮긴 폴더의 것이 된다. 옛 폴더로 남으면 그 뒤에 지우거나 옮기지 못한다.
+    let moved = "opened = { ...opened, within: folder };";
+    assert!(before.contains(moved), "{after}");
+}
+
+/// 세는 사이에 노트를 옮기거나 복사했으면 옛 수로 지울지 묻지 않는다. 방금 옮긴 노트까지
+/// 알리지 않고 지울 수 있다.
+#[test]
+fn delete_dialogs_never_show_old_counts() {
+    let change = body_of("async function change(");
+    let (before, _) = change.split_once("await request;").unwrap();
+    assert!(before.contains("changes += 1;"), "{change}");
+    for (button, count) in [
+        ("deleteFolder", r#"await invoke("tidy_folder_size""#),
+        ("deleteNote", r#"await invoke("note_places""#),
+    ] {
+        let start = format!("onPress({button}, async () => {{");
+        let (_, after) = APP_JS.split_once(&start).unwrap();
+        let (action, _) = after.split_once("\n});").unwrap();
+        let (before, after) = action.split_once(count).unwrap();
+        assert!(before.contains("const counted = changes;"), "{action}");
+        let (checked, _) = after.split_once(".showModal();").unwrap();
+        let old = "if (saving || counted !== changes) {\n    return;";
+        assert!(checked.contains(old), "{action}");
+    }
+}
+
+/// 노트 줄은 눌러도 남은 글자 선택이 풀리지 않는다. 남겨 두면 그다음 Ctrl+C가 글자를 복사하는
+/// 것이 되어, 앞서 고른 노트를 붙여넣게 된다.
+#[test]
+fn choosing_a_row_clears_selected_text() {
+    let clear = "window.getSelection().removeAllRanges();";
+    assert_eq!(APP_JS.matches(clear).count(), 1);
+    assert!(body_of("function clearSelected() {").contains(clear));
+    let pressed = r#"list.addEventListener("mousedown", clearSelected);"#;
+    let (before, _) = APP_JS.split_once(pressed).unwrap();
+    assert!(before.ends_with("for (const list of [tree, itemRows]) {\n  "));
+    for list in ["tree", "itemRows"] {
+        let start = format!(r#"{list}.addEventListener("keydown", (event) => {{"#);
+        let (_, after) = APP_JS.split_once(&start).unwrap();
+        let (action, _) = after.split_once("\n});").unwrap();
+        let (before, _) = action.split_once("next.focus();").unwrap();
+        assert!(before.contains("clearSelected();"), "{action}");
+    }
 }
 
 /// Ctrl+C, X, V는 가운데 목록과 트리의 지금 폴더에서만 받는다. 글자를 선택했으면 그 글자를
@@ -532,6 +576,15 @@ fn notes_are_dragged_with_pointer_events() {
     let (_, after) = APP_JS.split_once(start).unwrap();
     let (action, _) = after.split_once("\n});").unwrap();
     assert!(action.contains("event.ctrlKey"), "{action}");
+    // Escape로 그만둔 다음에는 놓아도 넣지 않는다.
+    assert!(action.contains(r#"if (state === "carried") {"#), "{action}");
+    let key = body_of("function onCarryKey(event) {");
+    let (_, escape) = key.split_once(r#"event.key === "Escape") {"#).unwrap();
+    assert!(escape.trim_start().starts_with("stopCarrying();"), "{key}");
+    let stop = body_of("function stopCarrying() {");
+    assert!(stop.contains(r#"press.state = "dropped";"#), "{stop}");
+    let listened = r#"document.addEventListener("keydown", onCarryKey, true);"#;
+    assert!(APP_JS.contains(listened));
     // 끄는 노트 줄에서는 글자가 선택되지 않는다.
     assert!(FILES[2].1.contains("user-select: none;"));
 }

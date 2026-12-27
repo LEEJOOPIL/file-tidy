@@ -1352,6 +1352,7 @@ tree.addEventListener("keydown", (event) => {
   }
   event.preventDefault();
   if (next) {
+    clearSelected();
     stopAt(next);
     next.focus();
   }
@@ -1591,6 +1592,18 @@ function enter(item) {
   }
 }
 
+/**
+ * 다른 줄을 고르면 앞서 선택한 글자를 푼다. 노트 줄은 글자가 선택되지 않아 눌러도 저절로 풀리지
+ * 않고, 남아 있으면 Ctrl+C가 노트 대신 그 글자를 복사한다.
+ */
+function clearSelected() {
+  window.getSelection().removeAllRanges();
+}
+
+for (const list of [tree, itemRows]) {
+  list.addEventListener("mousedown", clearSelected);
+}
+
 // 두 줄에 걸쳐 끌면 누른 곳이 줄이 아니라 표가 된다.
 itemRows.addEventListener("click", (event) => {
   const row = event.target.closest("tr");
@@ -1620,10 +1633,12 @@ itemRows.addEventListener("keydown", (event) => {
     enter(rowItems.get(row));
   } else if (event.key === " ") {
     event.preventDefault();
+    clearSelected();
     choose(rowItems.get(row));
   } else if (next !== undefined) {
     event.preventDefault();
     if (next && next !== row) {
+      clearSelected();
       setCurrentItem(next);
       next.focus();
       choose(rowItems.get(next));
@@ -1751,12 +1766,16 @@ function forgetFolders() {
   showAside();
 }
 
+/** 폴더나 노트를 바꾼 횟수. 지우기 전에 센 수가 그사이 옛것이 되었는지 본다. */
+let changes = 0;
+
 /**
  * 폴더나 노트를 바꾸고 목록을 다시 읽는다. 다 읽을 때까지 다른 것을 바꾸지 못하게 해, 지운
  * 번호가 새 폴더에 붙어도 옛 기록과 섞이지 않는다. 하지 못했으면 null을 준다.
  */
 async function change(request, tell) {
   saving = true;
+  changes += 1;
   clearTold();
   allowEdit();
   let answer = null;
@@ -1910,6 +1929,7 @@ onPress(deleteFolder, async () => {
   const id = asideFolder;
   const from = epoch;
   const name = nameOf(id);
+  const counted = changes;
   let lines;
   try {
     lines = await invoke("tidy_folder_size", { id, epoch });
@@ -1921,6 +1941,10 @@ onPress(deleteFolder, async () => {
   }
   // 기다리는 사이에 다른 것을 골랐거나 다른 창을 열었으면 묻지 않는다.
   if (dialogIsOpen() || from !== epoch || asideFolder !== id || byId("folder-part").hidden) {
+    return;
+  }
+  // 세는 사이에 노트를 옮겼으면 옛 수라, 알리지 않은 노트까지 지울 수 있다.
+  if (saving || counted !== changes) {
     return;
   }
   deleting = { id, epoch, name };
@@ -1947,6 +1971,7 @@ onPress(byId("delete-folder-confirm"), () => {
 onPress(deleteNote, async () => {
   const item = opened;
   const { id, within: folder, epoch, name } = item;
+  const counted = changes;
   let lines;
   try {
     lines = await invoke("note_places", { id, folder, epoch });
@@ -1958,7 +1983,11 @@ onPress(deleteNote, async () => {
   }
   // 기다리는 사이에 닫았거나 옮겼거나 다른 창을 열었으면 묻지 않는다.
   const same = isOpened(item) && opened.within === folder;
-  if (dialogIsOpen() || saving || !same || strandedReason()) {
+  if (dialogIsOpen() || !same || strandedReason()) {
+    return;
+  }
+  // 세는 사이에 복사했으면 다른 폴더에 남는 수가 옛것이다.
+  if (saving || counted !== changes) {
     return;
   }
   deleting = item;
