@@ -235,7 +235,8 @@ textarea:read-only {
   margin-top: 6px;
 }
 
-#note-place {
+#note-place,
+#clip {
   margin: 0;
   color: var(--quiet);
   font-size: 0.875rem;
@@ -499,6 +500,12 @@ tbody th {
   cursor: default;
 }
 
+/* 노트 줄은 끌어서 옮기므로 끄는 동안 글자가 선택되지 않게 한다. */
+#items .note-row {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
 tbody tr:hover {
   background: var(--button-back);
 }
@@ -584,6 +591,7 @@ tbody tr:hover {
 #tag-help,
 #memo-help,
 #note-help,
+#unlink-help,
 #move-help {
   color: var(--quiet);
   font-size: 0.875rem;
@@ -619,7 +627,7 @@ tbody tr:hover {
   margin: 0;
 }
 
-/* 원본 폴더 훑기. 트리 아래에 붙인다. */
+/* 원본 폴더 추가와 훑기. 트리 아래에 붙인다. */
 #folder-pane {
   flex: none;
   padding: 8px;

@@ -1,6 +1,7 @@
 //! 태그와 메모, 정리용 폴더와 노트의 백업. 모두 DB 하나에만 있으므로 하루에 한 번 사본을
 //! 남긴다. 아래에서 '항목'은 태그, 메모, 정리용 폴더, 폴더에 든 파일, 노트 하나하나다.
-//! 버전 1 프로그램이 만든 사본에는 태그와 메모만 있고, 그대로 비교하고 되살릴 수 있다.
+//! 노트가 어느 폴더에 있는지는 항목으로 세지 않는다. 이전 버전의 프로그램이 만든 사본도 그대로
+//! 비교하고 되살릴 수 있다. 버전 1의 사본에는 태그와 메모만 있다.
 
 use std::{
     collections::HashSet,
@@ -337,11 +338,11 @@ pub fn restore(conn: &mut Connection, copy: &Path) -> Result<()> {
         return Err(Error::NoBackup);
     }
     check_usable(&from)?;
-    let copy_has_folders = has_folders(&from)?;
+    let copy_layout = layout(&from)?;
     drop(from);
 
     conn.execute("ATTACH ?1 AS copy", [path])?;
-    let moved = move_rows(conn, copy_has_folders);
+    let moved = move_rows(conn, copy_layout);
     if moved.is_ok() {
         // 표시를 지우지 못해도 복구는 끝났다. 다음 `daily`가 한 번 더 물을 뿐이다.
         let _ = conn.execute_batch("DROP TABLE IF EXISTS copy.kept");
@@ -352,7 +353,7 @@ pub fn restore(conn: &mut Connection, copy: &Path) -> Result<()> {
     Ok(detached?)
 }
 
-fn move_rows(conn: &mut Connection, copy_has_folders: bool) -> Result<()> {
+fn move_rows(conn: &mut Connection, copy_layout: Layout) -> Result<()> {
     // 확인한 뒤에 다른 연결이 태그를 달지 못하게 쓰기 잠금부터 잡는다.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if !annotations(&tx)?.is_empty() {
@@ -360,7 +361,8 @@ fn move_rows(conn: &mut Connection, copy_has_folders: bool) -> Result<()> {
     }
     // 참조하는 표를 먼저 비우고 나중에 채운다.
     tx.execute_batch(
-        "DELETE FROM main.notes;
+        "DELETE FROM main.folder_notes;
+         DELETE FROM main.notes;
          DELETE FROM main.folder_files;
          DELETE FROM main.folders;
          DELETE FROM main.file_tags;
@@ -372,12 +374,19 @@ fn move_rows(conn: &mut Connection, copy_has_folders: bool) -> Result<()> {
          INSERT INTO main.tags SELECT * FROM copy.tags;
          INSERT INTO main.file_tags SELECT * FROM copy.file_tags;",
     )?;
-    if copy_has_folders {
-        tx.execute_batch(
+    let places = match copy_layout {
+        Layout::NoFolders => None,
+        Layout::OneFolderPerNote => Some("SELECT folder_id, id FROM copy.notes"),
+        Layout::NotePlaces => Some("SELECT folder_id, note_id FROM copy.folder_notes"),
+    };
+    if let Some(places) = places {
+        tx.execute_batch(&format!(
             "INSERT INTO main.folders SELECT * FROM copy.folders;
              INSERT INTO main.folder_files SELECT * FROM copy.folder_files;
-             INSERT INTO main.notes SELECT * FROM copy.notes;",
-        )?;
+             INSERT INTO main.notes (id, uid, title, body)
+             SELECT id, uid, title, body FROM copy.notes;
+             INSERT INTO main.folder_notes (folder_id, note_id) {places};"
+        ))?;
     }
     tx.commit()?;
     Ok(())
@@ -425,8 +434,8 @@ struct Annotation {
     item: Item,
 }
 
-/// 같은 항목인지 알아보는 값. 철자, 메모, 폴더 이름, 노트의 내용을 고치거나 폴더의 자리를
-/// 바꾼 것은 잃은 것이 아니므로 넣지 않는다.
+/// 같은 항목인지 알아보는 값. 철자, 메모, 폴더 이름, 노트의 내용을 고치거나 폴더와 노트의
+/// 자리를 바꾼 것은 잃은 것이 아니므로 넣지 않는다.
 #[derive(PartialEq, Eq, Hash)]
 enum Item {
     /// 태그의 키.
@@ -450,18 +459,35 @@ impl Item {
     }
 }
 
-/// 정리용 폴더와 노트의 표가 있는 DB인지. 버전 1에만 없다. 그 뒤 버전인데 표가 없으면
-/// 폴더가 없다고 보지 않고 손상으로 다룬다.
-fn has_folders(conn: &Connection) -> Result<bool> {
-    if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 1 {
-        return Ok(false);
+/// 정리용 폴더와 노트를 저장한 모양. DB의 버전이 정한다.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    /// 버전 1. 폴더와 노트의 표가 없다.
+    NoFolders,
+    /// 버전 2. 노트마다 폴더가 하나다.
+    OneFolderPerNote,
+    /// 버전 3부터. 노트가 있는 자리를 `folder_notes`에 적는다.
+    NotePlaces,
+}
+
+/// 버전에 맞는 표가 없으면 폴더가 없다고 보지 않고 손상으로 다룬다. 손상되어 음수가 된 버전은
+/// 지금 버전으로 본다.
+fn layout(conn: &Connection) -> Result<Layout> {
+    let layout = match conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
+        1 => return Ok(Layout::NoFolders),
+        2 => Layout::OneFolderPerNote,
+        _ => Layout::NotePlaces,
+    };
+    let mut tables = vec!["folders", "folder_files", "notes"];
+    if layout == Layout::NotePlaces {
+        tables.push("folder_notes");
     }
-    for table in ["folders", "folder_files", "notes"] {
+    for table in tables {
         if !has_table(conn, table)? {
             return Err(Error::DamagedDatabase);
         }
     }
-    Ok(true)
+    Ok(layout)
 }
 
 fn annotations(conn: &Connection) -> Result<Vec<Annotation>> {
@@ -483,7 +509,7 @@ fn annotations(conn: &Connection) -> Result<Vec<Annotation>> {
         on_file(r, tag.map_or(Item::Memo, Item::Tag))
     })?;
     let mut found = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-    if !has_folders(conn)? {
+    if layout(conn)? == Layout::NoFolders {
         return Ok(found);
     }
 
@@ -615,12 +641,31 @@ fn check_usable(conn: &Connection) -> Result<u64> {
         "SELECT id, name, name_key FROM tags",
         "SELECT file_id, tag_id FROM file_tags",
     ];
-    if has_folders(conn)? {
+    let layout = layout(conn)?;
+    if layout != Layout::NoFolders {
         queries.extend([
             "SELECT id, uid, parent_id, name FROM folders",
             "SELECT folder_id, file_id FROM folder_files",
-            "SELECT id, uid, folder_id, title, body FROM notes",
         ]);
+    }
+    match layout {
+        Layout::NoFolders => {}
+        Layout::OneFolderPerNote => {
+            queries.push("SELECT id, uid, folder_id, title, body FROM notes");
+        }
+        Layout::NotePlaces => {
+            // 자리가 없는 노트는 어느 폴더에서도 보이지 않으므로, 없는 폴더를 가리키는 노트처럼
+            // 다룬다.
+            let homeless = "SELECT EXISTS (SELECT 1 FROM notes
+                            WHERE id NOT IN (SELECT note_id FROM folder_notes))";
+            if conn.query_row(homeless, [], |r| r.get(0))? {
+                return Err(Error::DamagedDatabase);
+            }
+            queries.extend([
+                "SELECT id, uid, title, body FROM notes",
+                "SELECT folder_id, note_id FROM folder_notes",
+            ]);
+        }
     }
     for sql in queries {
         sql.hash(&mut stamp);

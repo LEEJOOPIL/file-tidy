@@ -222,9 +222,49 @@ pub async fn save_note(
     wait_for(app, move |state| state.save_note(id, epoch, &old, &text)).await
 }
 
+/// 노트를 `folder`에도 두고 결과를 알리는 문장을 돌려준다.
 #[tauri::command]
-pub async fn delete_note(app: AppHandle, id: i64, epoch: u64) -> Result<&'static str, String> {
-    wait_for(app, move |state| state.delete_note(id, epoch)).await
+pub async fn copy_note(
+    app: AppHandle,
+    id: i64,
+    folder: i64,
+    epoch: u64,
+) -> Result<&'static str, String> {
+    wait_for(app, move |state| state.copy_note(id, folder, epoch)).await
+}
+
+/// 노트를 `from`에서 `folder`로 옮기고 결과를 알리는 문장을 돌려준다.
+#[tauri::command]
+pub async fn move_note(
+    app: AppHandle,
+    id: i64,
+    from: i64,
+    folder: i64,
+    epoch: u64,
+) -> Result<&'static str, String> {
+    wait_for(app, move |state| state.move_note(id, from, folder, epoch)).await
+}
+
+/// `folder`에서 노트를 지우기 전에 확인 창에 보일 말을 돌려준다.
+#[tauri::command]
+pub async fn note_places(
+    app: AppHandle,
+    id: i64,
+    folder: i64,
+    epoch: u64,
+) -> Result<Vec<String>, String> {
+    wait_for(app, move |state| state.note_places(id, folder, epoch)).await
+}
+
+/// `folder`에서 노트를 지우고 결과를 알리는 문장을 돌려준다.
+#[tauri::command]
+pub async fn delete_note(
+    app: AppHandle,
+    id: i64,
+    folder: i64,
+    epoch: u64,
+) -> Result<&'static str, String> {
+    wait_for(app, move |state| state.delete_note(id, folder, epoch)).await
 }
 
 #[tauri::command]

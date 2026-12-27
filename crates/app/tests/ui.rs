@@ -62,7 +62,7 @@ fn no_remote_address() {
 
 /// 화면에서 값을 받는 명령과, 화면이 넘기는 모양, 명령이 받는 값. 경로는 어디에도 없다.
 /// 파일을 여는 명령은 확인 여부도 그대로 적어, 묻지 않고 확인했다고 하는 것이 드러나게 한다.
-const WITH_VALUES: [(&str, &[&str], &[&str]); 24] = [
+const WITH_VALUES: [(&str, &[&str], &[&str]); 27] = [
     // 채널로는 끌고 있는 자리와 한 번만 쓰는 번호만 받는다.
     (
         "watch_drops",
@@ -114,9 +114,25 @@ const WITH_VALUES: [(&str, &[&str], &[&str]); 24] = [
         &["id: i64", "epoch: u64", "old: NoteText", "text: NoteText"],
     ),
     (
+        "copy_note",
+        &["{ id, folder, epoch }"],
+        &["id: i64", "folder: i64", "epoch: u64"],
+    ),
+    // `from`은 원래 폴더, `folder`는 옮길 폴더다.
+    (
+        "move_note",
+        &["{ id, from, folder, epoch }"],
+        &["id: i64", "from: i64", "folder: i64", "epoch: u64"],
+    ),
+    (
+        "note_places",
+        &["{ id, folder, epoch }"],
+        &["id: i64", "folder: i64", "epoch: u64"],
+    ),
+    (
         "delete_note",
-        &["{ id, epoch }"],
-        &["id: i64", "epoch: u64"],
+        &["{ id, folder, epoch }"],
+        &["id: i64", "folder: i64", "epoch: u64"],
     ),
     (
         "file_details",
@@ -426,6 +442,176 @@ fn note_being_deleted_is_read_only() {
     let (_, ended) = after.split_once("erased.then(() => {").unwrap();
     let (_, ended) = ended.split_once("erasing = null;").unwrap();
     assert!(ended.contains("allowEdit();"), "{action}");
+}
+
+fn body_of(start: &str) -> &'static str {
+    assert_eq!(APP_JS.matches(start).count(), 1, "{start}");
+    let (_, after) = APP_JS.split_once(start).unwrap();
+    after.split_once("\n}").unwrap().0
+}
+
+/// 노트를 복사하고 옮기는 명령은 붙여넣거나 놓았을 때만 부른다. 고르기만 해서는 바뀌지 않는다.
+#[test]
+fn notes_change_place_only_when_put() {
+    let put = body_of("async function putNote(");
+    for command in [r#"invoke("copy_note""#, r#"invoke("move_note""#] {
+        assert_eq!(APP_JS.matches(command).count(), 1, "{command}");
+        assert!(put.contains(command), "{put}");
+    }
+    // 붙여넣기와 놓기 둘뿐이고, 할 수 없는 이유가 있으면 하지 않는다.
+    assert_eq!(APP_JS.matches("await putNote(").count(), 1);
+    assert_eq!(APP_JS.matches("putNote(").count(), 3);
+    for start in ["async function pasteNote() {", "function dropNote("] {
+        let (refused, done) = body_of(start).split_once("putNote(").unwrap();
+        assert!(refused.contains("reason"), "{refused}");
+        assert!(refused.contains("return;"), "{refused}");
+        assert!(!done.contains("return;"), "{done}");
+    }
+    // 백업을 되살리면 고른 노트의 번호가 다른 노트에 붙을 수 있다.
+    assert!(body_of("function forgetFolders() {").contains("setClip(null);"));
+    // 지운 번호는 새 노트에 다시 쓰이므로, 다른 것을 바꾸게 하기 전에 확인한다.
+    let (before, _) = body_of("async function change(")
+        .split_once("saving = false;")
+        .unwrap();
+    assert!(before.contains("await checkClip();"), "{before}");
+}
+
+/// 노트는 옮긴 뒤에도 번호가 같아 저장할 수 있으므로, 쓰던 글이 있으면 닫지 않는다.
+#[test]
+fn moving_a_note_keeps_unsaved_text() {
+    let after = body_of("function afterMove(");
+    let (before, _) = after.split_once("closeDetails();").unwrap();
+    assert!(before.contains("if (hasUnsaved()) {"), "{after}");
+    assert!(!after.contains("discard("), "{after}");
+    // 닫지 않은 노트는 옮긴 폴더의 것이 된다. 옛 폴더로 남으면 그 뒤에 지우거나 옮기지 못한다.
+    let moved = "opened = { ...opened, within: folder };";
+    assert!(before.contains(moved), "{after}");
+}
+
+/// 세는 사이에 노트를 옮기거나 복사했으면 옛 수로 지울지 묻지 않는다. 방금 옮긴 노트까지
+/// 알리지 않고 지울 수 있다.
+#[test]
+fn delete_dialogs_never_show_old_counts() {
+    let change = body_of("async function change(");
+    let (before, _) = change.split_once("await request;").unwrap();
+    assert!(before.contains("changes += 1;"), "{change}");
+    for (button, count) in [
+        ("deleteFolder", r#"await invoke("tidy_folder_size""#),
+        ("deleteNote", r#"await invoke("note_places""#),
+    ] {
+        let start = format!("onPress({button}, async () => {{");
+        let (_, after) = APP_JS.split_once(&start).unwrap();
+        let (action, _) = after.split_once("\n});").unwrap();
+        let (before, after) = action.split_once(count).unwrap();
+        assert!(before.contains("const counted = changes;"), "{action}");
+        let (checked, _) = after.split_once(".showModal();").unwrap();
+        // Windows에서 받은 파일은 줄바꿈이 CRLF라 두 줄을 한 번에 찾지 않는다.
+        let old = "if (saving || counted !== changes) {";
+        let (_, refused) = checked.split_once(old).unwrap();
+        assert!(refused.trim_start().starts_with("return;"), "{action}");
+    }
+}
+
+/// 노트 줄은 눌러도 남은 글자 선택이 풀리지 않는다. 남겨 두면 그다음 Ctrl+C가 글자를 복사하는
+/// 것이 되어, 앞서 고른 노트를 붙여넣게 된다.
+#[test]
+fn choosing_a_row_clears_selected_text() {
+    let clear = "window.getSelection().removeAllRanges();";
+    assert_eq!(APP_JS.matches(clear).count(), 1);
+    assert!(body_of("function clearSelected() {").contains(clear));
+    let pressed = r#"list.addEventListener("mousedown", clearSelected);"#;
+    let (before, _) = APP_JS.split_once(pressed).unwrap();
+    let lists = "for (const list of [tree, itemRows]) {";
+    assert!(before.trim_end().ends_with(lists));
+    // 화살표로 옮길 때와 스페이스로 고를 때 저마다 푼다.
+    for (list, branch, chosen) in [
+        ("tree", "if (next) {", "next.focus();"),
+        ("itemRows", "if (next && next !== row) {", "next.focus();"),
+        ("itemRows", r#"event.key === " ") {"#, "choose("),
+    ] {
+        let start = format!(r#"{list}.addEventListener("keydown", (event) => {{"#);
+        let (_, after) = APP_JS.split_once(&start).unwrap();
+        let (action, _) = after.split_once("\n});").unwrap();
+        let (_, taken) = action.split_once(branch).unwrap();
+        let (before, _) = taken.split_once(chosen).unwrap();
+        assert!(before.contains("clearSelected();"), "{action}");
+    }
+}
+
+/// Ctrl+C, X, V는 가운데 목록과 트리의 지금 폴더에서만 받는다. 글자를 선택했으면 그 글자를
+/// 복사하게 둔다.
+#[test]
+fn copy_keys_are_left_to_text() {
+    let action = body_of("function onNoteKey(event) {");
+    for key in ["KeyC", "KeyX", "KeyV"] {
+        assert_eq!(APP_JS.matches(key).count(), 1, "{key}");
+        let (before, _) = action.split_once(key).unwrap();
+        assert!(before.contains("!takesNoteKeys(event.target)"), "{action}");
+    }
+    let places = body_of("function takesNoteKeys(target) {");
+    assert!(places.contains("target === document.body"), "{places}");
+    assert!(places.contains("listing.contains(target)"), "{places}");
+    assert!(places.contains(r##"target.matches('#tree [aria-selected="true"]')"##));
+    let (before, _) = action.split_once("pickNote(").unwrap();
+    assert!(before.contains("getSelection().isCollapsed"), "{action}");
+    // 가운데 목록에는 글을 쓰는 칸이 없다.
+    let (_, listing) = INDEX_HTML.split_once(r#"<section id="listing""#).unwrap();
+    let (listing, _) = listing.split_once("</section>").unwrap();
+    assert!(!listing.contains("<input") && !listing.contains("<textarea"));
+}
+
+/// Tauri가 창의 끌어다 놓기를 받으므로 노트는 포인터 이벤트로 끈다. 끝낸 끌기는 누른 것으로
+/// 치지 않고, 도중에 그만둘 수 있다.
+#[test]
+fn notes_are_dragged_with_pointer_events() {
+    for word in ["dragstart", "draggable", "ondrag"] {
+        for (name, content) in FILES {
+            assert!(!content.contains(word), "{name}: {word}");
+        }
+    }
+    for event in [
+        "pointerdown",
+        "pointermove",
+        "pointerup",
+        "pointercancel",
+        "lostpointercapture",
+    ] {
+        let listened = format!(r#"addEventListener("{event}""#);
+        assert_eq!(APP_JS.matches(&listened).count(), 1, "{event}");
+    }
+    assert!(APP_JS.contains("setPointerCapture("));
+    // 놓을 때의 Ctrl로 정한다.
+    let start = r#"document.addEventListener("pointerup", (event) => {"#;
+    let (_, after) = APP_JS.split_once(start).unwrap();
+    let (action, _) = after.split_once("\n});").unwrap();
+    assert!(action.contains("event.ctrlKey"), "{action}");
+    // Escape로 그만둔 다음에는 놓아도 넣지 않는다.
+    assert!(action.contains(r#"if (state === "carried") {"#), "{action}");
+    let key = body_of("function onCarryKey(event) {");
+    let (_, escape) = key.split_once(r#"event.key === "Escape") {"#).unwrap();
+    assert!(escape.trim_start().starts_with("stopCarrying();"), "{key}");
+    let stop = body_of("function stopCarrying() {");
+    assert!(stop.contains(r#"press.state = "dropped";"#), "{stop}");
+    let listened = r#"document.addEventListener("keydown", onCarryKey, true);"#;
+    assert!(APP_JS.contains(listened));
+    // 끄는 노트 줄에서는 글자가 선택되지 않는다.
+    assert!(FILES[2].1.contains("user-select: none;"));
+}
+
+/// 파일을 폴더에서 빼는 단추는 [삭제]이고, 원본이 남는다는 말이 늘 곁에 보인다.
+#[test]
+fn removing_a_file_says_the_original_stays() {
+    let start = r#"<button id="unlink" type="button" aria-describedby="unlink-help edit-blocked">삭제</button>"#;
+    let (_, after) = INDEX_HTML.split_once(start).unwrap();
+    let help = after.trim_start();
+    assert!(help.starts_with(r#"<p id="unlink-help">"#), "{help:.80}");
+    let (help, _) = help.split_once("</p>").unwrap();
+    for part in ["이 폴더에서만", "원본 파일", "태그", "메모"] {
+        assert!(help.contains(part), "{part}: {help}");
+    }
+    // 단추와 말은 함께 숨긴다.
+    assert!(APP_JS.contains(r#"byId("unlink-help").hidden = unlink.hidden;"#));
+    assert!(INDEX_HTML.contains("<summary><h2>폴더 추가</h2></summary>"));
 }
 
 /// 검색어도 고른 태그도 없으면 폴더 목록을 보이고 찾지 않는다.

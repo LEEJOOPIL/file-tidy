@@ -895,6 +895,7 @@ fn dump(conn: &Connection) -> Vec<String> {
         "folders",
         "folder_files",
         "notes",
+        "folder_notes",
     ];
     for table in tables {
         let mut stmt = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
@@ -936,7 +937,7 @@ fn lost_db_is_restored_from_the_copy() {
                   (SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name)";
     assert_eq!(
         text(&new.conn, tables),
-        "file_tags,files,folder_files,folders,notes,roots,tags"
+        "file_tags,files,folder_files,folder_notes,folders,notes,roots,tags"
     );
 
     new.tag(id, "복구 뒤");
@@ -977,7 +978,8 @@ impl Fixture {
                 "INSERT INTO folders (id, name) VALUES (5, '위');
                  INSERT INTO folders (id, parent_id, name) VALUES (2, 5, '안');
                  INSERT INTO folder_files VALUES (2, {b});
-                 INSERT INTO notes (id, folder_id, title, body) VALUES (3, 2, '제목', '본문');"
+                 INSERT INTO notes (id, title, body) VALUES (3, '제목', '본문');
+                 INSERT INTO folder_notes VALUES (2, 3);"
             ))
             .unwrap();
         assert_eq!(f.daily(), Outcome::Made);
@@ -1004,7 +1006,8 @@ fn with_groups(tags: u32, links: u32) -> Fixture {
              INSERT INTO tags VALUES (1, 'x', 'x');
              INSERT INTO file_tags SELECT id, 1 FROM files WHERE id <= {tags};
              INSERT INTO folders (id, name) VALUES (1, '가'), (2, '나');
-             INSERT INTO notes (id, folder_id, title) VALUES (1, 1, '다'), (2, 2, '라');
+             INSERT INTO notes (id, title) VALUES (1, '다'), (2, '라');
+             INSERT INTO folder_notes VALUES (1, 1), (2, 2);
              INSERT INTO folder_files SELECT 1, id FROM files WHERE id <= {links};"
         ))
         .unwrap();
@@ -1013,7 +1016,8 @@ fn with_groups(tags: u32, links: u32) -> Fixture {
     f
 }
 
-const LOSE_FOLDERS: &str = "DELETE FROM notes; DELETE FROM folder_files; DELETE FROM folders;";
+const LOSE_FOLDERS: &str = "DELETE FROM folder_notes; DELETE FROM notes;
+                            DELETE FROM folder_files; DELETE FROM folders;";
 
 /// 한 묶음을 모두 잃었는데 다른 묶음이 많다고 해서 사본을 덮어쓰면 안 된다.
 #[test]
@@ -1041,7 +1045,7 @@ fn losing_one_group_is_not_hidden_by_the_others() {
 
 #[test]
 fn exactly_half_of_every_group_still_updates_the_copy() {
-    let half = "DELETE FROM file_tags; DELETE FROM notes;
+    let half = "DELETE FROM file_tags; DELETE FROM folder_notes; DELETE FROM notes;
                 DELETE FROM folder_files WHERE file_id <= 2;";
     for (one_more, lost) in [
         ("", 6),
@@ -1088,10 +1092,21 @@ fn editing_folders_and_notes_loses_nothing_but_removing_does() {
         .unwrap();
     assert_eq!(f.compared(), (4, 0, 4));
 
+    // 노트를 옮기거나 다른 폴더에도 두는 것은 잃거나 얻는 것이 아니다.
+    for sql in [
+        "INSERT INTO folder_notes VALUES (5, 3)",
+        "DELETE FROM folder_notes WHERE folder_id = 2",
+    ] {
+        f.conn.execute(sql, []).unwrap();
+        assert_eq!(f.compared(), (4, 0, 4), "{sql}");
+    }
+
     // 같은 번호와 이름으로 다시 만들어도 다른 노트다.
     f.conn
         .execute_batch(
-            "DELETE FROM notes; INSERT INTO notes (id, folder_id, title) VALUES (3, 2, '고침');",
+            "DELETE FROM folder_notes; DELETE FROM notes;
+             INSERT INTO notes (id, title) VALUES (3, '고침');
+             INSERT INTO folder_notes VALUES (2, 3);",
         )
         .unwrap();
     assert_eq!(f.compared(), (4, 1, 4));
@@ -1106,9 +1121,7 @@ fn editing_folders_and_notes_loses_nothing_but_removing_does() {
         )
         .unwrap();
     assert_eq!(f.compared(), (4, 2, 4));
-    f.conn
-        .execute_batch("DELETE FROM folder_files; DELETE FROM notes; DELETE FROM folders;")
-        .unwrap();
+    f.conn.execute_batch(LOSE_FOLDERS).unwrap();
     assert_eq!(f.compared(), (4, 4, 0));
     assert_eq!(f.daily(), Outcome::Kept { lost: 4, total: 4 });
 }
@@ -1191,10 +1204,142 @@ fn version_1_copy_is_restored() {
     assert_eq!(f.compared(), (4, 0, 4));
 }
 
-/// 버전 1과 달리, 버전 2인데 새 표가 없으면 폴더와 노트를 잃은 것이다.
+/// 버전 2 프로그램이 만든 사본을 둔다. 버전 1의 것에 폴더 둘과 연결 하나, 노트 셋이 더 있다.
+fn put_v2_copy(path: &Path) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(include_str!("schema_v2.sql")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE backup (day TEXT NOT NULL) STRICT;
+         INSERT INTO backup VALUES ('2000-01-01');",
+    )
+    .unwrap();
+    conn.close().unwrap();
+}
+
+#[test]
+fn version_2_copy_is_compared_and_updated() {
+    let f = Fixture::new();
+    // 지금 DB는 같은 버전 2의 DB를 새 버전으로 바꾼 것이다.
+    let upgraded = f.dir.path().join("upgraded.db");
+    put_v2_copy(&upgraded);
+    let conn = db::open(&upgraded).unwrap();
+    put_v2_copy(&f.copy());
+    let compared = |conn: &Connection| {
+        let c = compare(conn, &f.copy()).unwrap();
+        (c.saved, c.lost, c.now)
+    };
+    assert_eq!(compared(&conn), (8, 0, 8));
+    conn.execute_batch("UPDATE folder_notes SET folder_id = 5")
+        .unwrap();
+    assert_eq!(compared(&conn), (8, 0, 8));
+    conn.execute_batch(
+        "DELETE FROM folder_notes WHERE note_id = 7; DELETE FROM notes WHERE id = 7",
+    )
+    .unwrap();
+    assert_eq!(compared(&conn), (8, 1, 7));
+    assert_eq!(daily(&conn, &f.copy()).unwrap(), Outcome::Made);
+    assert_eq!(dump(&open_copy(&f.copy())), dump(&conn));
+    assert_eq!(compared(&conn), (7, 0, 7));
+}
+
+#[test]
+fn version_2_copy_is_restored() {
+    let mut f = Fixture::new();
+    f.file("b");
+    put_v2_copy(&f.copy());
+    let before = bytes(&f.copy());
+    assert_eq!(restorable(&f.copy()).unwrap(), 8);
+    let copy = f.copy();
+    restore(&mut f.conn, &copy).unwrap();
+    // 사본은 버전 2 그대로이고, 노트는 모두 제자리에 있다.
+    assert_eq!(bytes(&copy), before);
+    assert_eq!(f.content(), ["a#계약", "a=메모"]);
+    let notes = "SELECT group_concat(folder_id || hex(uid) || title || '=' || body) FROM
+                 (SELECT * FROM folder_notes l JOIN notes n ON n.id = l.note_id
+                  ORDER BY folder_id, note_id)";
+    assert_eq!(text(&f.conn, notes), "213회의=첫 줄,217예산=표,514할 일=");
+    let folders = "SELECT group_concat(id || hex(uid) || name) FROM
+                   (SELECT * FROM folders ORDER BY id)";
+    assert_eq!(text(&f.conn, folders), "202안,505위");
+    assert_eq!(f.compared(), (8, 0, 8));
+    assert_eq!(f.daily(), Outcome::Made);
+}
+
+/// 여러 폴더에 있는 노트는 되살려도 여러 폴더에 있는 한 노트다.
+#[test]
+fn note_in_two_folders_is_restored_as_one() {
+    let old = Fixture::with_folders();
+    old.conn
+        .execute("INSERT INTO folder_notes VALUES (5, 3)", [])
+        .unwrap();
+    assert_eq!(old.daily(), Outcome::Made);
+    assert_eq!(restorable(&old.copy()).unwrap(), 4);
+    let mut new = Fixture::new();
+    restore(&mut new.conn, &old.copy()).unwrap();
+    assert_eq!(dump(&new.conn), dump(&old.conn));
+    let places = "SELECT count(*) || '/' || count(DISTINCT note_id) FROM folder_notes";
+    assert_eq!(text(&new.conn, places), "2/1");
+}
+
+/// 버전 2 사본도 버전에 맞는 표가 없거나 없는 폴더를 가리키면 손상된 것이다.
+#[test]
+fn broken_version_2_copy_is_not_restored() {
+    for sql in [
+        "DROP TABLE notes",
+        "DROP TABLE folder_files",
+        "UPDATE notes SET folder_id = 99",
+        "UPDATE notes SET title = CAST(x'2fff41' AS TEXT)",
+    ] {
+        let mut f = Fixture::new();
+        put_v2_copy(&f.copy());
+        open_copy(&f.copy())
+            .execute_batch(&format!("PRAGMA foreign_keys = OFF; {sql};"))
+            .unwrap();
+        let (before, copy) = (dump(&f.conn), f.copy());
+        for result in [
+            restorable(&copy).map(drop),
+            restore(&mut f.conn, &copy).map(drop),
+        ] {
+            assert!(
+                matches!(result, Err(Error::DamagedDatabase)),
+                "{sql}: {result:?}"
+            );
+        }
+        assert_eq!(dump(&f.conn), before, "{sql}");
+    }
+}
+
+/// 자리가 없는 노트는 화면 어디에도 보이지 않는다. 말없이 백업하거나 되살리지 않는다.
+#[test]
+fn note_without_a_place_is_damage() {
+    let f = Fixture::with_folders();
+    let before = f.copy_state();
+    f.conn.execute("DELETE FROM folder_notes", []).unwrap();
+    for result in [
+        daily(&f.conn, &f.copy()).map(drop),
+        compare(&f.conn, &f.copy()).map(drop),
+        replace(&f.conn, &f.copy()),
+    ] {
+        assert!(matches!(result, Err(Error::DamagedDatabase)), "{result:?}");
+    }
+    assert_eq!(f.copy_state(), before);
+
+    let mut new = Fixture::new();
+    open_copy(&f.copy())
+        .execute("DELETE FROM folder_notes", [])
+        .unwrap();
+    for result in [
+        restorable(&f.copy()).map(drop),
+        restore(&mut new.conn, &f.copy()),
+    ] {
+        assert!(matches!(result, Err(Error::DamagedDatabase)), "{result:?}");
+    }
+}
+
+/// 버전 1과 달리, 새 버전인데 새 표가 없으면 폴더와 노트를 잃은 것이다.
 #[test]
 fn missing_new_table_is_damage() {
-    for table in ["folder_files", "notes", "folders"] {
+    for table in ["folder_files", "folder_notes", "notes", "folders"] {
         let sql = format!("PRAGMA foreign_keys = OFF; DROP TABLE {table};");
         let f = Fixture::with_folders();
         open_copy(&f.copy()).execute_batch(&sql).unwrap();
@@ -1243,7 +1388,8 @@ fn unreadable_folders_and_notes_are_not_restorable() {
         "UPDATE notes SET title = CAST(x'2fff41' AS TEXT)",
         "UPDATE notes SET body = CAST(x'2fff41' AS TEXT)",
         "PRAGMA foreign_keys = OFF; INSERT INTO folder_files VALUES (2, 99)",
-        "PRAGMA foreign_keys = OFF; UPDATE notes SET folder_id = 99",
+        "PRAGMA foreign_keys = OFF; UPDATE folder_notes SET folder_id = 99",
+        "PRAGMA foreign_keys = OFF; INSERT INTO folder_notes VALUES (2, 99)",
         "PRAGMA foreign_keys = OFF; UPDATE folders SET parent_id = 99",
     ] {
         let f = Fixture::with_folders();
@@ -1267,7 +1413,7 @@ fn stamp_covers_folders_links_and_notes() {
         "UPDATE folders SET parent_id = NULL WHERE id = 2",
         "UPDATE folders SET uid = randomblob(16) WHERE id = 2",
         "UPDATE folder_files SET folder_id = 5",
-        "UPDATE notes SET folder_id = 5",
+        "UPDATE folder_notes SET folder_id = 5",
         "UPDATE notes SET title = '바꾼 제목'",
         "UPDATE notes SET body = '바꾼 본문'",
         "UPDATE notes SET uid = randomblob(16)",

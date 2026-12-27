@@ -13,7 +13,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior, config::Db
 use crate::{Error, Result, backup};
 
 /// 이 프로그램이 다루는 스키마 버전(`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// 다른 프로그램의 DB와 구별하는 표시(`PRAGMA application_id`). 값은 "FTDY".
 const APPLICATION_ID: i64 = 0x4654_4459;
@@ -79,7 +79,20 @@ CREATE TABLE notes (
 ) STRICT;
 ";
 
-/// DB를 열고, 없으면 만든다. 이전 버전이면 같은 폴더에 사본을 남긴 다음 새 표를 더한다. 더 새로운 버전이거나 이 프로그램의 DB가 아니면
+// 노트 하나를 여러 폴더에 둘 수 있게 자리를 따로 적는다. 노트마다 자리가 하나 이상 있어야 하고,
+// 이것은 `organize`가 지킨다.
+const SCHEMA_V3: &str = "
+CREATE TABLE folder_notes (
+    folder_id INTEGER NOT NULL REFERENCES folders (id),
+    note_id   INTEGER NOT NULL REFERENCES notes (id),
+    PRIMARY KEY (folder_id, note_id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX folder_notes_by_note ON folder_notes (note_id);
+INSERT INTO folder_notes (folder_id, note_id) SELECT folder_id, id FROM notes;
+ALTER TABLE notes DROP COLUMN folder_id;
+";
+
+/// DB를 열고, 없으면 만든다. 이전 버전이면 같은 폴더에 사본을 남긴 다음 새 구조로 바꾼다. 더 새로운 버전이거나 이 프로그램의 DB가 아니면
 /// 파일을 바꾸지 않고 오류를 낸다.
 pub fn open(path: &Path) -> Result<Connection> {
     // 새 DB의 첫 쪽은 -wal보다 먼저 쓰인다. 다른 프로세스가 만드는 중인 DB를 거부하지
@@ -124,8 +137,11 @@ pub fn open(path: &Path) -> Result<Connection> {
         tx.pragma_update(None, "application_id", APPLICATION_ID)?;
     }
     // 손상되어 음수가 된 버전은 어떤 표가 있는지 알 수 없어 고치지 않는다.
-    if (0..SCHEMA_VERSION).contains(&version) {
+    if (0..2).contains(&version) {
         tx.execute_batch(SCHEMA_V2)?;
+    }
+    if (0..SCHEMA_VERSION).contains(&version) {
+        tx.execute_batch(SCHEMA_V3)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     tx.commit()?;

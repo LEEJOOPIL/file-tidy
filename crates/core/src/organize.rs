@@ -1,6 +1,9 @@
 //! 앱 안에만 있는 정리용 폴더와 노트, 폴더에 넣은 파일. 모두 프로그램의 DB에만 저장한다.
 //! 파일을 넣어도 원본은 제자리에 두고 연결만 하며, 빼거나 폴더를 지워도 원본과 그 태그,
 //! 메모는 남는다.
+//!
+//! 노트는 여러 폴더에 둘 수 있어도 하나뿐이라, 고치면 모든 폴더에서 바뀐다. 노트마다 있는 폴더가
+//! 하나 이상이고, 마지막 폴더에서 지우면 노트도 지운다.
 
 use std::{
     collections::HashMap,
@@ -35,7 +38,10 @@ pub struct FolderSize {
     pub folders: u32,
     /// 파일 연결의 수. 여러 폴더에 넣은 파일은 그만큼 센다.
     pub files: u32,
+    /// 여러 하위 폴더에 있는 노트도 하나로 센다.
     pub notes: u32,
+    /// 밖의 다른 폴더에도 있어 지워지지 않는 노트의 수. `notes`에는 들지 않는다.
+    pub notes_elsewhere: u32,
 }
 
 /// 폴더에 바로 든 것. 하위 폴더는 `folders`로 안다.
@@ -54,7 +60,6 @@ pub struct NoteTitle {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Note {
     pub id: i64,
-    pub folder_id: i64,
     pub title: String,
     pub body: String,
 }
@@ -108,28 +113,36 @@ pub fn folder_size(conn: &Connection, id: i64) -> Result<FolderSize> {
     let sql = format!(
         "{INSIDE} SELECT (SELECT count(*) - 1 FROM inside),
          (SELECT count(*) FROM folder_files WHERE folder_id IN inside),
-         (SELECT count(*) FROM notes WHERE folder_id IN inside)"
+         count(*) FILTER (WHERE NOT elsewhere), count(*) FILTER (WHERE elsewhere)
+         FROM (SELECT max(folder_id NOT IN inside) AS elsewhere FROM folder_notes
+               GROUP BY note_id HAVING max(folder_id IN inside))"
     );
     Ok(tx.query_row(&sql, [id], |r| {
         Ok(FolderSize {
             folders: r.get(0)?,
             files: r.get(1)?,
             notes: r.get(2)?,
+            notes_elsewhere: r.get(3)?,
         })
     })?)
 }
 
 /// 폴더를 모든 하위 폴더, 노트와 함께 지운다. 든 파일은 연결만 지우므로 파일 행과 태그,
-/// 메모는 남는다.
+/// 메모는 남는다. 밖의 다른 폴더에도 있는 노트는 거기에 남는다.
 pub fn remove_folder(conn: &mut Connection, id: i64) -> Result<()> {
     let tx = begin(conn, id)?;
+    let sql =
+        format!("{INSIDE} DELETE FROM folder_notes WHERE folder_id IN inside RETURNING note_id");
+    let taken_out = tx
+        .prepare(&sql)?
+        .query_map([id], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for note in taken_out {
+        remove_if_homeless(&tx, note)?;
+    }
     // 폴더를 참조하는 표를 먼저 지운다. 폴더는 한 문장으로 지워야 상위와 하위의 순서를
     // 따지지 않는다.
-    for target in [
-        "folder_files WHERE folder_id",
-        "notes WHERE folder_id",
-        "folders WHERE id",
-    ] {
+    for target in ["folder_files WHERE folder_id", "folders WHERE id"] {
         tx.execute(&format!("{INSIDE} DELETE FROM {target} IN inside"), [id])?;
     }
     tx.commit()?;
@@ -148,7 +161,10 @@ pub fn contents(conn: &Connection, folder_id: i64) -> Result<Contents> {
     )?;
     let files = stmt.query_map([folder_id], file_row)?;
     let files = files.collect::<rusqlite::Result<_>>()?;
-    let mut stmt = tx.prepare("SELECT id, title FROM notes WHERE folder_id = ?1")?;
+    let mut stmt = tx.prepare(
+        "SELECT n.id, n.title FROM folder_notes l JOIN notes n ON n.id = l.note_id
+         WHERE l.folder_id = ?1",
+    )?;
     let notes = stmt.query_map([folder_id], |r| {
         Ok(NoteTitle {
             id: r.get(0)?,
@@ -311,21 +327,66 @@ pub fn remove_file(conn: &mut Connection, folder_id: i64, file_id: i64) -> Resul
 pub fn add_note(conn: &mut Connection, folder_id: i64, title: &str) -> Result<i64> {
     let title = one_line(title).ok_or(Error::InvalidName)?;
     let tx = begin(conn, folder_id)?;
-    let sql = "INSERT INTO notes (folder_id, title) VALUES (?1, ?2)";
-    tx.execute(sql, (folder_id, title))?;
+    tx.execute("INSERT INTO notes (title) VALUES (?1)", [title])?;
     let id = tx.last_insert_rowid();
+    put_note(&tx, id, folder_id)?;
     tx.commit()?;
     Ok(id)
 }
 
+/// 노트를 `to` 폴더에도 둔다. 이미 있었으면 그대로 두고 `false`를 돌려준다.
+pub fn copy_note(conn: &mut Connection, id: i64, to: i64) -> Result<bool> {
+    let tx = begin(conn, to)?;
+    note(&tx, id)?;
+    let added = put_note(&tx, id, to)?;
+    tx.commit()?;
+    Ok(added)
+}
+
+/// 노트를 `from` 폴더에서 `to` 폴더로 옮긴다. `to`에 이미 있었으면 `from`에서만 빼고 `false`를
+/// 돌려준다. 두 폴더가 같으면 아무것도 하지 않는다.
+pub fn move_note(conn: &mut Connection, id: i64, from: i64, to: i64) -> Result<bool> {
+    let tx = begin(conn, to)?;
+    check_folder(&tx, from)?;
+    other_folders(&tx, id, from)?;
+    let added = put_note(&tx, id, to)?;
+    if from != to {
+        take_note(&tx, id, from)?;
+    }
+    tx.commit()?;
+    Ok(added)
+}
+
+/// 이미 있으면 `false`를 돌려준다.
+fn put_note(conn: &Connection, id: i64, folder_id: i64) -> Result<bool> {
+    let sql = "INSERT INTO folder_notes (folder_id, note_id) VALUES (?1, ?2)
+               ON CONFLICT DO NOTHING";
+    Ok(conn.execute(sql, [folder_id, id])? > 0)
+}
+
+fn take_note(conn: &Connection, id: i64, folder_id: i64) -> Result<()> {
+    let sql = "DELETE FROM folder_notes WHERE folder_id = ?1 AND note_id = ?2";
+    match conn.execute(sql, [folder_id, id])? {
+        0 => Err(Error::NoteNotFound(id)),
+        _ => Ok(()),
+    }
+}
+
+/// 폴더에 있는 노트가 그 밖에 몇 개의 폴더에 더 있는지.
+pub fn other_folders(conn: &Connection, id: i64, folder_id: i64) -> Result<u32> {
+    let sql = "SELECT count(*) - 1 FROM folder_notes
+               WHERE note_id = ?1 HAVING max(folder_id = ?2)";
+    let others = conn.query_row(sql, [id, folder_id], |r| r.get(0));
+    others.optional()?.ok_or(Error::NoteNotFound(id))
+}
+
 pub fn note(conn: &Connection, id: i64) -> Result<Note> {
-    let sql = "SELECT id, folder_id, title, body FROM notes WHERE id = ?1";
+    let sql = "SELECT id, title, body FROM notes WHERE id = ?1";
     let note = conn.query_row(sql, [id], |r| {
         Ok(Note {
             id: r.get(0)?,
-            folder_id: r.get(1)?,
-            title: r.get(2)?,
-            body: r.get(3)?,
+            title: r.get(1)?,
+            body: r.get(2)?,
         })
     });
     note.optional()?.ok_or(Error::NoteNotFound(id))
@@ -344,11 +405,21 @@ pub fn set_note(conn: &Connection, id: i64, old: (&str, &str), new: (&str, &str)
     Ok(())
 }
 
-pub fn remove_note(conn: &Connection, id: i64) -> Result<()> {
-    match conn.execute("DELETE FROM notes WHERE id = ?1", [id])? {
-        0 => Err(Error::NoteNotFound(id)),
-        _ => Ok(()),
-    }
+/// 폴더에서 노트를 지운다. 다른 폴더에도 있으면 거기에는 남기고 `false`를 돌려준다. 없으면 노트의
+/// 내용까지 지우고 `true`를 돌려준다.
+pub fn remove_note(conn: &mut Connection, id: i64, folder_id: i64) -> Result<bool> {
+    let tx = begin(conn, folder_id)?;
+    take_note(&tx, id, folder_id)?;
+    let deleted = remove_if_homeless(&tx, id)?;
+    tx.commit()?;
+    Ok(deleted)
+}
+
+/// 어느 폴더에도 없는 노트면 지우고 `true`를 돌려준다.
+fn remove_if_homeless(conn: &Connection, id: i64) -> Result<bool> {
+    let sql = "DELETE FROM notes WHERE id = ?1
+               AND NOT EXISTS (SELECT 1 FROM folder_notes WHERE note_id = ?1)";
+    Ok(conn.execute(sql, [id])? > 0)
 }
 
 /// `annotate`와 같은 이유로 폴더를 확인하기 전에 쓰기 잠금부터 잡는다.

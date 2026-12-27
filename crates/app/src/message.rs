@@ -64,7 +64,17 @@ pub const NAME_TOO_LONG: &str = "이름과 제목은 100자까지 쓸 수 있습
 pub const RENAMED: &str = "이름을 바꿨습니다.";
 pub const FOLDER_DELETED: &str = "폴더를 지웠습니다. 원본 파일은 그대로입니다.";
 pub const NOTE_DELETED: &str = "노트를 지웠습니다.";
-pub const UNLINKED: &str = "폴더에서 뺐습니다. 원본 파일과 그 파일에 단 태그, 메모는 그대로입니다.";
+/// 다른 폴더에 남은 노트. 지웠다고만 하면 내용까지 없어진 것으로 보인다.
+pub const NOTE_TAKEN_OUT: &str =
+    "이 폴더에서만 노트를 지웠습니다. 다른 폴더에 있는 같은 노트는 그대로입니다.";
+// 아래 넷은 노트를 넣은 폴더의 이름 뒤에 보인다.
+pub const NOTE_COPIED: &str =
+    "노트를 복사했습니다. 같은 노트라서 어느 폴더에서 고쳐도 함께 바뀝니다.";
+pub const NOTE_MOVED: &str = "노트를 옮겼습니다.";
+pub const NOTE_ALREADY: &str = "이미 이 폴더에 있는 노트라서 그대로 두었습니다.";
+pub const NOTE_MERGED: &str = "이미 이 폴더에 있는 노트라서 원래 폴더에서만 없앴습니다.";
+pub const UNLINKED: &str =
+    "이 폴더에서 삭제했습니다. 원본 파일과 그 파일에 단 태그, 메모는 그대로입니다.";
 /// 한 번 쓴 번호나 옛 번호로 넣으려고 했을 때.
 pub const DROP_GONE: &str = "아무것도 넣지 않았습니다. 파일을 다시 끌어다 놓아 주세요.";
 const ONLY_FILES: &str =
@@ -721,13 +731,41 @@ pub fn delete_folder_detail(size: FolderSize) -> Vec<String> {
     .filter(|(_, count)| *count > 0)
     .map(|(name, count)| format!("{name} {}개", number(count.into())))
     .collect();
+    let mut lines = Vec::new();
+    if !parts.is_empty() {
+        lines.push(format!(
+            "이 폴더에 든 {}도 함께 지워집니다.",
+            parts.join(", ")
+        ));
+    }
+    if size.notes_elsewhere > 0 {
+        lines.push(format!(
+            "이 폴더에 든 노트 {}개는 다른 폴더에도 있어서 그 폴더에 그대로 남습니다.",
+            number(size.notes_elsewhere.into())
+        ));
+    }
+    if lines.is_empty() {
+        lines.push("이 폴더는 비어 있습니다.".into());
+    }
+    lines.push("원본 파일은 지워지지 않고, 그 파일에 단 태그와 메모도 남습니다.".into());
+    lines.push("지운 폴더와 노트는 여기서 되돌릴 수 없습니다.".into());
+    lines
+}
+
+/// 폴더에서 노트를 지우기 전에 알리는 말. `others`는 이 노트가 있는 다른 폴더의 수다.
+pub fn delete_note_detail(others: u32) -> Vec<String> {
+    if others == 0 {
+        return vec![
+            "노트의 제목과 본문이 지워집니다. 지운 노트는 여기서 되돌릴 수 없습니다.".into(),
+            "아직 저장하지 않은 글도 사라집니다.".into(),
+        ];
+    }
     vec![
-        match parts.is_empty() {
-            true => "이 폴더는 비어 있습니다.".into(),
-            false => format!("이 폴더에 든 {}도 함께 지워집니다.", parts.join(", ")),
-        },
-        "원본 파일은 지워지지 않고, 그 파일에 단 태그와 메모도 남습니다.".into(),
-        "지운 폴더와 노트는 여기서 되돌릴 수 없습니다.".into(),
+        format!(
+            "이 폴더에서만 없어집니다. 다른 폴더 {}곳에 있는 같은 노트는 그대로 남습니다.",
+            number(others.into())
+        ),
+        "아직 저장하지 않은 글은 사라집니다.".into(),
     ]
 }
 
@@ -1418,6 +1456,7 @@ mod tests {
                 folders,
                 files,
                 notes,
+                notes_elsewhere: 0,
             })
         };
         assert_eq!(
@@ -1439,6 +1478,46 @@ mod tests {
         let changed = edit_failed(&Error::NoteChanged).text;
         assert!(changed.contains("덮어쓰지 않았습니다"), "{changed}");
         assert!(changed.contains("복사"), "{changed}");
+    }
+
+    /// 다른 폴더에도 있는 노트는 지워진다고 하지 않는다.
+    #[test]
+    fn notes_that_stay_elsewhere_are_told_apart() {
+        let detail = |notes, notes_elsewhere| {
+            delete_folder_detail(FolderSize {
+                folders: 0,
+                files: 0,
+                notes,
+                notes_elsewhere,
+            })
+        };
+        let stays = "이 폴더에 든 노트 1,234개는 다른 폴더에도 있어서 그 폴더에 그대로 남습니다.";
+        assert_eq!(detail(0, 1_234)[0], stays);
+        let both = detail(2, 1_234);
+        assert_eq!(both[0], "이 폴더에 든 노트 2개도 함께 지워집니다.");
+        assert_eq!(both[1], stays);
+        for lines in [detail(0, 1), detail(2, 1)] {
+            assert!(!lines.concat().contains("비어"), "{lines:?}");
+        }
+
+        let (last, shared) = (delete_note_detail(0), delete_note_detail(2));
+        assert!(last[0].contains("제목과 본문이 지워집니다"), "{last:?}");
+        assert!(last[0].contains("되돌릴 수 없습니다"), "{last:?}");
+        assert!(shared[0].contains("이 폴더에서만"), "{shared:?}");
+        assert!(shared[0].contains("다른 폴더 2곳"), "{shared:?}");
+        assert!(!shared.concat().contains("지워집니다"), "{shared:?}");
+        for lines in [last, shared] {
+            assert!(lines[1].contains("저장하지 않은 글"), "{lines:?}");
+        }
+        assert!(NOTE_TAKEN_OUT.contains("다른 폴더에 있는 같은 노트는 그대로"));
+    }
+
+    /// 단추 이름이 [삭제]여도 원본을 지웠다고 오해하지 않게 한다.
+    #[test]
+    fn taking_a_file_out_says_the_original_stays() {
+        assert!(UNLINKED.contains("이 폴더에서 삭제"), "{UNLINKED}");
+        assert!(UNLINKED.contains("원본 파일"), "{UNLINKED}");
+        assert!(UNLINKED.ends_with("그대로입니다."), "{UNLINKED}");
     }
 
     /// 새로 넣은 수만 말하고, 넣지 못했으면 아무것도 넣지 않았다고 한다.

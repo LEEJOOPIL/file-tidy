@@ -573,7 +573,7 @@ impl AppState {
         Ok(message::linked(added as usize, paths.len()))
     }
 
-    /// 정리용 폴더에서 파일을 뺀다. 연결만 지운다.
+    /// 화면의 [삭제]. 정리용 폴더에서 파일을 뺀다. 연결만 지운다.
     pub fn unlink_file(&self, folder: i64, id: i64, epoch: u64) -> Result<&'static str, String> {
         self.edit(epoch, |conn| organize::remove_file(conn, folder, id))?;
         Ok(message::UNLINKED)
@@ -626,9 +626,44 @@ impl AppState {
         })
     }
 
-    pub fn delete_note(&self, id: i64, epoch: u64) -> Result<&'static str, String> {
-        self.edit(epoch, |conn| organize::remove_note(conn, id))?;
-        Ok(message::NOTE_DELETED)
+    /// 노트를 `folder`에도 둔다. 노트는 하나라서 어느 폴더에서 고쳐도 함께 바뀐다.
+    pub fn copy_note(&self, id: i64, folder: i64, epoch: u64) -> Result<&'static str, String> {
+        let added = self.edit(epoch, |conn| organize::copy_note(conn, id, folder))?;
+        Ok(match added {
+            true => message::NOTE_COPIED,
+            false => message::NOTE_ALREADY,
+        })
+    }
+
+    /// 노트를 `from`에서 `folder`로 옮긴다.
+    pub fn move_note(
+        &self,
+        id: i64,
+        from: i64,
+        folder: i64,
+        epoch: u64,
+    ) -> Result<&'static str, String> {
+        let added = self.edit(epoch, |conn| organize::move_note(conn, id, from, folder))?;
+        Ok(match added {
+            true => message::NOTE_MOVED,
+            false if from == folder => message::NOTE_ALREADY,
+            false => message::NOTE_MERGED,
+        })
+    }
+
+    /// `folder`에서 노트를 지우면 없어지는 것과 남는 것을 알리는 말. 지우지는 않는다.
+    pub fn note_places(&self, id: i64, folder: i64, epoch: u64) -> Result<Vec<String>, String> {
+        let others = self.read_tidy(epoch, |conn| organize::other_folders(conn, id, folder))?;
+        Ok(message::delete_note_detail(others))
+    }
+
+    /// `folder`에서 노트를 지운다. 다른 폴더에도 있으면 거기에는 남는다.
+    pub fn delete_note(&self, id: i64, folder: i64, epoch: u64) -> Result<&'static str, String> {
+        let deleted = self.edit(epoch, |conn| organize::remove_note(conn, id, folder))?;
+        Ok(match deleted {
+            true => message::NOTE_DELETED,
+            false => message::NOTE_TAKEN_OUT,
+        })
     }
 
     /// 정리용 폴더나 노트를 번호로 읽는다. 번호를 받은 뒤에 백업을 되살렸으면 읽지 않는다.
@@ -3786,10 +3821,81 @@ mod tests {
         );
         assert_eq!(contents(&state, inner).notes, []);
 
-        assert_eq!(state.delete_note(id, 0), Ok(message::NOTE_DELETED));
+        assert_eq!(state.delete_note(id, top, 0), Ok(message::NOTE_DELETED));
         assert_eq!(contents(&state, top).notes, []);
         let gone = Err(message::tidy_failed(&Error::NoteNotFound(id)).text);
         assert_eq!(state.read_note(id, 0), gone);
+    }
+
+    /// 폴더에 든 노트의 제목.
+    fn titles(state: &AppState, folder: i64) -> Vec<String> {
+        let notes = contents(state, folder).notes;
+        notes.into_iter().map(|note| note.title).collect()
+    }
+
+    /// 한 폴더에서 고친 노트는 복사해 둔 다른 폴더에서도 바뀌어 있고, 한 폴더에서 지워도 다른
+    /// 폴더에 남는다. 알리는 말은 실제로 한 일과 같다.
+    #[test]
+    fn copied_note_changes_everywhere_and_is_deleted_at_the_last_place() {
+        let data = Data::new();
+        let state = data.start();
+        let a = state.create_tidy_folder(None, 0, "A").unwrap();
+        let b = state.create_tidy_folder(None, 0, "B").unwrap();
+        let id = state.create_note(a, 0, "메모").unwrap();
+        let last = message::delete_note_detail(0);
+        assert_eq!(state.note_places(id, a, 0), Ok(last.clone()));
+
+        assert_eq!(state.copy_note(id, b, 0), Ok(message::NOTE_COPIED));
+        assert_eq!(state.copy_note(id, b, 0), Ok(message::NOTE_ALREADY));
+        let written = note("새 제목", "본문");
+        state.save_note(id, 0, &note("메모", ""), &written).unwrap();
+        assert_eq!(titles(&state, a), ["새 제목"]);
+        assert_eq!(contents(&state, a).notes, contents(&state, b).notes);
+
+        let shared = message::delete_note_detail(1);
+        assert_eq!(state.note_places(id, a, 0), Ok(shared));
+        assert_eq!(state.delete_note(id, a, 0), Ok(message::NOTE_TAKEN_OUT));
+        assert_eq!(titles(&state, a), [""; 0]);
+        assert_eq!(state.read_note(id, 0), Ok(written));
+        assert_eq!(state.note_places(id, b, 0), Ok(last));
+        // 이제 A에는 없다.
+        let gone = message::tidy_failed(&Error::NoteNotFound(id)).text;
+        assert_eq!(state.note_places(id, a, 0), Err(gone.clone()));
+        assert_eq!(state.delete_note(id, a, 0), Err(gone.clone()));
+        assert_eq!(state.delete_note(id, b, 0), Ok(message::NOTE_DELETED));
+        assert_eq!(state.read_note(id, 0).err(), Some(gone));
+    }
+
+    #[test]
+    fn moved_note_is_told_as_it_was() {
+        let data = Data::new();
+        let state = data.start();
+        let a = state.create_tidy_folder(None, 0, "A").unwrap();
+        let b = state.create_tidy_folder(None, 0, "B").unwrap();
+        let id = state.create_note(a, 0, "메모").unwrap();
+        assert_eq!(state.move_note(id, a, a, 0), Ok(message::NOTE_ALREADY));
+        assert_eq!(titles(&state, a), ["메모"]);
+        assert_eq!(state.move_note(id, a, b, 0), Ok(message::NOTE_MOVED));
+        assert_eq!((titles(&state, a).len(), titles(&state, b).len()), (0, 1));
+        // 옮길 폴더에 이미 있으면 원래 폴더에서만 빠진다.
+        state.copy_note(id, a, 0).unwrap();
+        assert_eq!(state.move_note(id, a, b, 0), Ok(message::NOTE_MERGED));
+        assert_eq!((titles(&state, a).len(), titles(&state, b).len()), (0, 1));
+        let gone = message::edit_failed(&Error::NoteNotFound(id)).text;
+        assert_eq!(state.move_note(id, a, b, 0), Err(gone));
+
+        // 폴더를 지울 때 밖에도 있는 노트는 남는다고 알린다.
+        state.copy_note(id, a, 0).unwrap();
+        let size = organize::FolderSize {
+            folders: 0,
+            files: 0,
+            notes: 0,
+            notes_elsewhere: 1,
+        };
+        let detail = message::delete_folder_detail(size);
+        assert_eq!(state.tidy_folder_size(b, 0), Ok(detail));
+        state.delete_tidy_folder(b, 0).unwrap();
+        assert_eq!(titles(&state, a), ["메모"]);
     }
 
     /// 지우기 전에 함께 지워지는 수를 알리고, 지워도 원본 파일과 태그, 메모는 남는다.
@@ -3813,6 +3919,7 @@ mod tests {
             folders: 1,
             files: 3,
             notes: 1,
+            notes_elsewhere: 0,
         };
         let detail = message::delete_folder_detail(size);
         assert_eq!(state.tidy_folder_size(top, 0), Ok(detail));
@@ -3998,6 +4105,7 @@ mod tests {
         let files = data.files("문서", &["a.txt", "b.txt"]);
         let other = files.join("b.txt");
         let folder = state.create_tidy_folder(None, 0, "A").unwrap();
+        let empty = state.create_tidy_folder(None, 0, "빈 폴더").unwrap();
         let id = state.create_note(folder, 0, "메모").unwrap();
         link(&data, folder, &files.join("a.txt"));
         let old = note("메모", "");
@@ -4012,11 +4120,13 @@ mod tests {
                 state
                     .link_dropped(drop_files(&state, slice::from_ref(&other)), folder, epoch)
                     .map(drop),
-                state.delete_note(id, epoch).map(drop),
+                state.copy_note(id, empty, epoch).map(drop),
+                state.move_note(id, folder, empty, epoch).map(drop),
+                state.delete_note(id, folder, epoch).map(drop),
                 state.delete_tidy_folder(folder, epoch).map(drop),
             ]
         };
-        let refused = |reason: &str| [(); 9].map(|()| Err(reason.to_string()));
+        let refused = |reason: &str| [(); 11].map(|()| Err(reason.to_string()));
 
         let kept = Outcome::Kept { lost: 3, total: 4 };
         let made = lock(&state.inner).backup.replace(Ok(kept));
@@ -4030,13 +4140,15 @@ mod tests {
         let look = |_: &Path| -> io::Result<bool> { panic!("옛 번호의 파일을 보았다") };
         for read in [
             state.read_note(id, 0).map(drop),
+            state.note_places(id, folder, 0).map(drop),
             state.tidy_folder_size(folder, 0).map(drop),
             state.tidy_contents(folder, 0, look).map(drop),
         ] {
             assert_eq!(read, Err(message::LIST_CHANGED.to_string()));
         }
         assert_eq!(state.tidy_folders().unwrap().epoch, 1);
-        assert_eq!(folder_names(&state), ["A"]);
+        assert_eq!(folder_names(&state), ["A", "빈 폴더"]);
+        assert_eq!(contents(&state, empty).notes, []);
         let now = contents(&state, folder);
         assert_eq!((now.notes.len(), now.files.len()), (1, 1));
         assert!(state.read_note(id, 1) == Ok(old));

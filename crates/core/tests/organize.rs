@@ -8,8 +8,9 @@ use file_tidy_core::{
     annotate::{add_tag, all_tags, memo, set_memo, tags},
     db,
     organize::{
-        Contents, FolderSize, Note, add_files, add_folder, add_note, contents, folder_size,
-        folders, note, remove_file, remove_folder, remove_note, rename_folder, set_note,
+        Contents, FolderSize, Note, add_files, add_folder, add_note, contents, copy_note,
+        folder_size, folders, move_note, note, other_folders, remove_file, remove_folder,
+        remove_note, rename_folder, set_note,
     },
     platform::FileIds,
     roots, scan,
@@ -101,6 +102,11 @@ impl Fixture {
         contents(&self.conn, folder).unwrap()
     }
 
+    /// 폴더에 든 노트의 번호.
+    fn notes(&self, folder: i64) -> Vec<i64> {
+        self.contents(folder).notes.iter().map(|n| n.id).collect()
+    }
+
     /// 폴더에 든 파일 하나의 번호.
     fn only_file(&self, folder: i64) -> i64 {
         let files = self.contents(folder).files;
@@ -133,6 +139,7 @@ impl Fixture {
             "folders",
             "folder_files",
             "notes",
+            "folder_notes",
         ];
         let mut rows = Vec::new();
         for table in tables {
@@ -246,6 +253,10 @@ fn unknown_folders_and_notes_are_errors() {
             add_files(&mut fx.conn, unknown, std::slice::from_ref(&path)),
             remove_file(&mut fx.conn, unknown, 1),
             add_note(&mut fx.conn, unknown, "제목").map(drop),
+            copy_note(&mut fx.conn, id, unknown).map(drop),
+            move_note(&mut fx.conn, id, folder, unknown).map(drop),
+            move_note(&mut fx.conn, id, unknown, folder).map(drop),
+            remove_note(&mut fx.conn, id, unknown).map(drop),
         ] {
             assert!(
                 matches!(result, Err(Error::FolderNotFound(id)) if id == unknown),
@@ -257,7 +268,10 @@ fn unknown_folders_and_notes_are_errors() {
         for result in [
             note(&fx.conn, unknown).map(drop),
             set_note(&fx.conn, unknown, ("노트", ""), ("노트", "")),
-            remove_note(&fx.conn, unknown),
+            copy_note(&mut fx.conn, unknown, folder).map(drop),
+            move_note(&mut fx.conn, unknown, folder, folder).map(drop),
+            other_folders(&fx.conn, unknown, folder).map(drop),
+            remove_note(&mut fx.conn, unknown, folder).map(drop),
         ] {
             assert!(
                 matches!(result, Err(Error::NoteNotFound(id)) if id == unknown),
@@ -297,7 +311,9 @@ fn removing_a_folder_removes_what_is_inside_but_no_files() {
             folders,
             files,
             notes,
+            notes_elsewhere,
         } = folder_size(&fx.conn, id).unwrap();
+        assert_eq!(notes_elsewhere, 0);
         (folders, files, notes)
     };
     assert_eq!(size(&fx, top), (2, 4, 2));
@@ -330,7 +346,7 @@ fn failed_removal_of_a_folder_changes_nothing() {
     let mut fx = Fixture::new();
     let (top, _) = tree(&mut fx);
     let before = fx.dump();
-    for table in ["folder_files", "notes", "folders"] {
+    for table in ["folder_files", "folder_notes", "notes", "folders"] {
         fx.conn
             .execute_batch(&format!(
                 "CREATE TEMP TRIGGER stop BEFORE DELETE ON main.{table}
@@ -743,7 +759,6 @@ fn note_is_saved_only_over_what_was_read() {
     let id = fx.note(folder, " 제목 ");
     let saved = |title: &str, body: &str| Note {
         id,
-        folder_id: folder,
         title: title.into(),
         body: body.into(),
     };
@@ -765,28 +780,156 @@ fn note_is_saved_only_over_what_was_read() {
     assert_eq!(note(&fx.conn, id).unwrap(), saved("새 제목", ""));
 
     let other = fx.note(folder, "다른 노트");
-    remove_note(&fx.conn, id).unwrap();
+    assert!(remove_note(&mut fx.conn, id, folder).unwrap());
     assert!(matches!(note(&fx.conn, id), Err(Error::NoteNotFound(_))));
-    let left: Vec<_> = fx.contents(folder).notes.iter().map(|n| n.id).collect();
-    assert_eq!(left, [other]);
+    assert_eq!(fx.notes(folder), [other]);
+}
+
+/// 복사해도 노트는 하나라서, 어디에서 고쳐도 모든 폴더에서 바뀐다.
+#[test]
+fn copied_note_is_one_note_in_two_folders() {
+    let mut fx = Fixture::new();
+    let (a, b) = (fx.folder(None, "가"), fx.folder(None, "나"));
+    let id = fx.note(a, "제목");
+    assert_eq!(other_folders(&fx.conn, id, a).unwrap(), 0);
+    assert!(copy_note(&mut fx.conn, id, b).unwrap());
+    let before = fx.dump();
+    // 이미 있으면 그대로 둔다.
+    for folder in [a, b] {
+        assert!(!copy_note(&mut fx.conn, id, folder).unwrap());
+    }
+    assert_eq!(fx.dump(), before);
+    assert_eq!((fx.count("notes"), fx.count("folder_notes")), (1, 2));
+
+    set_note(&fx.conn, id, ("제목", ""), ("새 제목", "본문")).unwrap();
+    assert_eq!(fx.contents(a).notes, fx.contents(b).notes);
+    assert_eq!(fx.contents(b).notes[0].title, "새 제목");
+    for folder in [a, b] {
+        assert_eq!(other_folders(&fx.conn, id, folder).unwrap(), 1);
+    }
+}
+
+#[test]
+fn moved_note_leaves_only_the_folder_it_was_taken_from() {
+    let mut fx = Fixture::new();
+    let [a, b, c] = ["가", "나", "다"].map(|name| fx.folder(None, name));
+    let id = fx.note(a, "제목");
+    set_note(&fx.conn, id, ("제목", ""), ("제목", "본문")).unwrap();
+    let before = note(&fx.conn, id).unwrap();
+    assert!(move_note(&mut fx.conn, id, a, b).unwrap());
+    assert_eq!((fx.notes(a), fx.notes(b)), (vec![], vec![id]));
+    assert_eq!(note(&fx.conn, id).unwrap(), before);
+
+    // 같은 폴더로 옮기거나, 없는 자리에서 옮기면 아무것도 바뀌지 않는다.
+    let rows = fx.dump();
+    assert!(!move_note(&mut fx.conn, id, b, b).unwrap());
+    for (from, to) in [(a, c), (a, a), (a, b)] {
+        let result = move_note(&mut fx.conn, id, from, to);
+        assert!(
+            matches!(result, Err(Error::NoteNotFound(_))),
+            "{from} {to}: {result:?}"
+        );
+    }
+    assert_eq!(fx.dump(), rows);
+
+    // 옮길 폴더에 이미 있으면 원래 폴더에서만 빠진다.
+    copy_note(&mut fx.conn, id, c).unwrap();
+    assert!(!move_note(&mut fx.conn, id, b, c).unwrap());
+    assert_eq!((fx.notes(b), fx.notes(c)), (vec![], vec![id]));
+    assert_eq!(note(&fx.conn, id).unwrap(), before);
+}
+
+/// 새 자리를 만들다 실패하면 원래 자리에 그대로 있다.
+#[test]
+fn failed_move_or_copy_changes_nothing() {
+    let mut fx = Fixture::new();
+    let (a, b) = (fx.folder(None, "가"), fx.folder(None, "나"));
+    let id = fx.note(a, "제목");
+    let before = fx.dump();
+    for event in ["INSERT", "DELETE"] {
+        fx.conn
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER stop AFTER {event} ON main.folder_notes
+                 BEGIN SELECT RAISE(ABORT, 'stop'); END;"
+            ))
+            .unwrap();
+        assert!(move_note(&mut fx.conn, id, a, b).is_err(), "{event}");
+        if event == "INSERT" {
+            assert!(copy_note(&mut fx.conn, id, b).is_err());
+            assert!(add_note(&mut fx.conn, b, "새 노트").is_err());
+        }
+        assert_eq!(fx.dump(), before, "{event}");
+        fx.conn.execute_batch("DROP TRIGGER stop").unwrap();
+    }
+}
+
+#[test]
+fn note_is_deleted_only_at_its_last_place() {
+    let mut fx = Fixture::new();
+    let (a, b) = (fx.folder(None, "가"), fx.folder(None, "나"));
+    let id = fx.note(a, "제목");
+    copy_note(&mut fx.conn, id, b).unwrap();
+    assert!(!remove_note(&mut fx.conn, id, a).unwrap());
+    assert_eq!((fx.notes(a), fx.notes(b)), (vec![], vec![id]));
+    // 이미 없는 자리에서 또 지워도 다른 자리는 그대로다.
+    let result = remove_note(&mut fx.conn, id, a);
+    assert!(matches!(result, Err(Error::NoteNotFound(_))), "{result:?}");
+    let result = other_folders(&fx.conn, id, a);
+    assert!(matches!(result, Err(Error::NoteNotFound(_))), "{result:?}");
+    assert_eq!(fx.notes(b), [id]);
+    assert!(remove_note(&mut fx.conn, id, b).unwrap());
+    assert_eq!((fx.count("notes"), fx.count("folder_notes")), (0, 0));
+}
+
+/// 지우는 폴더 밖에도 있는 노트는 남는다. 안쪽의 여러 폴더에만 있는 노트는 하나로 센다.
+#[test]
+fn removing_a_folder_keeps_notes_that_are_also_elsewhere() {
+    let mut fx = Fixture::new();
+    let top = fx.folder(None, "위");
+    let inner = fx.folder(Some(top), "안");
+    let other = fx.folder(None, "옆");
+    let [twice, shared, single] = ["가", "나", "다"].map(|title| fx.note(top, title));
+    for (id, to) in [(twice, inner), (shared, inner), (shared, other)] {
+        copy_note(&mut fx.conn, id, to).unwrap();
+    }
+    let size = |fx: &Fixture, id| {
+        let size = folder_size(&fx.conn, id).unwrap();
+        (size.notes, size.notes_elsewhere)
+    };
+    assert_eq!(size(&fx, top), (2, 1));
+    // 상위 폴더도 지우는 폴더의 밖이다.
+    assert_eq!(size(&fx, inner), (0, 2));
+    assert_eq!(size(&fx, other), (0, 1));
+
+    remove_folder(&mut fx.conn, inner).unwrap();
+    assert_eq!(fx.notes(top), [twice, shared, single]);
+    remove_folder(&mut fx.conn, top).unwrap();
+    assert_eq!(fx.notes(other), [shared]);
+    assert_eq!((fx.count("notes"), fx.count("folder_notes")), (1, 1));
+    assert_eq!(size(&fx, other), (1, 0));
 }
 
 /// 다른 연결이 저장하는 중이면 실패하지 않고 기다렸다가 저장한다.
 #[test]
 fn writes_wait_for_another_connection() {
     type Write = fn(&mut Connection, i64, &Path) -> file_tidy_core::Result<()>;
-    let writes: [(&str, Write); 5] = [
+    let writes: [(&str, Write); 8] = [
         ("add_folder", |c, id, _| {
             add_folder(c, Some(id), "안").map(drop)
         }),
         ("add_files", |c, id, p| add_files(c, id, &[p.to_path_buf()])),
         ("remove_file", |c, id, _| remove_file(c, id, 1)),
         ("add_note", |c, id, _| add_note(c, id, "노트").map(drop)),
+        // 폴더에는 1번 노트가 있다.
+        ("copy_note", |c, id, _| copy_note(c, 1, id).map(drop)),
+        ("move_note", |c, id, _| move_note(c, 1, id, id).map(drop)),
+        ("remove_note", |c, id, _| remove_note(c, 1, id).map(drop)),
         ("remove_folder", |c, id, _| remove_folder(c, id)),
     ];
     for (name, write) in writes {
         let mut fx = Fixture::new();
         let folder = fx.folder(None, "폴더");
+        assert_eq!(fx.note(folder, "노트"), 1);
         let path = fx.put("a.txt");
         let mut other = Some(fx.connect());
         let sql = "BEGIN IMMEDIATE; INSERT INTO tags (name, name_key) VALUES ('x', 'x');";
