@@ -1,12 +1,13 @@
 //! 앱 안에만 있는 정리용 폴더와 노트, 폴더에 넣은 파일. 모두 프로그램의 DB에만 저장한다.
 //! 파일을 넣어도 원본은 제자리에 두고 연결만 하며, 빼거나 폴더를 지워도 원본과 그 태그,
-//! 메모는 남는다.
+//! 메모는 남는다. 파일을 여러 폴더에 두거나 다른 폴더로 옮길 때도 연결만 바꾸므로, 태그와
+//! 메모는 어느 폴더에서 보아도 같다.
 //!
 //! 노트는 여러 폴더에 둘 수 있어도 하나뿐이라, 고치면 모든 폴더에서 바뀐다. 노트마다 있는 폴더가
 //! 하나 이상이고, 마지막 폴더에서 지우면 노트도 지운다.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsStr,
     path::{Component, Path, PathBuf},
 };
@@ -18,7 +19,7 @@ use crate::{
     annotate::one_line,
     platform::{find_entry, is_online_only},
     roots,
-    search::{FileRow, file_row},
+    search::{FileRow, file, file_row},
     text::search_key,
     walk::FileEntry,
 };
@@ -62,6 +63,56 @@ pub struct Note {
     pub id: i64,
     pub title: String,
     pub body: String,
+}
+
+/// 복사하거나 옮길 항목 하나. 값은 번호다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Item {
+    Folder(i64),
+    Note(i64),
+    File(i64),
+}
+
+impl Item {
+    fn not_found(self) -> Error {
+        match self {
+            Item::Folder(id) => Error::FolderNotFound(id),
+            Item::Note(id) => Error::NoteNotFound(id),
+            Item::File(id) => Error::FileNotFound(id),
+        }
+    }
+}
+
+/// 항목의 종류마다 센 수.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub folders: usize,
+    pub notes: usize,
+    pub files: usize,
+}
+
+/// 복사하거나 옮긴 결과. 같은 항목을 여러 번 받았어도 한 번만 센다.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Placed {
+    /// 새로 들어간 것.
+    pub added: Counts,
+    /// 이미 그곳에 있던 것.
+    pub already: Counts,
+}
+
+impl Placed {
+    fn count(&mut self, item: Item, added: bool) {
+        let counts = if added {
+            &mut self.added
+        } else {
+            &mut self.already
+        };
+        *match item {
+            Item::Folder(_) => &mut counts.folders,
+            Item::Note(_) => &mut counts.notes,
+            Item::File(_) => &mut counts.files,
+        } += 1;
+    }
 }
 
 /// `?1` 폴더와 모든 하위 폴더의 번호를 `inside`로 쓰게 한다.
@@ -315,10 +366,7 @@ fn hidden_root(conn: &Connection) -> Result<i64> {
 /// 폴더에서 파일을 뺀다. 연결만 지운다. 들어 있지 않으면 그대로 둔다.
 pub fn remove_file(conn: &mut Connection, folder_id: i64, file_id: i64) -> Result<()> {
     let tx = begin(conn, folder_id)?;
-    tx.execute(
-        "DELETE FROM folder_files WHERE folder_id = ?1 AND file_id = ?2",
-        [folder_id, file_id],
-    )?;
+    take(&tx, Item::File(file_id), folder_id)?;
     tx.commit()?;
     Ok(())
 }
@@ -329,47 +377,167 @@ pub fn add_note(conn: &mut Connection, folder_id: i64, title: &str) -> Result<i6
     let tx = begin(conn, folder_id)?;
     tx.execute("INSERT INTO notes (title) VALUES (?1)", [title])?;
     let id = tx.last_insert_rowid();
-    put_note(&tx, id, folder_id)?;
+    put(&tx, Item::Note(id), folder_id)?;
     tx.commit()?;
     Ok(id)
 }
 
-/// 노트를 `to` 폴더에도 둔다. 이미 있었으면 그대로 두고 `false`를 돌려준다.
-pub fn copy_note(conn: &mut Connection, id: i64, to: i64) -> Result<bool> {
+/// 노트와 파일을 `to` 폴더에도 둔다. 지금 어느 폴더에 있는지는 묻지 않는다. 폴더는 복사할 수
+/// 없다. 하나라도 할 수 없으면 아무것도 바꾸지 않는다.
+pub fn copy_items(conn: &mut Connection, items: &[Item], to: i64) -> Result<Placed> {
     let tx = begin(conn, to)?;
-    note(&tx, id)?;
-    let added = put_note(&tx, id, to)?;
-    tx.commit()?;
-    Ok(added)
-}
-
-/// 노트를 `from` 폴더에서 `to` 폴더로 옮긴다. `to`에 이미 있었으면 `from`에서만 빼고 `false`를
-/// 돌려준다. 두 폴더가 같으면 아무것도 하지 않는다.
-pub fn move_note(conn: &mut Connection, id: i64, from: i64, to: i64) -> Result<bool> {
-    let tx = begin(conn, to)?;
-    check_folder(&tx, from)?;
-    other_folders(&tx, id, from)?;
-    let added = put_note(&tx, id, to)?;
-    if from != to {
-        take_note(&tx, id, from)?;
+    let mut placed = Placed::default();
+    for item in distinct(items) {
+        match item {
+            Item::Folder(_) => return Err(Error::CannotCopyFolder),
+            Item::Note(id) => check_note(&tx, id)?,
+            Item::File(id) => drop(file(&tx, id)?),
+        }
+        placed.count(item, put(&tx, item, to)?);
     }
     tx.commit()?;
-    Ok(added)
+    Ok(placed)
 }
 
-/// 이미 있으면 `false`를 돌려준다.
-fn put_note(conn: &Connection, id: i64, folder_id: i64) -> Result<bool> {
-    let sql = "INSERT INTO folder_notes (folder_id, note_id) VALUES (?1, ?2)
-               ON CONFLICT DO NOTHING";
-    Ok(conn.execute(sql, [folder_id, id])? > 0)
-}
-
-fn take_note(conn: &Connection, id: i64, folder_id: i64) -> Result<()> {
-    let sql = "DELETE FROM folder_notes WHERE folder_id = ?1 AND note_id = ?2";
-    match conn.execute(sql, [folder_id, id])? {
-        0 => Err(Error::NoteNotFound(id)),
-        _ => Ok(()),
+/// 항목들을 `from`에서 `to`로 옮긴다. `None`은 맨 위이고 폴더만 둘 수 있다. `to`에 이미 있는
+/// 노트와 파일은 `from`에서만 뺀다. 두 곳이 같으면 아무것도 바꾸지 않는다.
+/// `from`에 없는 항목처럼 할 수 없는 것이 하나라도 있으면 아무것도 바꾸지 않는다.
+pub fn move_items(
+    conn: &mut Connection,
+    items: &[Item],
+    from: Option<i64>,
+    to: Option<i64>,
+) -> Result<Placed> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for folder in [from, to].into_iter().flatten() {
+        check_folder(&tx, folder)?;
     }
+    let above = above(&tx, to)?;
+    let mut placed = Placed::default();
+    for item in distinct(items) {
+        if !is_in(&tx, item, from)? {
+            return Err(item.not_found());
+        }
+        let added = match (item, from, to) {
+            (Item::Folder(id), ..) => {
+                if above.contains(&id) {
+                    return Err(Error::FolderIntoItself);
+                }
+                if from != to {
+                    tx.prepare_cached("UPDATE folders SET parent_id = ?2 WHERE id = ?1")?
+                        .execute((id, to))?;
+                }
+                from != to
+            }
+            (_, Some(from), Some(to)) => {
+                let added = put(&tx, item, to)?;
+                if from != to {
+                    take(&tx, item, from)?;
+                }
+                added
+            }
+            _ => return Err(Error::OnlyFoldersAtTop),
+        };
+        placed.count(item, added);
+    }
+    tx.commit()?;
+    Ok(placed)
+}
+
+/// 항목마다 지금 `folder`에 바로 있는지. `None`은 맨 위다.
+pub fn items_in(conn: &Connection, items: &[Item], folder: Option<i64>) -> Result<Vec<bool>> {
+    items
+        .iter()
+        .map(|item| is_in(conn, *item, folder))
+        .collect()
+}
+
+/// 항목마다 아직 목록에 있는지. 어느 폴더에 있는지는 묻지 않는다.
+pub fn items_anywhere(conn: &Connection, items: &[Item]) -> Result<Vec<bool>> {
+    let exists = |item: &Item| {
+        let found = match *item {
+            Item::Folder(id) => check_folder(conn, id),
+            Item::Note(id) => check_note(conn, id),
+            Item::File(id) => file(conn, id).map(drop),
+        };
+        match found {
+            Ok(()) => Ok(true),
+            Err(Error::FolderNotFound(_) | Error::NoteNotFound(_) | Error::FileNotFound(_)) => {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    };
+    items.iter().map(exists).collect()
+}
+
+/// 같은 항목은 한 번만, 받은 순서로 돌려준다.
+fn distinct(items: &[Item]) -> impl Iterator<Item = Item> {
+    let mut seen = HashSet::new();
+    items.iter().copied().filter(move |item| seen.insert(*item))
+}
+
+/// 폴더 자신과 모든 상위 폴더. 이 가운데 하나를 `folder` 안으로 옮기면 폴더가 자기 안에 든다.
+fn above(conn: &Connection, folder: Option<i64>) -> Result<HashSet<i64>> {
+    let mut stmt = conn.prepare(
+        "WITH RECURSIVE above (id) AS (
+             SELECT ?1 UNION SELECT f.parent_id FROM folders f JOIN above a ON f.id = a.id)
+         SELECT id FROM above WHERE id IS NOT NULL",
+    )?;
+    let ids = stmt.query_map([folder], |r| r.get(0))?;
+    Ok(ids.collect::<rusqlite::Result<_>>()?)
+}
+
+/// 항목이 그 폴더에 바로 있는지. `None`은 맨 위다.
+fn is_in(conn: &Connection, item: Item, folder: Option<i64>) -> Result<bool> {
+    let (sql, id) = match item {
+        Item::Folder(id) => (
+            "SELECT 1 FROM folders WHERE parent_id IS ?1 AND id = ?2",
+            id,
+        ),
+        Item::Note(id) => (
+            "SELECT 1 FROM folder_notes WHERE folder_id = ?1 AND note_id = ?2",
+            id,
+        ),
+        Item::File(id) => (
+            "SELECT 1 FROM folder_files WHERE folder_id = ?1 AND file_id = ?2",
+            id,
+        ),
+    };
+    let mut stmt = conn.prepare_cached(sql)?;
+    Ok(stmt.query((folder, id))?.next()?.is_some())
+}
+
+/// 노트나 파일을 폴더에 둔다. 이미 있으면 `false`를 돌려준다.
+fn put(conn: &Connection, item: Item, folder_id: i64) -> Result<bool> {
+    let (sql, id) = match item {
+        Item::Folder(_) => return Err(Error::CannotCopyFolder),
+        Item::Note(id) => (
+            "INSERT INTO folder_notes (folder_id, note_id) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+            id,
+        ),
+        Item::File(id) => (
+            "INSERT INTO folder_files (folder_id, file_id) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+            id,
+        ),
+    };
+    Ok(conn.prepare_cached(sql)?.execute([folder_id, id])? > 0)
+}
+
+/// 노트나 파일의 자리만 없앤다. 그 폴더에 없었으면 `false`를 돌려준다.
+fn take(conn: &Connection, item: Item, folder_id: i64) -> Result<bool> {
+    let (sql, id) = match item {
+        Item::Folder(_) => return Ok(false),
+        Item::Note(id) => (
+            "DELETE FROM folder_notes WHERE folder_id = ?1 AND note_id = ?2",
+            id,
+        ),
+        Item::File(id) => (
+            "DELETE FROM folder_files WHERE folder_id = ?1 AND file_id = ?2",
+            id,
+        ),
+    };
+    Ok(conn.prepare_cached(sql)?.execute([folder_id, id])? > 0)
 }
 
 /// 폴더에 있는 노트가 그 밖에 몇 개의 폴더에 더 있는지.
@@ -409,10 +577,20 @@ pub fn set_note(conn: &Connection, id: i64, old: (&str, &str), new: (&str, &str)
 /// 내용까지 지우고 `true`를 돌려준다.
 pub fn remove_note(conn: &mut Connection, id: i64, folder_id: i64) -> Result<bool> {
     let tx = begin(conn, folder_id)?;
-    take_note(&tx, id, folder_id)?;
+    if !take(&tx, Item::Note(id), folder_id)? {
+        return Err(Error::NoteNotFound(id));
+    }
     let deleted = remove_if_homeless(&tx, id)?;
     tx.commit()?;
     Ok(deleted)
+}
+
+fn check_note(conn: &Connection, id: i64) -> Result<()> {
+    let mut stmt = conn.prepare_cached("SELECT 1 FROM notes WHERE id = ?1")?;
+    match stmt.query([id])?.next()? {
+        Some(_) => Ok(()),
+        None => Err(Error::NoteNotFound(id)),
+    }
 }
 
 /// 어느 폴더에도 없는 노트면 지우고 `true`를 돌려준다.

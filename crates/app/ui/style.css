@@ -500,8 +500,10 @@ tbody th {
   cursor: default;
 }
 
-/* 노트 줄은 끌어서 옮기므로 끄는 동안 글자가 선택되지 않게 한다. */
-#items .note-row {
+/* 줄은 끌어서 옮기므로 끄는 동안 글자가 선택되지 않게 한다. */
+#tree .row,
+#items tbody tr,
+#files tbody tr {
   -webkit-user-select: none;
   user-select: none;
 }
@@ -510,12 +512,12 @@ tbody tr:hover {
   background: var(--button-back);
 }
 
-#items tr[aria-selected="true"] {
+tbody tr[aria-selected="true"] {
   background: var(--chosen);
   box-shadow: inset 3px 0 var(--focus);
 }
 
-#items tr:focus-visible {
+tbody tr:focus-visible {
   outline-offset: -3px;
 }
 
@@ -592,6 +594,8 @@ tbody tr:hover {
 #memo-help,
 #note-help,
 #unlink-help,
+#cut-help,
+#many-help,
 #move-help {
   color: var(--quiet);
   font-size: 0.875rem;

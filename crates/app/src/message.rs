@@ -9,7 +9,7 @@ use std::{
 use file_tidy_core::{
     Error,
     backup::{Comparison, Outcome},
-    organize::FolderSize,
+    organize::{Counts, FolderSize, Placed},
 };
 use serde::Serialize;
 
@@ -67,12 +67,13 @@ pub const NOTE_DELETED: &str = "노트를 지웠습니다.";
 /// 다른 폴더에 남은 노트. 지웠다고만 하면 내용까지 없어진 것으로 보인다.
 pub const NOTE_TAKEN_OUT: &str =
     "이 폴더에서만 노트를 지웠습니다. 다른 폴더에 있는 같은 노트는 그대로입니다.";
-// 아래 넷은 노트를 넣은 폴더의 이름 뒤에 보인다.
-pub const NOTE_COPIED: &str =
-    "노트를 복사했습니다. 같은 노트라서 어느 폴더에서 고쳐도 함께 바뀝니다.";
-pub const NOTE_MOVED: &str = "노트를 옮겼습니다.";
-pub const NOTE_ALREADY: &str = "이미 이 폴더에 있는 노트라서 그대로 두었습니다.";
-pub const NOTE_MERGED: &str = "이미 이 폴더에 있는 노트라서 원래 폴더에서만 없앴습니다.";
+/// 항목이 있던 곳으로 다시 옮겼을 때. `copied`, `moved`와 같이 그곳의 이름 뒤에 보인다.
+pub const ALREADY_HERE: &str = "이미 여기에 있어서 그대로 두었습니다.";
+pub const NOTHING_CHOSEN: &str = "고른 항목이 없습니다. 목록에서 다시 골라 주세요.";
+const INTO_ITSELF: &str = "폴더를 자기 자신이나 그 안의 폴더로 옮길 수 없습니다.";
+const NO_FOLDER_COPY: &str = "폴더는 복사할 수 없습니다. 옮기려면 [잘라내기]를 쓰세요.";
+const ONLY_FOLDERS_AT_TOP: &str =
+    "[내 정리] 바로 아래에는 폴더만 둘 수 있습니다. 노트와 파일은 폴더에 넣어 주세요.";
 pub const UNLINKED: &str =
     "이 폴더에서 삭제했습니다. 원본 파일과 그 파일에 단 태그, 메모는 그대로입니다.";
 /// 한 번 쓴 번호나 옛 번호로 넣으려고 했을 때.
@@ -784,6 +785,68 @@ pub fn linked(added: usize, total: usize) -> String {
     )
 }
 
+/// '노트 1개와 파일 3개'처럼 0개인 것은 빼고 적는다. 모두 '개'로 끝나므로 뒤에 '를', '는'을
+/// 붙일 수 있다.
+fn listed(counts: &Counts) -> String {
+    let parts: Vec<_> = [
+        ("폴더", counts.folders),
+        ("노트", counts.notes),
+        ("파일", counts.files),
+    ]
+    .into_iter()
+    .filter(|(_, count)| *count > 0)
+    .map(|(name, count)| format!("{name} {}개", number(count as u64)))
+    .collect();
+    parts.join(if parts.len() == 2 { "와 " } else { ", " })
+}
+
+/// 노트와 파일을 다른 폴더에도 둔 뒤.
+pub fn copied(placed: &Placed) -> String {
+    let (added, already) = (&placed.added, &placed.already);
+    if *added == Counts::default() {
+        return ALREADY_HERE.into();
+    }
+    let mut text = format!("{}를 복사했습니다.", listed(added));
+    if *already != Counts::default() {
+        text += &format!(" {}는 이미 있어서 그대로 두었습니다.", listed(already));
+    }
+    if added.notes > 0 {
+        text += " 같은 노트라서 어느 폴더에서 고쳐도 함께 바뀝니다.";
+    }
+    if added.files > 0 {
+        text += " 원본 파일은 제자리에 있고, 태그와 메모는 어느 폴더에서 고쳐도 함께 바뀝니다.";
+    }
+    text
+}
+
+/// 항목을 다른 곳으로 옮긴 뒤.
+pub fn moved(placed: &Placed) -> String {
+    let (added, already) = (&placed.added, &placed.already);
+    let mut parts = vec![];
+    if *added != Counts::default() {
+        parts.push(format!("{}를 옮겼습니다.", listed(added)));
+    }
+    if *already != Counts::default() {
+        parts.push(format!(
+            "{}는 이미 있어서 원래 폴더에서만 뺐습니다.",
+            listed(already)
+        ));
+    }
+    if added.files + already.files > 0 {
+        parts.push("원본 파일은 제자리에 있습니다.".into());
+    }
+    parts.join(" ")
+}
+
+/// 복사하거나 옮기지 못한 이유. 여럿을 골랐으면 일부만 되었다고 오해하지 않게 한다.
+pub fn nothing_done(moving: bool, items: usize, reason: String) -> String {
+    match (items, moving) {
+        (..=1, _) => reason,
+        (_, true) => format!("아무것도 옮기지 않았습니다. {reason}"),
+        (_, false) => format!("아무것도 복사하지 않았습니다. {reason}"),
+    }
+}
+
 /// 정리용 폴더나 노트를 읽지 못했을 때.
 pub fn tidy_failed(error: &Error) -> Told {
     match error {
@@ -806,6 +869,9 @@ pub fn edit_failed(error: &Error) -> Told {
         Error::FolderNotFound(_) => Told::failed(FOLDER_GONE),
         Error::NoteNotFound(_) => Told::failed(NOTE_GONE),
         Error::FileNotFound(_) => Told::failed(LIST_CHANGED),
+        Error::FolderIntoItself => Told::failed(INTO_ITSELF),
+        Error::CannotCopyFolder => Told::failed(NO_FOLDER_COPY),
+        Error::OnlyFoldersAtTop => Told::failed(ONLY_FOLDERS_AT_TOP),
         // 아래 세 가지는 끌어다 놓은 파일을 넣을 때만 난다.
         Error::NotAFile => Told::failed(ONLY_FILES),
         Error::NonUnicodePath | Error::NotAbsolute => Told::failed(BAD_PATH),
@@ -1074,6 +1140,9 @@ mod tests {
             Error::NotAFile,
             Error::FolderNotFound(1),
             Error::NoteNotFound(1),
+            Error::FolderIntoItself,
+            Error::CannotCopyFolder,
+            Error::OnlyFoldersAtTop,
             Error::InvalidName,
             Error::NoteChanged,
             Error::BackupIsDatabase,
@@ -1106,6 +1175,9 @@ mod tests {
                 | Error::NotAFile
                 | Error::FolderNotFound(_)
                 | Error::NoteNotFound(_)
+                | Error::FolderIntoItself
+                | Error::CannotCopyFolder
+                | Error::OnlyFoldersAtTop
                 | Error::InvalidName
                 | Error::NoteChanged
                 | Error::BackupIsDatabase
@@ -1545,6 +1617,70 @@ mod tests {
         }
         let folder = edit_failed(&Error::NotAFile).text;
         assert!(folder.starts_with("파일만 넣을 수 있습니다."), "{folder}");
+    }
+
+    /// 새로 들어간 것과 이미 있던 것을 섞지 않고, 파일이 있으면 원본은 제자리라고 한다.
+    #[test]
+    fn placed_items_are_told_as_they_are() {
+        let counts = |folders, notes, files| Counts {
+            folders,
+            notes,
+            files,
+        };
+        let placed = |added, already| Placed { added, already };
+        let none = counts(0, 0, 0);
+        for (added, text) in [
+            (counts(1, 0, 0), "폴더 1개를 옮겼습니다."),
+            (counts(1, 2, 0), "폴더 1개와 노트 2개를 옮겼습니다."),
+            (
+                counts(0, 1, 3),
+                "노트 1개와 파일 3개를 옮겼습니다. 원본 파일은 제자리에 있습니다.",
+            ),
+            (
+                counts(1, 2, 1_234),
+                "폴더 1개, 노트 2개, 파일 1,234개를 옮겼습니다. 원본 파일은 제자리에 있습니다.",
+            ),
+        ] {
+            assert_eq!(moved(&placed(added, none)), text);
+        }
+        assert_eq!(
+            moved(&placed(counts(0, 1, 0), counts(0, 0, 2))),
+            "노트 1개를 옮겼습니다. 파일 2개는 이미 있어서 원래 폴더에서만 뺐습니다. \
+             원본 파일은 제자리에 있습니다."
+        );
+        assert_eq!(
+            moved(&placed(none, counts(0, 1, 0))),
+            "노트 1개는 이미 있어서 원래 폴더에서만 뺐습니다."
+        );
+
+        let note = copied(&placed(counts(0, 1, 0), none));
+        assert!(note.starts_with("노트 1개를 복사했습니다."), "{note}");
+        assert!(note.contains("같은 노트라서"), "{note}");
+        assert!(!note.contains("원본"), "{note}");
+        let file = copied(&placed(counts(0, 0, 2), counts(0, 1, 0)));
+        assert!(
+            file.starts_with("파일 2개를 복사했습니다. 노트 1개는 이미 있어서 그대로 두었습니다."),
+            "{file}"
+        );
+        assert!(file.contains("원본 파일은 제자리에"), "{file}");
+        assert!(!file.contains("같은 노트"), "{file}");
+        assert_eq!(copied(&placed(none, counts(0, 1, 2))), ALREADY_HERE);
+
+        // 이유가 서로 다르다. 여럿이면 하나도 하지 않았다고 먼저 말한다.
+        let reasons = [
+            Error::FolderIntoItself,
+            Error::CannotCopyFolder,
+            Error::OnlyFoldersAtTop,
+        ]
+        .map(|error| edit_failed(&error).text);
+        assert!(reasons[0].contains("자기 자신"), "{reasons:?}");
+        assert!(reasons[1].contains("복사할 수 없습니다"), "{reasons:?}");
+        assert!(reasons[2].contains("폴더만"), "{reasons:?}");
+        assert_eq!(nothing_done(true, 1, "이유".into()), "이유");
+        let several = nothing_done(true, 2, "이유".into());
+        assert_eq!(several, "아무것도 옮기지 않았습니다. 이유");
+        let several = nothing_done(false, 2, "이유".into());
+        assert_eq!(several, "아무것도 복사하지 않았습니다. 이유");
     }
 
     /// 원본 폴더를 등록하지 않아도 쓸 수 있으므로 등록부터 하라고 하지 않는다.
