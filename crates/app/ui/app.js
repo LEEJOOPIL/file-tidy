@@ -353,6 +353,7 @@ function showChoice() {
   showRestore(restore, stamp);
   showReplace(replace, stamp);
   byId("backup-later-way").textContent = later;
+  byId("restore-unsaved").hidden = !hasUnsaved();
   // 창을 닫으면 이 단추로 초점이 돌아온다.
   decide.focus();
   backupDialog.showModal();
@@ -680,7 +681,7 @@ function showFiles(files, toNew) {
   }
 }
 
-// 파일 하나의 정보와 태그, 메모. 태그를 고칠 수 있는지는 프로그램이 정한다.
+// 파일 하나의 정보와 태그, 메모. 고칠 수 있는지는 프로그램이 정한다.
 
 const details = byId("details");
 const detailsName = byId("details-name");
@@ -690,26 +691,122 @@ const tagBox = byId("tag-name");
 const addTag = byId("add-tag");
 const tagSaved = byId("tag-saved");
 const tagFailed = byId("tag-failed");
+const memoBox = byId("memo");
+const saveMemo = byId("save-memo");
+const memoSaved = byId("memo-saved");
+const memoFailed = byId("memo-failed");
+/** 마지막으로 읽었거나 저장한 메모와, 그 메모를 넣은 칸의 글. 칸은 줄바꿈을 \n으로 바꾼다. */
+let memoOld = "";
+let memoClean = "";
 /** 보이는 파일. */
 let opened = null;
 /** 정보를 묻고 답을 기다리는 파일. 보이는 파일과 다를 수 있다. */
 let reading = null;
 /** 파일 정보를 물을 때마다 늘어난다. 늦게 온 옛 답을 버린다. */
 let detailsTurn = 0;
-/** 태그를 저장하고 답을 기다리는지. 한 번에 하나만 저장한다. */
+/** 파일 정보를 새로 열 때마다 늘어난다. 닫았다 다시 연 같은 파일을 구별한다. */
+let visit = 0;
+/** 태그나 메모를 저장하고 답을 기다리는지. 한 번에 하나만 저장한다. */
 let saving = false;
 
 function isOpened(file) {
   return opened !== null && fileKey("details", opened) === fileKey("details", file);
 }
 
-function allowEdit() {
-  const blocked = latest.editBlocked;
-  setText(byId("edit-blocked"), blocked ?? "");
-  for (const button of [addTag, ...tagList.querySelectorAll("button")]) {
-    allow(button, blocked === null && !saving);
-  }
+function memoChanged() {
+  return memoBox.value !== memoClean;
 }
+
+function noteMemo() {
+  setText(memoSaved, memoChanged() ? "아직 저장하지 않았습니다." : "");
+}
+
+function hasUnsaved() {
+  return opened !== null && (memoChanged() || tagBox.value.trim() !== "");
+}
+
+/** 보이는 파일에 이제는 저장할 수 없는 이유. 저장할 수 있거나 잠시 못 할 뿐이면 비어 있다. */
+function strandedReason() {
+  if (phase !== "ready") {
+    return "저장하지 못한 글입니다. 필요하면 복사해 두세요.";
+  }
+  return opened && opened.epoch !== epoch
+    ? "목록이 백업의 것으로 바뀌어 여기에는 저장할 수 없습니다. 쓴 글을 복사해 둔 뒤 다시 검색해 주세요."
+    : "";
+}
+
+function allowEdit() {
+  const stranded = strandedReason();
+  const reason = stranded || latest.editBlocked;
+  setText(byId("edit-blocked"), reason ?? "");
+  const able = !reason && !saving;
+  for (const button of [addTag, ...tagList.querySelectorAll("button")]) {
+    allow(button, able);
+  }
+  allow(saveMemo, able && memoChanged());
+  tagBox.readOnly = stranded !== "";
+  memoBox.readOnly = stranded !== "";
+  tellUnsaved();
+}
+
+/** 프로그램에 마지막으로 알린 것. 새로고침한 화면은 처음에 한 번 알린다. */
+let toldUnsaved = null;
+let telling = false;
+
+/** 창을 닫기 전에 물어야 하는지 프로그램에 알린다. 순서가 바뀌지 않게 하나씩 보낸다. */
+async function tellUnsaved() {
+  if (telling) {
+    return;
+  }
+  telling = true;
+  try {
+    while (toldUnsaved !== hasUnsaved()) {
+      const unsaved = hasUnsaved();
+      await invoke("set_unsaved", { unsaved });
+      toldUnsaved = unsaved;
+    }
+  } catch {
+    // 다음에 상태를 받거나 글을 쓸 때 다시 알린다.
+  }
+  telling = false;
+}
+
+// 새로고침해도 쓴 글이 사라지므로 먼저 묻는다.
+window.addEventListener("beforeunload", (event) => {
+  if (hasUnsaved()) {
+    event.preventDefault();
+  }
+});
+
+const leaveDialog = byId("leave-dialog");
+let leave = null;
+
+/** 저장하지 않은 글이 있으면 버려도 되는지 물은 뒤에 `action`을 한다. */
+function leaveThen(action) {
+  if (!hasUnsaved()) {
+    action();
+    return;
+  }
+  // 열려 있는 확인 창에 답한 뒤에 다시 누르게 한다.
+  if (dialogIsOpen()) {
+    return;
+  }
+  leave = action;
+  byId("leave-name").textContent = opened.name;
+  leaveDialog.showModal();
+}
+
+onPress(byId("leave-stay"), () => leaveDialog.close());
+onPress(byId("leave-discard"), () => {
+  leaveDialog.close();
+  // 저장하던 글의 답이 늦게 와도 버린 칸을 고치지 않게 한다.
+  visit += 1;
+  tagBox.value = "";
+  memoBox.value = memoClean;
+  noteMemo();
+  allowEdit();
+  leave();
+});
 
 function tagRow(name) {
   const row = document.createElement("li");
@@ -721,7 +818,7 @@ function tagRow(name) {
     // 이 단추가 사라지면 옆 단추로 초점을 옮긴다.
     button.focus();
     const { id, epoch } = opened;
-    saveTag(opened, invoke("remove_tag", { id, epoch, name }));
+    save(opened, invoke("remove_tag", { id, epoch, name }), tagSaved, tagFailed);
   });
   row.append(pathElement(name), button);
   return row;
@@ -746,16 +843,23 @@ function showDetails({ file, tags, memo }) {
   const isNew = !isOpened(file);
   opened = file;
   if (isNew) {
+    visit += 1;
     tagBox.value = "";
-    setText(tagSaved, "");
-    setText(tagFailed, "");
+    for (const box of [tagSaved, tagFailed, memoSaved, memoFailed]) {
+      setText(box, "");
+    }
+  }
+  // 쓰던 글과 저장하는 중인 글은 덮지 않는다.
+  if (isNew || (memo !== memoOld && !memoChanged() && !saving)) {
+    memoBox.value = memo;
+    memoOld = memo;
+    memoClean = memoBox.value;
   }
   detailsName.replaceChildren(pathElement(file.name));
   byId("details-folder").replaceChildren(pathElement(file.folder));
   const about = [file.size, modifiedDay(file.modifiedMs), file.missing];
   setText(byId("details-about"), about.filter(Boolean).join(" · "));
   showTags(tags);
-  setText(byId("memo"), memo || "메모가 없습니다.");
   allowEdit();
   details.hidden = false;
   document.body.classList.toggle("with-details", true);
@@ -776,15 +880,19 @@ function closeDetails(focused = details.contains(document.activeElement)) {
   const key = fileKey("details", opened);
   opened = null;
   details.hidden = true;
+  tellUnsaved();
   document.body.classList.toggle("with-details", false);
   if (focused) {
     focusOrSearch(fileRows.querySelector(`[data-key="${key}"]`));
   }
 }
 
-onPress(byId("details-close"), () => closeDetails(true));
+onPress(byId("details-close"), () => leaveThen(() => closeDetails(true)));
 
-/** 파일 정보를 열거나, 이미 열려 있으면 새로 읽는다. */
+/**
+ * 파일 정보를 열거나, 이미 열려 있으면 새로 읽는다. 다른 파일이면 답을 받은 다음에 쓰던 글을
+ * 버려도 되는지 물어, 답을 기다리는 사이에 쓴 글도 지킨다.
+ */
 async function openDetails(file) {
   detailsTurn += 1;
   const turn = detailsTurn;
@@ -798,17 +906,28 @@ async function openDetails(file) {
   }
   reading = null;
   if (answer) {
-    showDetails(answer);
+    if (isOpened(file) || !hasUnsaved()) {
+      showDetails(answer);
+    } else {
+      leaveThen(() => openDetails(file));
+    }
   } else if (isOpened(file)) {
-    closeDetails();
+    if (hasUnsaved()) {
+      setText(
+        memoFailed,
+        "파일 정보를 새로 읽지 못했습니다. 폴더를 목록에서 뺐을 수 있습니다. 쓴 글은 그대로 있고 저장할 수 있습니다.",
+      );
+    } else {
+      closeDetails();
+    }
   }
 }
 
-/** 저장이 끝나면 태그를 다시 읽는다. 저장했으면 true를 돌려준다. */
-async function saveTag(file, request) {
+/** 저장이 끝나면 다시 읽는다. 결과는 `saved`나 `failed`에 알리고, 저장했으면 true를 준다. */
+async function save(file, request, saved, failed) {
   saving = true;
-  setText(tagSaved, "저장하는 중입니다…");
-  setText(tagFailed, "");
+  setText(saved, "저장하는 중입니다…");
+  setText(failed, "");
   allowEdit();
   let done = "";
   let failure = "";
@@ -819,13 +938,13 @@ async function saveTag(file, request) {
   }
   saving = false;
   const same = isOpened(file);
-  setText(tagSaved, same ? done : "");
+  setText(saved, same ? done : "");
   if (same) {
-    setText(tagFailed, failure);
+    setText(failed, failure);
   } else if (failure) {
     // 그사이 닫았거나 다른 파일을 열었으면 파일 이름과 함께 알린다.
     if (opened) {
-      tagFailed.replaceChildren(pathElement(file.name), ` ${failure}`);
+      failed.replaceChildren(pathElement(file.name), ` ${failure}`);
     } else {
       showNotOpened(file.name, failure);
     }
@@ -833,8 +952,13 @@ async function saveTag(file, request) {
   allowEdit();
   // 저장한 뒤에 백업했거나, DB의 문제로 막혔을 수 있다.
   refresh();
-  if (same && done) {
-    openDetails(reading ?? file);
+  if (done) {
+    if (same) {
+      openDetails(reading ?? file);
+    }
+    // 태그나 메모로 찾은 결과가 달라질 수 있다.
+    loadTags();
+    searchNow();
   }
   return done !== "";
 }
@@ -842,12 +966,51 @@ async function saveTag(file, request) {
 async function addNewTag() {
   const { id, epoch } = opened;
   const name = tagBox.value;
-  const saved = await saveTag(opened, invoke("add_tag", { id, epoch, name }));
+  const from = visit;
+  const request = invoke("add_tag", { id, epoch, name });
+  const saved = await save(opened, request, tagSaved, tagFailed);
   // 저장하지 못했거나 그사이 고쳐 쓴 글은 지우지 않는다.
-  if (saved && tagBox.value === name) {
+  if (saved && visit === from && tagBox.value === name) {
     tagBox.value = "";
+    allowEdit();
   }
 }
+
+async function saveWrittenMemo() {
+  const { id, epoch } = opened;
+  const old = memoOld;
+  const text = memoBox.value;
+  const from = visit;
+  const request = invoke("save_memo", { id, epoch, old, text });
+  const saved = await save(opened, request, memoSaved, memoFailed);
+  // 다른 파일을 열었거나 닫았다 다시 열었으면 칸에 있는 것은 이 글이 아니다.
+  if (saved && visit === from) {
+    memoOld = text;
+    memoClean = text;
+    if (memoChanged()) {
+      noteMemo();
+    }
+    allowEdit();
+  }
+}
+
+onPress(saveMemo, saveWrittenMemo);
+memoBox.addEventListener("keydown", (event) => {
+  // 한글 자판에서는 key가 "ㄴ"이라 자리로 본다. 브라우저의 저장 창은 열지 않는다.
+  if (event.code === "KeyS" && event.ctrlKey && !event.altKey && !event.shiftKey) {
+    event.preventDefault();
+    if (!event.isComposing) {
+      saveMemo.click();
+    }
+  }
+});
+memoBox.addEventListener("input", () => {
+  if (!saving) {
+    noteMemo();
+  }
+  allowEdit();
+});
+tagBox.addEventListener("input", allowEdit);
 
 onPress(addTag, addNewTag);
 tagBox.addEventListener("keydown", (event) => {
@@ -905,11 +1068,12 @@ async function searchNow() {
   do {
     searchAgain = false;
     const query = searchBox.value;
+    const tags = [...picked];
     const asked = limit;
     let found = null;
     let failure = "";
     try {
-      found = await invoke("search", { query, limit });
+      found = await invoke("search", { query, tags, limit });
     } catch (text) {
       failure = text;
     }
@@ -955,6 +1119,98 @@ searchBox.addEventListener("keydown", (event) => {
 onPress(moreFiles, () => {
   limit += PAGE;
   searchNow();
+});
+
+// 태그로 좁히기.
+
+const filterTags = byId("filter-tags");
+const pickedBox = byId("picked");
+/** 고른 태그의 이름. */
+const picked = new Set();
+/** 태그 목록을 물을 때마다 늘어난다. 늦게 온 옛 답을 버린다. */
+let tagsTurn = 0;
+
+function showPicked() {
+  if (picked.size === 0 && pickedBox.contains(document.activeElement)) {
+    searchBox.focus();
+  }
+  pickedBox.hidden = picked.size === 0;
+  const names = [...picked].flatMap((name) => [", ", pathElement(name)]);
+  byId("picked-tags").replaceChildren(...names.slice(1));
+}
+
+function searchPicked() {
+  showPicked();
+  limit = PAGE;
+  showNotOpened("", "");
+  searchNow();
+}
+
+function filterRow({ name, files }) {
+  const row = document.createElement("label");
+  const box = document.createElement("input");
+  box.type = "checkbox";
+  box.value = name;
+  box.checked = picked.has(name);
+  box.addEventListener("change", () => {
+    if (box.checked) {
+      picked.add(name);
+    } else {
+      picked.delete(name);
+    }
+    searchPicked();
+  });
+  row.append(box, pathElement(name), ` (${files})`);
+  return row;
+}
+
+async function loadTags() {
+  tagsTurn += 1;
+  const turn = tagsTurn;
+  let tags = null;
+  let failure = "";
+  try {
+    tags = await invoke("all_tags");
+  } catch (text) {
+    failure = text;
+  }
+  if (turn !== tagsTurn) {
+    return;
+  }
+  const none = byId("filter-none");
+  if (!tags) {
+    setText(none, failure);
+    // DB의 문제로 막혔을 수 있다.
+    refresh();
+    return;
+  }
+  const empty = "아직 단 태그가 없습니다. 파일의 [태그와 메모]에서 추가하세요.";
+  setText(none, tags.length === 0 ? empty : "");
+  const key = JSON.stringify(tags);
+  if (shown.get(filterTags) !== key) {
+    shown.set(filterTags, key);
+    const focused = filterTags.contains(document.activeElement) ? document.activeElement.value : null;
+    filterTags.replaceChildren(...tags.map(filterRow));
+    if (focused !== null) {
+      const same = [...filterTags.querySelectorAll("input")].find((box) => box.value === focused);
+      focusOrSearch(same);
+    }
+  }
+  // 없어진 태그로 좁혀 두면 풀 곳이 목록에 없다.
+  const names = new Set(tags.map((tag) => tag.name));
+  const gone = [...picked].filter((name) => !names.has(name));
+  if (gone.length > 0) {
+    gone.forEach((name) => picked.delete(name));
+    searchPicked();
+  }
+}
+
+onPress(byId("clear-tags"), () => {
+  picked.clear();
+  for (const box of filterTags.querySelectorAll("input")) {
+    box.checked = false;
+  }
+  searchPicked();
 });
 
 document.addEventListener("keydown", (event) => {
@@ -1021,7 +1277,13 @@ function showWork(status) {
     // 열린 창과 물을 것은 이제 다른 것을 가리킬 수 있는 옛 번호를 갖고 있다.
     epoch = status.epoch;
     questions = [];
-    closeDetails();
+    if (hasUnsaved()) {
+      // 저장할 수 없게 된 글은 복사할 수 있게 남긴다. 기다리던 답은 버린다.
+      detailsTurn += 1;
+      reading = null;
+    } else {
+      closeDetails();
+    }
     stopDeciding();
     for (const dialog of document.querySelectorAll("dialog[open]")) {
       dialog.close();
@@ -1061,8 +1323,9 @@ function show(status) {
     listVersion = status.listVersion;
     // 결과는 기다리지 않는다. 준비 신호는 검색과 상관없다.
     searchNow();
+    loadTags();
     const file = reading ?? opened;
-    if (file) {
+    if (file && file.epoch === epoch) {
       openDetails(file);
     }
   }

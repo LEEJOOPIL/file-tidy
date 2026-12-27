@@ -7,7 +7,7 @@ use std::{
 
 use file_tidy_core::{
     Error, Result,
-    annotate::{add_tag, memo, remove_tag, set_memo, tags},
+    annotate::{TagCount, add_tag, all_tags, memo, remove_tag, set_memo, tags},
     db,
     platform::FileIds,
     roots, scan,
@@ -322,6 +322,60 @@ fn tag_while_waiting(
         tx.commit().unwrap();
         change.join().unwrap().unwrap();
     });
+}
+
+/// 훑기가 목록을 고치는 동안 메모를 저장하면 실패하지 않고 기다렸다가 저장한다.
+#[test]
+fn memo_waits_for_another_connection() {
+    let mut fx = Fixture::new();
+    let (a, b) = (fx.file("a"), fx.file("b"));
+    let mut other = fx.connect();
+    let conn = &mut fx.conn;
+    tag_while_waiting(&mut other, b, "Work", move || set_memo(conn, a, "", "메모"));
+    assert_eq!(memo(&fx.conn, a).unwrap(), "메모");
+    assert_eq!(fx.tags(b), ["Work"]);
+    fx.remove(b, "Work");
+    // 기다리는 사이에 바뀐 메모는 덮어쓰지 않는다.
+    let conn = &mut fx.conn;
+    tag_while_waiting(&mut other, b, "Work", move || {
+        let result = set_memo(conn, a, "", "나중");
+        assert!(matches!(result, Err(Error::MemoChanged)), "{result:?}");
+        Ok(())
+    });
+    assert_eq!(memo(&fx.conn, a).unwrap(), "메모");
+}
+
+#[test]
+fn all_tags_are_counted_in_registered_folders() {
+    let mut fx = Fixture::new();
+    assert_eq!(all_tags(&fx.conn).unwrap(), []);
+    let (a, b) = (fx.file("a"), fx.file("b"));
+    let [missing, removed] = fx.hidden_files();
+    for (file, name) in [
+        (b, "나"),
+        (a, "나"),
+        (missing, "나"),
+        (removed, "나"),
+        (a, "Work"),
+        (a, "가"),
+        (removed, "뺀 폴더에만"),
+    ] {
+        fx.add(file, name);
+    }
+    let count = |name: &str, files| TagCount {
+        name: name.into(),
+        files,
+    };
+    // 검색 결과에도 나오는 사라진 파일은 세고, 뺀 폴더의 파일은 세지 않는다.
+    assert_eq!(
+        all_tags(&fx.conn).unwrap(),
+        [count("Work", 1), count("가", 1), count("나", 3)]
+    );
+    fx.remove(a, "work");
+    assert_eq!(
+        all_tags(&fx.conn).unwrap(),
+        [count("가", 1), count("나", 3)]
+    );
 }
 
 #[test]

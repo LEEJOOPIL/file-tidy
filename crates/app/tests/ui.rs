@@ -61,7 +61,7 @@ fn no_remote_address() {
 
 /// 화면에서 값을 받는 명령과, 화면이 넘기는 모양, 명령이 받는 값. 경로는 어디에도 없다.
 /// 파일을 여는 명령은 확인 여부도 그대로 적어, 묻지 않고 확인했다고 하는 것이 드러나게 한다.
-const WITH_VALUES: [(&str, &[&str], &[&str]); 9] = [
+const WITH_VALUES: [(&str, &[&str], &[&str]); 11] = [
     (
         "file_details",
         &["{ id, epoch }"],
@@ -86,9 +86,15 @@ const WITH_VALUES: [(&str, &[&str], &[&str]); 9] = [
     ("replace_backup", &["{ seen }"], &["seen: String"]),
     (
         "search",
-        &["{ query, limit }"],
-        &["query: String", "limit: usize"],
+        &["{ query, tags, limit }"],
+        &["query: String", "tags: Vec<String>", "limit: usize"],
     ),
+    (
+        "save_memo",
+        &["{ id, epoch, old, text }"],
+        &["id: i64", "epoch: u64", "old: String", "text: String"],
+    ),
+    ("set_unsaved", &["{ unsaved }"], &["unsaved: bool"]),
     (
         "open_file",
         &[
@@ -232,13 +238,30 @@ fn numbers_written_twice_are_the_same() {
     assert!(include_str!("../src/state.rs").contains("const PAGE: usize = 100;"));
 }
 
-/// 한도를 넘은 태그를 말없이 자르지 않는다. 프로그램이 거부하고 이유를 알린다.
+/// 한도를 넘은 태그와 메모를 말없이 자르지 않는다. 프로그램이 거부하고 이유를 알린다.
 #[test]
-fn long_tag_is_not_cut() {
-    let (_, input) = INDEX_HTML.split_once(r#"<input id="tag-name""#).unwrap();
-    let (input, _) = input.split_once('>').unwrap();
-    assert!(!input.contains("maxlength"), "{input}");
+fn long_text_is_not_cut() {
+    for start in [r#"<input id="tag-name""#, r#"<textarea id="memo""#] {
+        let (_, input) = INDEX_HTML.split_once(start).unwrap();
+        let (input, _) = input.split_once('>').unwrap();
+        assert!(!input.contains("maxlength"), "{input}");
+    }
     assert!(!APP_JS.contains("maxLength"));
+}
+
+/// 저장하지 않은 글이 없으면 창을 닫는 것을 막지 않는다. 막으면 측정 스크립트가 앱을 스스로
+/// 닫지 못하고 강제로 끝낸다.
+#[test]
+fn closing_is_stopped_only_for_unsaved_text() {
+    assert_eq!(MAIN.matches("prevent_close").count(), 1);
+    let (_, after) = MAIN.split_once("WindowEvent::CloseRequested").unwrap();
+    let (condition, _) = after.split_once("prevent_close").unwrap();
+    assert!(
+        condition.contains("&& window.state::<AppState>().has_unsaved()"),
+        "{condition}"
+    );
+    // 쓴 글을 버리는 창의 처음 초점은 계속 쓰기에 있다.
+    assert!(INDEX_HTML.contains(r#"<button id="leave-stay" type="button" autofocus>계속 쓰기"#));
 }
 
 /// CSP가 막는 style 속성을 화면 코드가 쓰지 않는다.

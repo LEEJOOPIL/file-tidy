@@ -13,8 +13,10 @@ mod native;
 mod open;
 mod state;
 
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
 use state::AppState;
-use tauri::{Manager, Url, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Manager, Url, WebviewUrl, WebviewWindowBuilder, Window, WindowEvent};
 
 fn main() -> tauri::Result<()> {
     // 두 개가 켜지면 백업과 훑기가 겹친다.
@@ -35,6 +37,9 @@ fn main() -> tauri::Result<()> {
             commands::file_details,
             commands::add_tag,
             commands::remove_tag,
+            commands::save_memo,
+            commands::set_unsaved,
+            commands::all_tags,
             commands::retry_backup,
             commands::backup_choice,
             commands::restore_backup,
@@ -68,7 +73,33 @@ fn main() -> tauri::Result<()> {
             });
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event
+                && window.state::<AppState>().has_unsaved()
+            {
+                api.prevent_close();
+                ask_to_close(window.clone());
+            }
+        })
         .run(tauri::generate_context!())
+}
+
+/// 저장하지 않은 글을 버리고 창을 닫을지 묻는다. 화면이 멈춰도 닫을 수 있게 화면이 아니라
+/// Windows가 묻는다.
+fn ask_to_close(window: Window) {
+    static ASKING: AtomicBool = AtomicBool::new(false);
+    if ASKING.swap(true, Relaxed) {
+        return;
+    }
+    // 답을 기다리는 동안 창이 멈추지 않게 다른 스레드에서 묻는다.
+    tauri::async_runtime::spawn_blocking(move || {
+        let close = native::confirm(&window, message::CLOSE_UNSAVED);
+        ASKING.store(false, Relaxed);
+        if close {
+            // `close`와 달리 다시 묻지 않는다. 실패하면 창이 남아 다시 닫을 수 있다.
+            let _ = window.destroy();
+        }
+    });
 }
 
 /// 화면이 앱 주소 밖으로 옮겨 가지 못하게 한다. 창에 끌어다 놓은 파일도 열리지 않는다.

@@ -57,6 +57,32 @@ pub fn tags(conn: &Connection, file_id: i64) -> Result<Vec<String>> {
     Ok(names.collect::<rusqlite::Result<_>>()?)
 }
 
+/// 태그와, 등록된 폴더에서 그 태그가 달린 파일의 수.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagCount {
+    pub name: String,
+    pub files: u32,
+}
+
+/// 등록된 폴더의 파일에 달린 모든 태그. 검색과 똑같이 사라진 파일도 센다. 저장된 철자를
+/// 검색 키 순서로 돌려준다.
+pub fn all_tags(conn: &Connection) -> Result<Vec<TagCount>> {
+    let mut stmt = conn.prepare(
+        "SELECT t.name, count(*) FROM file_tags ft
+         JOIN tags t ON t.id = ft.tag_id
+         JOIN files f ON f.id = ft.file_id
+         JOIN roots r ON r.id = f.root_id
+         WHERE r.active = 1 GROUP BY t.id ORDER BY t.name_key",
+    )?;
+    let tags = stmt.query_map([], |r| {
+        Ok(TagCount {
+            name: r.get(0)?,
+            files: r.get(1)?,
+        })
+    })?;
+    Ok(tags.collect::<rusqlite::Result<_>>()?)
+}
+
 /// 파일의 메모. 없으면 빈 문자열이다.
 pub fn memo(conn: &Connection, file_id: i64) -> Result<String> {
     let sql = "SELECT memo FROM files WHERE id = ?1";
