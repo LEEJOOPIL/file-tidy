@@ -920,6 +920,11 @@ mod tests {
             Error::FileNotFound(1),
             Error::InvalidTagName,
             Error::MemoChanged,
+            Error::NotAFile,
+            Error::FolderNotFound(1),
+            Error::NoteNotFound(1),
+            Error::InvalidName,
+            Error::NoteChanged,
             Error::BackupIsDatabase,
             Error::DamagedDatabase,
             Error::DamagedBackup,
@@ -945,6 +950,11 @@ mod tests {
                 | Error::FileNotFound(_)
                 | Error::InvalidTagName
                 | Error::MemoChanged
+                | Error::NotAFile
+                | Error::FolderNotFound(_)
+                | Error::NoteNotFound(_)
+                | Error::InvalidName
+                | Error::NoteChanged
                 | Error::BackupIsDatabase
                 | Error::DamagedDatabase
                 | Error::DamagedBackup

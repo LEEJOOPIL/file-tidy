@@ -1,4 +1,6 @@
-//! 태그와 메모의 백업. 둘은 DB 하나에만 있으므로 하루에 한 번 사본을 남긴다.
+//! 태그와 메모, 정리용 폴더와 노트의 백업. 모두 DB 하나에만 있으므로 하루에 한 번 사본을
+//! 남긴다. 아래에서 '항목'은 태그, 메모, 정리용 폴더, 폴더에 든 파일, 노트 하나하나다.
+//! 버전 1 프로그램이 만든 사본에는 태그와 메모만 있고, 그대로 비교하고 되살릴 수 있다.
 
 use std::{
     collections::HashSet,
@@ -9,7 +11,7 @@ use std::{
 };
 
 use rusqlite::{
-    Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior,
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Row, TransactionBehavior,
     backup::{Backup, StepResult},
     ffi,
     types::ValueRef,
@@ -23,7 +25,7 @@ pub enum Outcome {
     Made,
     /// 오늘 만든 사본이 이미 있다.
     AlreadyMade,
-    /// 사본의 태그와 메모 `total`개 중 절반이 넘는 `lost`개가 지금 DB에 없어서
+    /// 사본의 항목 `total`개 중 절반이 넘는 `lost`개가 지금 DB에 없어서
     /// 사본을 그대로 두었다. 사용자가 `replace`나 `restore`를 고를 때까지 백업이 멈추고,
     /// 그동안 `daily`는 처음 센 수로 같은 결과를 낸다.
     Kept {
@@ -31,7 +33,7 @@ pub enum Outcome {
         total: usize,
     },
     /// `Kept`와 같지만 사본이 읽기 전용이거나 잠겨서, 답을 기다린다고 표시하지 못했다.
-    /// 다음 `daily`는 처음부터 다시 비교한다. 그 전에 태그나 메모를 쓰면 잃은 것이 줄어든
+    /// 다음 `daily`는 처음부터 다시 비교한다. 그 전에 태그나 메모 등을 쓰면 잃은 것이 줄어든
     /// 것으로 보여 사본을 덮어쓸 수 있으므로, 화면은 답을 받을 때까지 편집을 막아야 한다.
     KeptUnmarked {
         lost: usize,
@@ -86,7 +88,7 @@ pub fn daily(conn: &Connection, copy: &Path) -> Result<Outcome> {
     Ok(Outcome::Made)
 }
 
-/// 지금 DB와 사본에 든 태그와 메모의 수를 견준 결과.
+/// 지금 DB와 사본에 든 항목의 수를 견준 결과.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Comparison {
     /// 사본을 만든 날. `2026-01-31`처럼 적는다.
@@ -95,8 +97,8 @@ pub struct Comparison {
     /// 사본에 있는 것 중 지금 DB에 없는 것.
     pub lost: usize,
     pub now: usize,
-    /// 두 파일에서 읽은 폴더, 파일, 태그, 메모의 지문. 같은 실행에서 견준 결과끼리 이것이
-    /// 같으면 그사이 어느 쪽도 바뀌지 않았다.
+    /// 두 파일에서 읽은 등록 폴더, 파일과 모든 항목의 지문. 같은 실행에서 견준 결과끼리
+    /// 이것이 같으면 그사이 어느 쪽도 바뀌지 않았다.
     pub stamp: String,
 }
 
@@ -119,13 +121,13 @@ pub fn compare(conn: &Connection, copy: &Path) -> Result<Comparison> {
     })
 }
 
-/// 사본에서 되살릴 수 있는 태그와 메모의 수. 지금 DB를 열 수 없을 때도 쓴다.
+/// 사본에서 되살릴 수 있는 항목의 수. 지금 DB를 열 수 없을 때도 쓴다.
 /// 파일을 바꾸거나 만들지 않는다. 온전하다고 확인하지 못하면 오류를 낸다.
 pub fn restorable(copy: &Path) -> Result<usize> {
     Ok(peek(copy)?.1.len())
 }
 
-/// 사본을 만든 날과 사본의 태그와 메모, `check_usable`의 지문. 사본 파일만 읽고, 옆에 다른
+/// 사본을 만든 날과 사본의 항목, `check_usable`의 지문. 사본 파일만 읽고, 옆에 다른
 /// 파일도 만들지 않는다.
 fn peek(copy: &Path) -> Result<(Option<String>, Vec<Annotation>, u64)> {
     if !db::has_content(copy)? {
@@ -217,8 +219,8 @@ pub fn replace(conn: &Connection, copy: &Path) -> Result<()> {
     write(&from, &mut to, &today)
 }
 
-/// 태그와 메모가 없는 DB를 사본의 내용으로 되돌린다. 하나라도 있으면 거부한다.
-/// 폴더와 파일 목록도 사본의 것으로 바뀌므로, 사본을 만든 뒤에 등록한 폴더는 다시
+/// 항목이 없는 DB를 사본의 내용으로 되돌린다. 하나라도 있으면 거부한다.
+/// 등록 폴더와 파일 목록도 사본의 것으로 바뀌므로, 사본을 만든 뒤에 등록한 폴더는 다시
 /// 등록해야 한다. 파일 번호도 바뀌므로 화면은 목록을 다시 읽어야 한다. 이전 번호로 태그나
 /// 메모를 저장하면 다른 파일에 붙을 수 있다. 실패하면 지금 DB는 그대로다.
 pub fn restore(conn: &mut Connection, copy: &Path) -> Result<()> {
@@ -233,10 +235,11 @@ pub fn restore(conn: &mut Connection, copy: &Path) -> Result<()> {
         return Err(Error::NoBackup);
     }
     check_usable(&from)?;
+    let copy_has_folders = has_folders(&from)?;
     drop(from);
 
     conn.execute("ATTACH ?1 AS copy", [path])?;
-    let moved = move_rows(conn);
+    let moved = move_rows(conn, copy_has_folders);
     if moved.is_ok() {
         // 표시를 지우지 못해도 복구는 끝났다. 다음 `daily`가 한 번 더 물을 뿐이다.
         let _ = conn.execute_batch("DROP TABLE IF EXISTS copy.kept");
@@ -247,7 +250,7 @@ pub fn restore(conn: &mut Connection, copy: &Path) -> Result<()> {
     Ok(detached?)
 }
 
-fn move_rows(conn: &mut Connection) -> Result<()> {
+fn move_rows(conn: &mut Connection, copy_has_folders: bool) -> Result<()> {
     // 확인한 뒤에 다른 연결이 태그를 달지 못하게 쓰기 잠금부터 잡는다.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if !annotations(&tx)?.is_empty() {
@@ -255,7 +258,10 @@ fn move_rows(conn: &mut Connection) -> Result<()> {
     }
     // 참조하는 표를 먼저 비우고 나중에 채운다.
     tx.execute_batch(
-        "DELETE FROM main.file_tags;
+        "DELETE FROM main.notes;
+         DELETE FROM main.folder_files;
+         DELETE FROM main.folders;
+         DELETE FROM main.file_tags;
          DELETE FROM main.tags;
          DELETE FROM main.files;
          DELETE FROM main.roots;
@@ -264,6 +270,13 @@ fn move_rows(conn: &mut Connection) -> Result<()> {
          INSERT INTO main.tags SELECT * FROM copy.tags;
          INSERT INTO main.file_tags SELECT * FROM copy.file_tags;",
     )?;
+    if copy_has_folders {
+        tx.execute_batch(
+            "INSERT INTO main.folders SELECT * FROM copy.folders;
+             INSERT INTO main.folder_files SELECT * FROM copy.folder_files;
+             INSERT INTO main.notes SELECT * FROM copy.notes;",
+        )?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -302,13 +315,39 @@ pub fn today(conn: &Connection) -> Result<String> {
     Ok(conn.query_row("SELECT date('now', 'localtime')", [], |r| r.get(0))?)
 }
 
-/// 파일 하나에 달린 태그 하나, 또는 메모.
+/// 항목 하나. 폴더와 노트는 파일과 상관없으므로 `path_key`가 비고 `file`이 없다.
 struct Annotation {
     path_key: String,
     /// 드라이브 번호와 파일 ID.
     file: Option<(i64, Vec<u8>)>,
-    /// 태그의 키. 메모는 `None`이다. 철자나 메모를 고친 것은 잃은 것이 아니다.
-    tag: Option<String>,
+    item: Item,
+}
+
+/// 같은 항목인지 알아보는 값. 철자, 메모, 폴더 이름, 노트의 내용을 고치거나 폴더의 자리를
+/// 바꾼 것은 잃은 것이 아니므로 넣지 않는다.
+#[derive(PartialEq, Eq, Hash)]
+enum Item {
+    /// 태그의 키.
+    Tag(String),
+    Memo,
+    /// 파일이 든 폴더의 uid.
+    InFolder(Vec<u8>),
+    Folder(Vec<u8>),
+    Note(Vec<u8>),
+}
+
+/// 정리용 폴더와 노트의 표가 있는 DB인지. 버전 1에만 없다. 그 뒤 버전인데 표가 없으면
+/// 폴더가 없다고 보지 않고 손상으로 다룬다.
+fn has_folders(conn: &Connection) -> Result<bool> {
+    if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 1 {
+        return Ok(false);
+    }
+    for table in ["folders", "folder_files", "notes"] {
+        if !has_table(conn, table)? {
+            return Err(Error::DamagedDatabase);
+        }
+    }
+    Ok(true)
 }
 
 fn annotations(conn: &Connection) -> Result<Vec<Annotation>> {
@@ -317,28 +356,61 @@ fn annotations(conn: &Connection) -> Result<Vec<Annotation>> {
          FROM file_tags ft JOIN files f ON f.id = ft.file_id JOIN tags t ON t.id = ft.tag_id
          UNION ALL SELECT path_key, volume_serial, file_id, NULL FROM files WHERE memo <> ''",
     )?;
-    let rows = stmt.query_map([], |r| {
+    let on_file = |r: &Row<'_>, item| {
         let (volume, id): (Option<_>, Option<_>) = (r.get(1)?, r.get(2)?);
         Ok(Annotation {
             path_key: r.get(0)?,
             file: volume.zip(id),
-            tag: r.get(3)?,
+            item,
+        })
+    };
+    let rows = stmt.query_map([], |r| {
+        let tag: Option<_> = r.get(3)?;
+        on_file(r, tag.map_or(Item::Memo, Item::Tag))
+    })?;
+    let mut found = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    if !has_folders(conn)? {
+        return Ok(found);
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT f.path_key, f.volume_serial, f.file_id, d.uid
+         FROM folder_files l JOIN files f ON f.id = l.file_id JOIN folders d ON d.id = l.folder_id",
+    )?;
+    for row in stmt.query_map([], |r| on_file(r, Item::InFolder(r.get(3)?)))? {
+        found.push(row?);
+    }
+    let mut stmt =
+        conn.prepare("SELECT 'folder', uid FROM folders UNION ALL SELECT 'note', uid FROM notes")?;
+    let rows = stmt.query_map([], |r| {
+        let (kind, uid): (String, _) = (r.get(0)?, r.get(1)?);
+        Ok(Annotation {
+            path_key: String::new(),
+            file: None,
+            item: if kind == "folder" {
+                Item::Folder(uid)
+            } else {
+                Item::Note(uid)
+            },
         })
     })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    for row in rows {
+        found.push(row?);
+    }
+    Ok(found)
 }
 
 /// `saved` 중에서 같은 파일의 같은 항목이 `now`에 없는 것의 수.
 /// DB를 새로 만들면 같은 번호가 다른 파일에 붙으므로 행 번호로 비교하지 않는다.
 fn count_lost(saved: &[Annotation], now: &[Annotation]) -> usize {
-    let paths: HashSet<_> = now.iter().map(|a| (&a.path_key, &a.tag)).collect();
+    let paths: HashSet<_> = now.iter().map(|a| (&a.path_key, &a.item)).collect();
     let files: HashSet<_> = now
         .iter()
-        .filter_map(|a| Some((a.file.as_ref()?, &a.tag)))
+        .filter_map(|a| Some((a.file.as_ref()?, &a.item)))
         .collect();
     let remains = |a: &&Annotation| {
-        let same_file = |file| files.contains(&(file, &a.tag));
-        paths.contains(&(&a.path_key, &a.tag)) || a.file.as_ref().is_some_and(same_file)
+        let same_file = |file| files.contains(&(file, &a.item));
+        paths.contains(&(&a.path_key, &a.item)) || a.file.as_ref().is_some_and(same_file)
     };
     saved.len() - saved.iter().filter(remains).count()
 }
@@ -418,12 +490,20 @@ fn check_usable(conn: &Connection) -> Result<u64> {
     // SQLite는 깨진 글자를 손상으로 보지 않으므로 앱이 읽는 글자를 모두 읽어 본다. 읽지
     // 못하면 이 DB로는 계속 쓸 수 없어 손상된 것으로 다룬다.
     let mut stamp = DefaultHasher::new();
-    for sql in [
+    let mut queries = vec![
         "SELECT id, path, active FROM roots",
         "SELECT id, path, name, name_key, path_key, memo FROM files",
         "SELECT id, name, name_key FROM tags",
         "SELECT file_id, tag_id FROM file_tags",
-    ] {
+    ];
+    if has_folders(conn)? {
+        queries.extend([
+            "SELECT id, uid, parent_id, name FROM folders",
+            "SELECT folder_id, file_id FROM folder_files",
+            "SELECT id, uid, folder_id, title, body FROM notes",
+        ]);
+    }
+    for sql in queries {
         sql.hash(&mut stamp);
         let mut stmt = conn.prepare(sql)?;
         let columns = stmt.column_count();
@@ -432,6 +512,9 @@ fn check_usable(conn: &Connection) -> Result<u64> {
             for i in 0..columns {
                 match row.get_ref(i)? {
                     ValueRef::Integer(value) => value.hash(&mut stamp),
+                    // STRICT 표이므로 글자가 있을 열에는 나오지 않는다.
+                    ValueRef::Blob(value) => value.hash(&mut stamp),
+                    ValueRef::Null => "NULL".hash(&mut stamp),
                     value => value
                         .as_str()
                         .map_err(|_| Error::DamagedDatabase)?

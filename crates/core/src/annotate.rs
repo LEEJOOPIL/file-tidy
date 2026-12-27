@@ -3,16 +3,12 @@
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
-use crate::{Error, Result, text::search_key};
+use crate::{Error, Result, search::VISIBLE, text::search_key};
 
 /// 태그를 단다. 이미 달려 있으면 그대로 둔다. 대소문자나 정규화 형태만 다른 태그는
 /// 하나로 보고, 쓰는 파일이 있는 동안에는 처음 적은 철자를 유지한다.
 pub fn add_tag(conn: &mut Connection, file_id: i64, name: &str) -> Result<()> {
-    let name = name.trim();
-    let breaks_line = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
-    if name.is_empty() || name.contains(breaks_line) {
-        return Err(Error::InvalidTagName);
-    }
+    let name = one_line(name).ok_or(Error::InvalidTagName)?;
     let key = search_key(name);
     let tx = begin(conn, file_id)?;
     tx.execute(
@@ -26,6 +22,13 @@ pub fn add_tag(conn: &mut Connection, file_id: i64, name: &str) -> Result<()> {
     )?;
     tx.commit()?;
     Ok(())
+}
+
+/// 앞뒤 공백을 뺀 이름. 비었거나 한 줄로 보일 수 없으면 `None`이다.
+pub(crate) fn one_line(name: &str) -> Option<&str> {
+    let name = name.trim();
+    let breaks_line = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    (!name.is_empty() && !name.contains(breaks_line)).then_some(name)
 }
 
 /// 태그를 뗀다. 달려 있지 않으면 그대로 둔다.
@@ -57,23 +60,22 @@ pub fn tags(conn: &Connection, file_id: i64) -> Result<Vec<String>> {
     Ok(names.collect::<rusqlite::Result<_>>()?)
 }
 
-/// 태그와, 등록된 폴더에서 그 태그가 달린 파일의 수.
+/// 태그와, 검색에 나오는 파일 중 그 태그가 달린 것의 수.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagCount {
     pub name: String,
     pub files: u32,
 }
 
-/// 등록된 폴더의 파일에 달린 모든 태그. 검색과 똑같이 사라진 파일도 센다. 저장된 철자를
-/// 검색 키 순서로 돌려준다.
+/// 등록된 폴더나 정리용 폴더의 파일에 달린 모든 태그. 검색과 똑같이 사라진 파일도 센다.
+/// 저장된 철자를 검색 키 순서로 돌려준다.
 pub fn all_tags(conn: &Connection) -> Result<Vec<TagCount>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT t.name, count(*) FROM file_tags ft
          JOIN tags t ON t.id = ft.tag_id
          JOIN files f ON f.id = ft.file_id
-         JOIN roots r ON r.id = f.root_id
-         WHERE r.active = 1 GROUP BY t.id ORDER BY t.name_key",
-    )?;
+         WHERE {VISIBLE} GROUP BY t.id ORDER BY t.name_key"
+    ))?;
     let tags = stmt.query_map([], |r| {
         Ok(TagCount {
             name: r.get(0)?,

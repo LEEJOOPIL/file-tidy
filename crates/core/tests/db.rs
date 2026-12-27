@@ -72,7 +72,105 @@ fn new_db_has_schema_and_settings() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(tables, ["file_tags", "files", "roots", "tags"]);
+    let expected = [
+        "file_tags",
+        "files",
+        "folder_files",
+        "folders",
+        "notes",
+        "roots",
+        "tags",
+    ];
+    assert_eq!(tables, expected);
+}
+
+/// 버전 1 프로그램이 만든 DB. 파일 `a`에 태그와 메모가 있다.
+fn put_v1_db(path: &Path) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(include_str!("schema_v1.sql")).unwrap();
+    conn.close().unwrap();
+}
+
+/// 모든 표와 인덱스를 만든 SQL.
+fn schema(conn: &Connection) -> Vec<String> {
+    conn.prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// 파일 `a`의 메모와 태그.
+fn annotated(conn: &Connection) -> (String, String) {
+    let sql = "SELECT f.memo, t.name FROM files f
+               JOIN file_tags ft ON ft.file_id = f.id JOIN tags t ON t.id = ft.tag_id
+               WHERE f.path = 'a'";
+    conn.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+}
+
+#[test]
+fn version_1_db_gets_new_tables_and_keeps_tags_and_memos() {
+    let (_dir, path) = temp_db();
+    put_v1_db(&path);
+    // 두 번째는 이미 새 버전이 된 DB를 여는 경우다.
+    for _ in 0..2 {
+        let conn = db::open(&path).unwrap();
+        assert_eq!(pragma(&conn, "user_version"), SCHEMA_VERSION.to_string());
+        assert_eq!(annotated(&conn), ("메모".into(), "계약".into()));
+        let (_new_dir, new) = temp_db();
+        assert_eq!(schema(&conn), schema(&db::open(&new).unwrap()));
+        conn.close().unwrap();
+    }
+}
+
+/// 새 표를 만들다 실패하면 이전 버전의 프로그램으로도 열 수 있게 그대로 남아야 한다.
+#[test]
+fn failed_migration_leaves_the_version_1_db_as_it_was() {
+    let (_dir, path) = temp_db();
+    put_v1_db(&path);
+    // 앞의 표를 만든 다음 마지막 표에서 실패한다.
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE notes (other)").unwrap();
+    let before = schema(&conn);
+    conn.close().unwrap();
+
+    assert!(matches!(db::open(&path), Err(Error::Sqlite(_))));
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(pragma(&conn, "user_version"), "1");
+    assert_eq!(schema(&conn), before);
+    assert_eq!(annotated(&conn), ("메모".into(), "계약".into()));
+
+    conn.execute_batch("DROP TABLE notes").unwrap();
+    conn.close().unwrap();
+    let conn = db::open(&path).unwrap();
+    assert_eq!(annotated(&conn), ("메모".into(), "계약".into()));
+}
+
+#[test]
+fn folders_and_files_in_use_cannot_be_deleted() {
+    let (_dir, path) = temp_db();
+    let conn = db::open(&path).unwrap();
+    conn.execute_batch(
+        "INSERT INTO roots (id, path) VALUES (1, '/r');
+         INSERT INTO files (id, root_id, path, name, name_key, path_key, size, modified_ms)
+         VALUES (1, 1, '/r/f', 'f', 'f', '/r/f', 0, 0);
+         INSERT INTO folders (id, parent_id, name) VALUES (1, NULL, '위'), (2, 1, '안'), (3, 1, '안');
+         INSERT INTO folder_files (folder_id, file_id) VALUES (2, 1);
+         INSERT INTO notes (folder_id, title) VALUES (3, '노트');",
+    )
+    .unwrap();
+    for sql in [
+        "DELETE FROM files",
+        "DELETE FROM folders WHERE id = 1",
+        "DELETE FROM folders WHERE id = 2",
+        "DELETE FROM folders WHERE id = 3",
+        "INSERT INTO folder_files (folder_id, file_id) VALUES (2, 1)",
+        "UPDATE folders SET uid = (SELECT uid FROM folders WHERE id = 1) WHERE id = 2",
+    ] {
+        assert!(conn.execute(sql, []).is_err(), "{sql}");
+    }
 }
 
 #[test]

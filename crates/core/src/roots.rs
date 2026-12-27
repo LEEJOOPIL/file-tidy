@@ -147,7 +147,7 @@ pub fn is_within(path: &Path, folder: &Path, ignore_case: bool) -> bool {
 }
 
 /// 현재 운영체제의 규칙으로 비교한다. Windows는 대소문자를 구별하지 않는다.
-fn within(path: &Path, folder: &Path) -> bool {
+pub(crate) fn within(path: &Path, folder: &Path) -> bool {
     is_within(path, folder, cfg!(windows))
 }
 

@@ -887,7 +887,16 @@ fn copy_with_a_negative_version_is_still_compared() {
 /// 모든 표의 모든 값.
 fn dump(conn: &Connection) -> Vec<String> {
     let mut rows = Vec::new();
-    for table in ["roots", "files", "tags", "file_tags"] {
+    let tables = [
+        "roots",
+        "files",
+        "tags",
+        "file_tags",
+        "folders",
+        "folder_files",
+        "notes",
+    ];
+    for table in tables {
         let mut stmt = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
         let columns = stmt.column_count();
         let mut found = stmt.query([]).unwrap();
@@ -925,7 +934,10 @@ fn lost_db_is_restored_from_the_copy() {
     assert_eq!(bytes(&old.copy()), before);
     let tables = "SELECT group_concat(name) FROM
                   (SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name)";
-    assert_eq!(text(&new.conn, tables), "file_tags,files,roots,tags");
+    assert_eq!(
+        text(&new.conn, tables),
+        "file_tags,files,folder_files,folders,notes,roots,tags"
+    );
 
     new.tag(id, "복구 뒤");
     let next = daily(&new.conn, &old.copy()).unwrap();
@@ -951,6 +963,251 @@ fn restore_refuses_a_db_with_tags_or_memos() {
         assert!(matches!(result, Err(Error::HasAnnotations)), "{result:?}");
         assert_eq!(dump(&new.conn), before);
     }
+}
+
+impl Fixture {
+    /// 폴더 '위'와 그 안의 '안', '안'에 든 파일 `b`와 노트가 있고 사본도 만든 상태. 태그와
+    /// 메모는 없다. 사본의 날짜는 지난날이다.
+    fn with_folders() -> Self {
+        let f = Self::new();
+        let b = f.file("b");
+        // 안쪽 폴더의 번호가 더 작아도 되살아나야 한다.
+        f.conn
+            .execute_batch(&format!(
+                "INSERT INTO folders (id, name) VALUES (5, '위');
+                 INSERT INTO folders (id, parent_id, name) VALUES (2, 5, '안');
+                 INSERT INTO folder_files VALUES (2, {b});
+                 INSERT INTO notes (id, folder_id, title, body) VALUES (3, 2, '제목', '본문');"
+            ))
+            .unwrap();
+        assert_eq!(f.daily(), Outcome::Made);
+        f.set_day("2000-01-01");
+        f
+    }
+
+    /// 견준 결과의 사본의 수, 잃은 수, 지금 수.
+    fn compared(&self) -> (usize, usize, usize) {
+        let c = compare(&self.conn, &self.copy()).unwrap();
+        (c.saved, c.lost, c.now)
+    }
+}
+
+#[test]
+fn folders_links_and_notes_are_restored() {
+    let old = Fixture::with_folders();
+    // 폴더 둘, 연결 하나, 노트 하나.
+    assert_eq!(restorable(&old.copy()).unwrap(), 4);
+    let mut new = Fixture::new();
+    new.file("c");
+    let kept = Outcome::Kept { lost: 4, total: 4 };
+    assert_eq!(daily(&new.conn, &old.copy()).unwrap(), kept);
+    restore(&mut new.conn, &old.copy()).unwrap();
+    assert_eq!(dump(&new.conn), dump(&old.conn));
+    assert_eq!(compare(&new.conn, &old.copy()).unwrap().lost, 0);
+}
+
+#[test]
+fn editing_folders_and_notes_loses_nothing_but_removing_does() {
+    let f = Fixture::with_folders();
+    assert_eq!(f.compared(), (4, 0, 4));
+    f.conn
+        .execute_batch(
+            "UPDATE folders SET name = name || ' 고침', parent_id = NULL;
+             UPDATE notes SET title = '고침', body = '';
+             UPDATE files SET path = 'B', path_key = 'b';",
+        )
+        .unwrap();
+    assert_eq!(f.compared(), (4, 0, 4));
+
+    // 같은 번호와 이름으로 다시 만들어도 다른 노트다.
+    f.conn
+        .execute_batch(
+            "DELETE FROM notes; INSERT INTO notes (id, folder_id, title) VALUES (3, 2, '고침');",
+        )
+        .unwrap();
+    assert_eq!(f.compared(), (4, 1, 4));
+    // 연결은 폴더와 파일이 모두 같아야 한다.
+    f.conn
+        .execute_batch("UPDATE folder_files SET folder_id = 5")
+        .unwrap();
+    assert_eq!(f.compared(), (4, 2, 4));
+    f.conn
+        .execute_batch(
+            "UPDATE folder_files SET folder_id = 2; UPDATE files SET path_key = '다른 곳';",
+        )
+        .unwrap();
+    assert_eq!(f.compared(), (4, 2, 4));
+    f.conn
+        .execute_batch("DELETE FROM folder_files; DELETE FROM notes; DELETE FROM folders;")
+        .unwrap();
+    assert_eq!(f.compared(), (4, 4, 0));
+    assert_eq!(f.daily(), Outcome::Kept { lost: 4, total: 4 });
+}
+
+/// 옮긴 파일은 경로가 달라도 파일 ID로 알아본다.
+#[test]
+fn link_to_a_moved_file_is_not_lost() {
+    let f = Fixture::with_folders();
+    f.set_id(1, (1, 7));
+    assert_eq!(f.daily(), Outcome::Made);
+    f.conn
+        .execute("UPDATE files SET path_key = '옮긴 곳'", [])
+        .unwrap();
+    assert_eq!(f.compared(), (4, 0, 4));
+    f.set_id(1, (1, 8));
+    assert_eq!(f.compared(), (4, 1, 4));
+}
+
+#[test]
+fn restore_refuses_a_db_with_only_a_folder() {
+    let old = Fixture::with_old_copy();
+    let mut new = Fixture::new();
+    new.conn
+        .execute("INSERT INTO folders (name) VALUES ('폴더')", [])
+        .unwrap();
+    let before = dump(&new.conn);
+    let result = restore(&mut new.conn, &old.copy());
+    assert!(matches!(result, Err(Error::HasAnnotations)), "{result:?}");
+    assert_eq!(dump(&new.conn), before);
+}
+
+/// 버전 1 프로그램이 만든 사본을 둔다. 파일 `a`에 태그와 메모가 있고 날짜는 지난날이다.
+fn put_v1_copy(path: &Path) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(include_str!("schema_v1.sql")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE backup (day TEXT NOT NULL) STRICT;
+         INSERT INTO backup VALUES ('2000-01-01');",
+    )
+    .unwrap();
+    conn.close().unwrap();
+}
+
+#[test]
+fn version_1_copy_is_compared_and_updated() {
+    let f = Fixture::with_folders();
+    put(&f.copy(), b"");
+    put_v1_copy(&f.copy());
+    // 지금 DB에는 파일 `a`가 없다.
+    assert_eq!(f.compared(), (2, 2, 4));
+    let mut f = f;
+    let a = f.file("a");
+    f.tag(a, "계약");
+    set_memo(&f.conn, a, "", "메모").unwrap();
+    assert_eq!(f.compared(), (2, 0, 6));
+    assert_eq!(f.daily(), Outcome::Made);
+    assert_eq!(dump(&open_copy(&f.copy())), dump(&f.conn));
+    assert_eq!(f.compared(), (6, 0, 6));
+}
+
+#[test]
+fn version_1_copy_is_restored() {
+    let mut f = Fixture::new();
+    f.file("b");
+    put_v1_copy(&f.copy());
+    let before = bytes(&f.copy());
+    assert_eq!(restorable(&f.copy()).unwrap(), 2);
+    assert_eq!(f.daily(), Outcome::Kept { lost: 2, total: 2 });
+    let copy = f.copy();
+    put(&copy, &before);
+    restore(&mut f.conn, &copy).unwrap();
+    assert_eq!(f.content(), ["a#계약", "a=메모"]);
+    // 사본은 버전 1 그대로이고, 되살린 DB는 새 표를 쓸 수 있다.
+    assert_eq!(bytes(&copy), before);
+    let folder = file_tidy_core::organize::add_folder(&mut f.conn, None, "폴더").unwrap();
+    f.conn
+        .execute("INSERT INTO folder_files VALUES (?1, 1)", [folder])
+        .unwrap();
+    assert_eq!(f.daily(), Outcome::Made);
+    assert_eq!(f.compared(), (4, 0, 4));
+}
+
+/// 버전 1과 달리, 버전 2인데 새 표가 없으면 폴더와 노트를 잃은 것이다.
+#[test]
+fn missing_new_table_is_damage() {
+    for table in ["folder_files", "notes", "folders"] {
+        let sql = format!("PRAGMA foreign_keys = OFF; DROP TABLE {table};");
+        let f = Fixture::with_folders();
+        open_copy(&f.copy()).execute_batch(&sql).unwrap();
+        let before = bytes(&f.copy());
+        for result in [
+            daily(&f.conn, &f.copy()).map(drop),
+            compare(&f.conn, &f.copy()).map(drop),
+        ] {
+            assert!(
+                matches!(result, Err(Error::DamagedBackup)),
+                "{table}: {result:?}"
+            );
+        }
+        let mut new = Fixture::new();
+        for result in [
+            restorable(&f.copy()).map(drop),
+            restore(&mut new.conn, &f.copy()),
+        ] {
+            assert!(
+                matches!(result, Err(Error::DamagedDatabase)),
+                "{table}: {result:?}"
+            );
+        }
+        assert_eq!(bytes(&f.copy()), before, "{table}");
+
+        let f = Fixture::with_folders();
+        f.conn.execute_batch(&sql).unwrap();
+        for result in [
+            daily(&f.conn, &f.copy()).map(drop),
+            compare(&f.conn, &f.copy()).map(drop),
+            replace(&f.conn, &f.copy()),
+        ] {
+            assert!(
+                matches!(result, Err(Error::DamagedDatabase)),
+                "{table}: {result:?}"
+            );
+        }
+        assert_eq!(restorable(&f.copy()).unwrap(), 4, "{table}");
+    }
+}
+
+#[test]
+fn unreadable_folders_and_notes_are_not_restorable() {
+    for sql in [
+        "UPDATE folders SET name = CAST(x'2fff41' AS TEXT)",
+        "UPDATE notes SET title = CAST(x'2fff41' AS TEXT)",
+        "UPDATE notes SET body = CAST(x'2fff41' AS TEXT)",
+        "PRAGMA foreign_keys = OFF; INSERT INTO folder_files VALUES (2, 99)",
+        "PRAGMA foreign_keys = OFF; UPDATE notes SET folder_id = 99",
+        "PRAGMA foreign_keys = OFF; UPDATE folders SET parent_id = 99",
+    ] {
+        let f = Fixture::with_folders();
+        open_copy(&f.copy()).execute_batch(sql).unwrap();
+        let result = restorable(&f.copy());
+        assert!(
+            matches!(result, Err(Error::DamagedDatabase)),
+            "{sql}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn stamp_covers_folders_links_and_notes() {
+    let f = Fixture::with_folders();
+    let stamp = || compare(&f.conn, &f.copy()).unwrap().stamp;
+    let mut seen = vec![stamp()];
+    assert_eq!(stamp(), seen[0]);
+    for sql in [
+        "UPDATE folders SET name = '바꾼 이름' WHERE id = 2",
+        "UPDATE folders SET parent_id = NULL WHERE id = 2",
+        "UPDATE folders SET uid = randomblob(16) WHERE id = 2",
+        "UPDATE folder_files SET folder_id = 5",
+        "UPDATE notes SET folder_id = 5",
+        "UPDATE notes SET title = '바꾼 제목'",
+        "UPDATE notes SET body = '바꾼 본문'",
+        "UPDATE notes SET uid = randomblob(16)",
+    ] {
+        f.conn.execute(sql, []).unwrap();
+        seen.push(stamp());
+    }
+    let different: std::collections::HashSet<_> = seen.iter().collect();
+    assert_eq!(different.len(), seen.len(), "{seen:?}");
 }
 
 /// 다른 연결이 저장하는 중이면 기다렸다가, 새로 생긴 태그를 보고 멈춰야 한다.

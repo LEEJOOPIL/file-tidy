@@ -13,7 +13,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior, config::Db
 use crate::{Error, Result};
 
 /// 이 프로그램이 다루는 스키마 버전(`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// 다른 프로그램의 DB와 구별하는 표시(`PRAGMA application_id`). 값은 "FTDY".
 const APPLICATION_ID: i64 = 0x4654_4459;
@@ -55,7 +55,31 @@ CREATE TABLE file_tags (
 ) STRICT, WITHOUT ROWID;
 ";
 
-/// DB를 열고, 없으면 만든다. 더 새로운 버전이거나 이 프로그램의 DB가 아니면
+// 앱 안의 정리용 폴더와 노트. 버전 1의 표는 바꾸지 않는다.
+// uid는 이름을 바꾸거나 DB를 새로 만든 뒤에도 같은 폴더나 노트인지 알아보려는 것이다.
+const SCHEMA_V2: &str = "
+CREATE TABLE folders (
+    id        INTEGER PRIMARY KEY,
+    uid       BLOB NOT NULL UNIQUE DEFAULT (randomblob(16)),
+    parent_id INTEGER REFERENCES folders (id), -- 맨 위 폴더는 NULL
+    name      TEXT NOT NULL
+) STRICT;
+CREATE TABLE folder_files (
+    folder_id INTEGER NOT NULL REFERENCES folders (id),
+    file_id   INTEGER NOT NULL REFERENCES files (id),
+    PRIMARY KEY (folder_id, file_id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX folder_files_by_file ON folder_files (file_id);
+CREATE TABLE notes (
+    id        INTEGER PRIMARY KEY,
+    uid       BLOB NOT NULL UNIQUE DEFAULT (randomblob(16)),
+    folder_id INTEGER NOT NULL REFERENCES folders (id),
+    title     TEXT NOT NULL,
+    body      TEXT NOT NULL DEFAULT ''
+) STRICT;
+";
+
+/// DB를 열고, 없으면 만든다. 이전 버전이면 새 표를 더한다. 더 새로운 버전이거나 이 프로그램의 DB가 아니면
 /// 파일을 바꾸지 않고 오류를 낸다.
 pub fn open(path: &Path) -> Result<Connection> {
     // 새 DB의 첫 쪽은 -wal보다 먼저 쓰인다. 다른 프로세스가 만드는 중인 DB를 거부하지
@@ -90,9 +114,14 @@ pub fn open(path: &Path) -> Result<Connection> {
     conn.pragma_update(None, "journal_mode", "wal")?;
     // 두 프로세스가 동시에 만들 수 있으므로 쓰기 잠금을 잡은 뒤 버전을 다시 본다.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if check(&tx)? == 0 {
+    let version = check(&tx)?;
+    if version == 0 {
         tx.execute_batch(SCHEMA_V1)?;
         tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+    }
+    // 손상되어 음수가 된 버전은 어떤 표가 있는지 알 수 없어 고치지 않는다.
+    if (0..SCHEMA_VERSION).contains(&version) {
+        tx.execute_batch(SCHEMA_V2)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     tx.commit()?;
