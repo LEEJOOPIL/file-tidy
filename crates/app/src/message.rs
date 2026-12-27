@@ -158,7 +158,15 @@ pub fn open_failed(error: &Error, has_backup: bool) -> Message {
         );
     }
     let read_only = sqlite_code(error) == Some(READ_ONLY);
+    let no_copy = matches!(error, Error::NoCopyBeforeUpgrade(_));
     let (title, body) = match error {
+        Error::NoCopyBeforeUpgrade(cause) => (
+            "새 버전으로 바꾸기 전에 사본을 남기지 못했습니다",
+            format!(
+                "{} 정리한 내용은 그대로 있고, 아무것도 바꾸지 않았습니다. 디스크에 빈 공간이 있는지, 데이터 폴더에 파일을 만들 수 있는지 확인한 뒤 앱을 다시 켜 주세요. 데이터 폴더의 파일은 옮기거나 지우지 마세요.",
+                reason(cause)
+            ),
+        ),
         Error::NewerVersion { .. } => (
             "더 새로운 버전의 목록입니다",
             "이 프로그램의 더 새로운 버전이 만든 목록입니다. 최신 버전으로 열어 주세요.".into(),
@@ -186,7 +194,7 @@ pub fn open_failed(error: &Error, has_backup: bool) -> Message {
         title,
         body: vec![body],
         steps: vec![],
-        open_folder: read_only,
+        open_folder: read_only || no_copy,
     }
 }
 
@@ -940,6 +948,7 @@ fn reason(error: &Error) -> String {
             None => "DB의 내용을 읽지 못했습니다.",
         },
         Error::BackupIo(_) => "백업 파일을 읽거나 쓰지 못했습니다.",
+        Error::NoCopyBeforeUpgrade(cause) => return reason(cause),
         _ => return format!("{error}."),
     };
     text.into()
@@ -1028,6 +1037,8 @@ mod tests {
             Error::DamagedBackup,
             Error::BackupIo(io::Error::other("english").into()),
             Error::NoBackup,
+            Error::NoCopyBeforeUpgrade(Box::new(Error::Io(io::Error::other("english")))),
+            Error::NoCopyBeforeUpgrade(Box::new(Error::DamagedBackup)),
             Error::HasAnnotations,
         ];
         for error in &errors {
@@ -1058,6 +1069,7 @@ mod tests {
                 | Error::DamagedBackup
                 | Error::BackupIo(_)
                 | Error::NoBackup
+                | Error::NoCopyBeforeUpgrade(_)
                 | Error::HasAnnotations => {}
             }
         }
@@ -1118,6 +1130,23 @@ mod tests {
         ] {
             assert!(text.contains(part), "{part}: {text}");
         }
+    }
+
+    /// 왜 멈췄는지와, 정리한 내용은 그대로라는 것을 알 수 있어야 한다.
+    #[test]
+    fn missing_copy_before_an_upgrade_is_explained() {
+        let full = Error::Io(ErrorKind::StorageFull.into());
+        let m = open_failed(&Error::NoCopyBeforeUpgrade(Box::new(full)), true);
+        let text = all_text(&m);
+        for part in [
+            "사본을 남기지 못했습니다",
+            "디스크에 남은 공간이 없습니다",
+            "바꾸지 않았습니다",
+            "다시 켜 주세요",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(m.open_folder);
     }
 
     /// 머리말이 깨진 DB도 다른 프로그램의 DB로 보인다.

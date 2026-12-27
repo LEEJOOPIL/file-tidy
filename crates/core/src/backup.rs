@@ -90,6 +90,72 @@ pub fn daily(conn: &Connection, copy: &Path) -> Result<Outcome> {
     Ok(Outcome::Made)
 }
 
+/// 버전이 `version`인 DB의 구조를 바꾸기 전에 `meta-v1.db`처럼 버전을 적은 사본을 남긴다.
+/// `daily`의 사본은 새 구조로 바뀌어 이전 버전으로 열 수 없으므로 따로 둔다. 부르는 쪽은 그동안
+/// 다른 연결이 쓰지 못하게 쓰기 잠금을 잡고 있어야 한다.
+///
+/// 이미 있는 사본에는 지금 DB에서 지운 것이 있을 수 있어 덮거나 지우지 않는다. 내용이 같으면 그
+/// 사본으로 충분하고, 다르거나 읽을 수 없으면 `meta-v1-2.db`처럼 다음 이름으로 하나 더 만든다.
+///
+/// 지금 DB가 손상되었으면 그 오류를 그대로 낸다. 나머지는 모두 `NoCopyBeforeUpgrade`다.
+pub(crate) fn before_upgrade(db: &Path, version: i64) -> Result<()> {
+    let failed = |e| Error::NoCopyBeforeUpgrade(Box::new(e));
+    // 쓰기 잠금을 잡은 연결은 백업의 원본이 될 수 없어 읽는 연결을 따로 연다. -wal까지 읽는다.
+    let (from, _) = db::connect(db, OpenFlags::empty()).map_err(failed)?;
+    let stamp = check_usable(&from)?;
+    keep_old(&from, db, version, stamp).map_err(failed)
+}
+
+// 앱의 데이터 폴더에 이 함수가 만드는 임시 파일만 옮기고 지운다. 사용자 파일이 아니므로 허용한다.
+#[allow(clippy::disallowed_methods)]
+fn keep_old(from: &Connection, db: &Path, version: i64, stamp: u64) -> Result<()> {
+    let beside = |suffix: &str| {
+        let mut name = db.file_stem().unwrap_or_default().to_owned();
+        name.push(format!("-v{version}{suffix}"));
+        db.with_file_name(name)
+    };
+    let mut copy = beside(".db");
+    let mut number = 1;
+    loop {
+        match fs::symlink_metadata(&copy) {
+            Err(e) if e.kind() == ErrorKind::NotFound => break,
+            Err(e) => return Err(e.into()),
+            Ok(_) if peek(&copy).is_ok_and(|(_, _, saved)| saved == stamp) => return Ok(()),
+            Ok(_) => number += 1,
+        }
+        copy = beside(&format!("-{number}.db"));
+    }
+
+    // 쓰다 만 파일이 사본으로 보이지 않게, 다 쓰고 검사한 다음에 이름을 바꾼다.
+    let temporary = beside(".tmp");
+    let clear = || {
+        for suffix in [".tmp", ".tmp-journal", ".tmp-wal", ".tmp-shm"] {
+            match fs::remove_file(beside(suffix)) {
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(Error::Io(e)),
+                _ => {}
+            }
+        }
+        Ok(())
+    };
+    clear()?;
+    let save = || {
+        let mut to = Connection::open(&temporary)?;
+        write(from, &mut to, &today(from)?)?;
+        // Windows에서는 열린 파일의 이름을 바꿀 수 없다.
+        to.close().map_err(|(_, e)| e)?;
+        if peek(&temporary)?.2 != stamp {
+            return Err(Error::DamagedBackup);
+        }
+        Ok(fs::rename(&temporary, &copy)?)
+    };
+    let saved = save();
+    if saved.is_err() {
+        // 디스크가 가득 찼을 수 있어 자리를 비운다. 지우지 못해도 다음에 다시 지운다.
+        let _ = clear();
+    }
+    saved
+}
+
 /// 지금 DB와 사본에 든 항목의 수를 견준 결과.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Comparison {

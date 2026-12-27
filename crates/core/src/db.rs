@@ -10,7 +10,7 @@ use std::{
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior, config::DbConfig};
 
-use crate::{Error, Result};
+use crate::{Error, Result, backup};
 
 /// 이 프로그램이 다루는 스키마 버전(`PRAGMA user_version`).
 pub const SCHEMA_VERSION: i64 = 2;
@@ -79,7 +79,7 @@ CREATE TABLE notes (
 ) STRICT;
 ";
 
-/// DB를 열고, 없으면 만든다. 이전 버전이면 새 표를 더한다. 더 새로운 버전이거나 이 프로그램의 DB가 아니면
+/// DB를 열고, 없으면 만든다. 이전 버전이면 같은 폴더에 사본을 남긴 다음 새 표를 더한다. 더 새로운 버전이거나 이 프로그램의 DB가 아니면
 /// 파일을 바꾸지 않고 오류를 낸다.
 pub fn open(path: &Path) -> Result<Connection> {
     // 새 DB의 첫 쪽은 -wal보다 먼저 쓰인다. 다른 프로세스가 만드는 중인 DB를 거부하지
@@ -115,6 +115,10 @@ pub fn open(path: &Path) -> Result<Connection> {
     // 두 프로세스가 동시에 만들 수 있으므로 쓰기 잠금을 잡은 뒤 버전을 다시 본다.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version = check(&tx)?;
+    // 사본을 남기지 못하면 여기서 끝나 DB는 이전 버전 그대로다.
+    if (1..SCHEMA_VERSION).contains(&version) {
+        backup::before_upgrade(path, version)?;
+    }
     if version == 0 {
         tx.execute_batch(SCHEMA_V1)?;
         tx.pragma_update(None, "application_id", APPLICATION_ID)?;
