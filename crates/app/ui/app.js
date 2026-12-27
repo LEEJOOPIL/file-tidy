@@ -102,12 +102,12 @@ function focusTo(target) {
   target.focus();
 }
 
-/** 접어 둔 폴더 칸에 있어 초점을 받지 못하면 검색칸으로 옮긴다. */
+/** 접어 둔 원본 폴더 칸에 있어 초점을 받지 못하면 검색칸으로 옮긴다. */
 function focusOrSearch(target) {
   target?.focus();
   if (!target || document.activeElement !== target) {
     searchBox.focus();
-    // 좁은 창에서 파일 정보를 보는 동안에는 검색칸이 없다.
+    // 앱이 막힌 뒤에 저장하지 못한 글만 보이는 동안에는 검색칸이 없다.
     if (document.activeElement !== searchBox) {
       detailsName.focus();
     }
@@ -175,20 +175,10 @@ onPress(cancelScan, async () => {
   refresh();
 });
 
-// 폴더 목록과 빼기 확인 창.
+// 등록한 원본 폴더의 목록과 빼기 확인 창. 앱 안의 정리용 폴더는 아래에 따로 있다.
 
 const folderPane = byId("folder-pane");
 const folderList = byId("folders");
-/** 폴더 칸을 검색 옆에 둘 만큼 넓은지. style.css의 폭과 같아야 한다. */
-const wide = window.matchMedia("(min-width: 801px)");
-
-/** 좁으면 폴더 칸을 접는다. 등록한 폴더가 없으면 추가할 수 있게 펼쳐 둔다. */
-function fitFolders() {
-  folderPane.open = wide.matches || folderList.children.length === 0;
-}
-
-wide.addEventListener("change", fitFolders);
-
 const removeDialog = byId("remove-dialog");
 let removingId = null;
 
@@ -455,7 +445,12 @@ function showReport(report) {
   // 감추기 전에 초점을 옮겨야 잃지 않는다.
   showUnseen(report.unseen);
   showUnsure(report.unsure);
-  byId("report").hidden = report.unseen === null && report.unsure === null;
+  const none = report.unseen === null && report.unsure === null;
+  byId("report").hidden = none;
+  if (!none) {
+    // 접어 둔 칸에 있으면 알릴 점이 있는지 알 수 없다.
+    folderPane.open = true;
+  }
 }
 
 // 찾은 파일. 이름과 경로는 글자로만 넣는다.
@@ -484,7 +479,7 @@ function showNotOpened(name, text) {
 
 async function handOver(key, name, call) {
   const allowButtons = () => {
-    for (const button of fileRows.querySelectorAll(`[data-key="${key}"]`)) {
+    for (const button of document.querySelectorAll(`button[data-key="${key}"]`)) {
       allow(button, !handing.has(key));
     }
   };
@@ -587,16 +582,20 @@ function cell(tag, role, name, ...content) {
   return made;
 }
 
+function addMark(name, missing) {
+  if (missing) {
+    const mark = element("span", missing);
+    mark.className = "mark";
+    name.append(" ", mark);
+  }
+}
+
 function fileRow(file) {
   const row = document.createElement("tr");
   row.setAttribute("role", "row");
   const name = cell("th", "rowheader", "name", pathElement(file.name));
   name.scope = "row";
-  if (file.missing) {
-    const mark = element("span", file.missing);
-    mark.className = "mark";
-    name.append(" ", mark);
-  }
+  addMark(name, file.missing);
   row.append(
     name,
     cell("td", "cell", "folder", pathElement(file.folder)),
@@ -608,9 +607,17 @@ function fileRow(file) {
       "actions",
       fileButton("열기", file, "open", openFile),
       fileButton("폴더에서 보기", file, "show", showInFolder),
-      fileButton("태그와 메모", file, "details", openDetails),
+      fileButton("태그와 메모", file, "details", () => openDetails(file, () => detailsName.focus())),
     ),
   );
+  // 단추가 아닌 곳을 눌러도 폴더 목록처럼 고르고 연다.
+  const onRow = (action) => (event) => {
+    if (!event.target.closest("button")) {
+      action(file);
+    }
+  };
+  row.addEventListener("click", onRow((file) => openDetails(file)));
+  row.addEventListener("dblclick", onRow(openFile));
   return row;
 }
 
@@ -656,7 +663,11 @@ fileRows.addEventListener("keydown", (event) => {
 
 onPress(byId("not-opened-close"), () => {
   showNotOpened("", "");
-  focusRow(currentRow);
+  if (isSearching()) {
+    focusRow(currentRow);
+  } else {
+    focusItems();
+  }
 });
 
 /** `toNew`면 새로 나온 첫 줄로 초점을 옮긴다. */
@@ -681,11 +692,13 @@ function showFiles(files, toNew) {
   }
 }
 
-// 파일 하나의 정보와 태그, 메모. 고칠 수 있는지는 프로그램이 정한다.
+// 고른 파일의 정보와 태그, 메모, 또는 고른 노트. 고칠 수 있는지는 프로그램이 정한다.
 
 const details = byId("details");
 const detailsName = byId("details-name");
-detailsName.tabIndex = -1;
+const openThis = byId("open-this");
+const showThis = byId("show-this");
+const unlink = byId("unlink");
 const tagList = byId("tags");
 const tagBox = byId("tag-name");
 const addTag = byId("add-tag");
@@ -698,19 +711,36 @@ const memoFailed = byId("memo-failed");
 /** 마지막으로 읽었거나 저장한 메모와, 그 메모를 넣은 칸의 글. 칸은 줄바꿈을 \n으로 바꾼다. */
 let memoOld = "";
 let memoClean = "";
-/** 보이는 파일. */
+const noteTitle = byId("note-title");
+const noteBody = byId("note-body");
+const saveNote = byId("save-note");
+const deleteNote = byId("delete-note");
+const noteSaved = byId("note-saved");
+const noteFailed = byId("note-failed");
+/** DB에 있는 노트의 제목과 본문, 그것을 넣은 칸의 글. 메모와 같은 이유로 둘을 따로 둔다. */
+let noteOld = { title: "", body: "" };
+let noteClean = { title: "", body: "" };
+/** 보이는 파일이나 노트. 노트에는 `kind`가 있고, 정리용 폴더에서 고른 파일에는 `within`에
+ * 그 폴더의 번호가 있다. 폴더에서 뺐지만 쓰던 글이 있어 남긴 파일은 `loose`다. */
 let opened = null;
-/** 정보를 묻고 답을 기다리는 파일. 보이는 파일과 다를 수 있다. */
+/** 정보를 묻고 답을 기다리는 파일이나 노트. 보이는 것과 다를 수 있다. */
 let reading = null;
-/** 파일 정보를 물을 때마다 늘어난다. 늦게 온 옛 답을 버린다. */
+/** 정보를 물을 때마다 늘어난다. 늦게 온 옛 답을 버린다. */
 let detailsTurn = 0;
-/** 파일 정보를 새로 열 때마다 늘어난다. 닫았다 다시 연 같은 파일을 구별한다. */
+/** 새로 열 때마다 늘어난다. 닫았다 다시 연 같은 파일이나 노트를 구별한다. */
 let visit = 0;
-/** 태그나 메모를 저장하고 답을 기다리는지. 한 번에 하나만 저장한다. */
+/** 고치는 명령의 답을 기다리는지. 한 번에 하나만 고친다. */
 let saving = false;
+/** 지우고 답을 기다리는 노트. 곧 사라질 칸에 글을 쓰지 못하게 한다. */
+let erasing = null;
 
-function isOpened(file) {
-  return opened !== null && fileKey("details", opened) === fileKey("details", file);
+/** 폴더와 노트, 파일은 번호가 같을 수 있어 종류까지 넣는다. */
+function itemKey(item) {
+  return fileKey(item.kind ?? "details", item);
+}
+
+function isOpened(item) {
+  return opened !== null && itemKey(opened) === itemKey(item);
 }
 
 function memoChanged() {
@@ -721,17 +751,28 @@ function noteMemo() {
   setText(memoSaved, memoChanged() ? "아직 저장하지 않았습니다." : "");
 }
 
-function hasUnsaved() {
-  return opened !== null && (memoChanged() || tagBox.value.trim() !== "");
+function noteChanged() {
+  return noteTitle.value !== noteClean.title || noteBody.value !== noteClean.body;
 }
 
-/** 보이는 파일에 이제는 저장할 수 없는 이유. 저장할 수 있거나 잠시 못 할 뿐이면 비어 있다. */
+function tellNote() {
+  setText(noteSaved, noteChanged() ? "아직 저장하지 않았습니다." : "");
+}
+
+function hasUnsaved() {
+  if (opened === null) {
+    return false;
+  }
+  return opened.kind === "note" ? noteChanged() : memoChanged() || tagBox.value.trim() !== "";
+}
+
+/** 보이는 것에 이제는 저장할 수 없는 이유. 저장할 수 있거나 잠시 못 할 뿐이면 비어 있다. */
 function strandedReason() {
   if (phase !== "ready") {
     return "저장하지 못한 글입니다. 필요하면 복사해 두세요.";
   }
   return opened && opened.epoch !== epoch
-    ? "목록이 백업의 것으로 바뀌어 여기에는 저장할 수 없습니다. 쓴 글을 복사해 둔 뒤 다시 검색해 주세요."
+    ? "목록이 백업의 것으로 바뀌어 여기에는 저장할 수 없습니다. 쓴 글을 복사해 둔 뒤 목록에서 다시 골라 주세요."
     : "";
 }
 
@@ -740,12 +781,21 @@ function allowEdit() {
   const reason = stranded || latest.editBlocked;
   setText(byId("edit-blocked"), reason ?? "");
   const able = !reason && !saving;
-  for (const button of [addTag, ...tagList.querySelectorAll("button")]) {
+  for (const button of [addTag, unlink, deleteNote, ...tagList.querySelectorAll("button")]) {
     allow(button, able);
   }
   allow(saveMemo, able && memoChanged());
-  tagBox.readOnly = stranded !== "";
-  memoBox.readOnly = stranded !== "";
+  allow(saveNote, able && noteChanged());
+  for (const box of [tagBox, memoBox, noteTitle, noteBody]) {
+    box.readOnly = stranded !== "" || (erasing !== null && isOpened(erasing));
+  }
+  // 저장할 수 없게 된 글이 보여도 폴더와 노트는 새로 만들 수 있다.
+  const free = phase === "ready" && !latest.editBlocked && !saving;
+  allow(newFolder, free && !isSearching());
+  allow(newNote, free && !isSearching() && here() !== null);
+  allow(renameFolder, free);
+  allow(deleteFolder, free);
+  allow(nameConfirm, !saving);
   tellUnsaved();
 }
 
@@ -796,15 +846,23 @@ function leaveThen(action) {
   leaveDialog.showModal();
 }
 
-onPress(byId("leave-stay"), () => leaveDialog.close());
-onPress(byId("leave-discard"), () => {
-  leaveDialog.close();
+/** 저장하지 않은 글을 버린다. 버려도 되는지 물은 뒤에만 부른다. */
+function discard() {
   // 저장하던 글의 답이 늦게 와도 버린 칸을 고치지 않게 한다.
   visit += 1;
   tagBox.value = "";
   memoBox.value = memoClean;
+  noteTitle.value = noteClean.title;
+  noteBody.value = noteClean.body;
   noteMemo();
+  tellNote();
   allowEdit();
+}
+
+onPress(byId("leave-stay"), () => leaveDialog.close());
+onPress(byId("leave-discard"), () => {
+  leaveDialog.close();
+  discard();
   leave();
 });
 
@@ -839,129 +897,187 @@ function showTags(tags) {
   }
 }
 
-function showDetails({ file, tags, memo }) {
-  const isNew = !isOpened(file);
-  opened = file;
-  if (isNew) {
-    visit += 1;
-    tagBox.value = "";
-    for (const box of [tagSaved, tagFailed, memoSaved, memoFailed]) {
-      setText(box, "");
-    }
-  }
+function showFile({ tags, memo }, isNew) {
   // 쓰던 글과 저장하는 중인 글은 덮지 않는다.
   if (isNew || (memo !== memoOld && !memoChanged() && !saving)) {
     memoBox.value = memo;
     memoOld = memo;
     memoClean = memoBox.value;
   }
-  detailsName.replaceChildren(pathElement(file.name));
-  byId("details-folder").replaceChildren(pathElement(file.folder));
-  const about = [file.size, modifiedDay(file.modifiedMs), file.missing];
-  setText(byId("details-about"), about.filter(Boolean).join(" · "));
+  byId("details-folder").replaceChildren(pathElement(opened.folder));
+  for (const [button, action] of [[openThis, "open"], [showThis, "show"]]) {
+    button.dataset.key = fileKey(action, opened);
+    allow(button, !handing.has(button.dataset.key));
+  }
   showTags(tags);
-  allowEdit();
-  details.hidden = false;
-  document.body.classList.toggle("with-details", true);
-  if (isNew) {
-    details.scrollTop = 0;
-    detailsName.focus();
+}
+
+function showNote({ title, body }, isNew) {
+  const changed = title !== noteOld.title || body !== noteOld.body;
+  if (isNew || (changed && !noteChanged() && !saving)) {
+    noteTitle.value = title;
+    noteBody.value = body;
+    noteOld = { title, body };
+    noteClean = { title: noteTitle.value, body: noteBody.value };
   }
 }
 
-/** `focused`면 파일 정보를 연 단추로 초점을 옮긴다. */
-function closeDetails(focused = details.contains(document.activeElement)) {
+function showItem(item, answer) {
+  const isNew = !isOpened(item);
+  opened = item.kind === "note" ? { ...item, name: answer.title } : { ...item, ...answer.file };
+  if (isNew) {
+    visit += 1;
+    tagBox.value = "";
+    for (const box of [tagSaved, tagFailed, memoSaved, memoFailed, noteSaved, noteFailed]) {
+      setText(box, "");
+    }
+  }
+  (item.kind === "note" ? showNote : showFile)(answer, isNew);
+  allowEdit();
+  showAside();
+  if (isNew) {
+    details.scrollTop = 0;
+  }
+}
+
+/**
+ * 파일이나 노트를 닫는다. 오른쪽에는 고른 폴더가 보인다. 저장하지 않은 글이 있으면 닫지 않는다.
+ * 답을 기다리는 동안에도 쓸 수 있으므로 부르기 전에 본 것으로는 모자란다.
+ */
+function closeDetails() {
   // 기다리던 답이 와도 다시 열지 않는다.
   detailsTurn += 1;
   reading = null;
-  if (opened === null) {
+  if (opened === null || hasUnsaved()) {
     return;
   }
-  const key = fileKey("details", opened);
+  const focused = details.contains(document.activeElement);
+  const key = itemKey(opened);
   opened = null;
-  details.hidden = true;
-  tellUnsaved();
-  document.body.classList.toggle("with-details", false);
-  if (focused) {
+  allowEdit();
+  showAside();
+  if (focused && isSearching()) {
     focusOrSearch(fileRows.querySelector(`[data-key="${key}"]`));
+  } else if (focused) {
+    focusItems();
   }
 }
 
-onPress(byId("details-close"), () => leaveThen(() => closeDetails(true)));
-
 /**
- * 파일 정보를 열거나, 이미 열려 있으면 새로 읽는다. 다른 파일이면 답을 받은 다음에 쓰던 글을
- * 버려도 되는지 물어, 답을 기다리는 사이에 쓴 글도 지킨다.
+ * 파일이나 노트를 열거나, 이미 열려 있으면 새로 읽는다. 다른 것이면 답을 받은 다음에 쓰던 글을
+ * 버려도 되는지 물어, 답을 기다리는 사이에 쓴 글도 지킨다. 연 다음에 `then`을 한다.
  */
-async function openDetails(file) {
+async function openDetails(item, then = () => {}) {
   detailsTurn += 1;
   const turn = detailsTurn;
-  reading = file;
-  const { id, epoch, name } = file;
-  const answer = await handOver(fileKey("details", file), name, () =>
-    invoke("file_details", { id, epoch }),
+  reading = item;
+  const { id, epoch, name } = item;
+  const answer = await handOver(itemKey(item), name, () =>
+    item.kind === "note" ? invoke("read_note", { id, epoch }) : invoke("file_details", { id, epoch }),
   );
   if (turn !== detailsTurn) {
     return;
   }
   reading = null;
   if (answer) {
-    if (isOpened(file) || !hasUnsaved()) {
-      showDetails(answer);
+    if (isOpened(item) || !hasUnsaved()) {
+      showItem(item, answer);
+      then();
     } else {
-      leaveThen(() => openDetails(file));
+      leaveThen(() => openDetails(item, then));
     }
-  } else if (isOpened(file)) {
+  } else if (isOpened(item)) {
     if (hasUnsaved()) {
       setText(
-        memoFailed,
-        "파일 정보를 새로 읽지 못했습니다. 폴더를 목록에서 뺐을 수 있습니다. 쓴 글은 그대로 있고 저장할 수 있습니다.",
+        item.kind === "note" ? noteFailed : memoFailed,
+        "새로 읽지 못했습니다. 폴더에서 뺐거나 지웠을 수 있습니다. 쓴 글은 그대로 있습니다. 저장되지 않으면 복사해 두세요.",
       );
     } else {
+      if (opened.loose) {
+        // 방금 저장한 글이 사라진 것으로 보이지 않게 한다.
+        setText(changed, "폴더에서 뺀 파일이라 닫았습니다. 저장한 태그와 메모는 남아 있습니다.");
+      }
       closeDetails();
     }
   }
 }
 
-/** 저장이 끝나면 다시 읽는다. 결과는 `saved`나 `failed`에 알리고, 저장했으면 true를 준다. */
-async function save(file, request, saved, failed) {
+/** 저장이 끝나면 다시 읽는다. 결과는 `saved`나 `failed`에 알리고, 프로그램의 답을 준다. */
+async function save(item, request, saved, failed) {
   saving = true;
   setText(saved, "저장하는 중입니다…");
   setText(failed, "");
   allowEdit();
-  let done = "";
+  let answer = null;
   let failure = "";
   try {
-    done = await request;
+    answer = await request;
   } catch (text) {
     failure = text;
   }
   saving = false;
-  const same = isOpened(file);
-  setText(saved, same ? done : "");
+  const same = isOpened(item);
+  // 노트를 저장한 답에는 알릴 말이 `told`에 있다.
+  setText(saved, same ? (answer?.told ?? answer ?? "") : "");
   if (same) {
     setText(failed, failure);
   } else if (failure) {
-    // 그사이 닫았거나 다른 파일을 열었으면 파일 이름과 함께 알린다.
-    if (opened) {
-      failed.replaceChildren(pathElement(file.name), ` ${failure}`);
-    } else {
-      showNotOpened(file.name, failure);
-    }
+    // 그사이 닫았거나 다른 것을 열었으면 이름과 함께 알린다.
+    showNotOpened(item.name, failure);
   }
   allowEdit();
   // 저장한 뒤에 백업했거나, DB의 문제로 막혔을 수 있다.
   refresh();
-  if (done) {
+  if (answer) {
     if (same) {
-      openDetails(reading ?? file);
+      openDetails(reading ?? item);
     }
-    // 태그나 메모로 찾은 결과가 달라질 수 있다.
-    loadTags();
-    searchNow();
+    if (item.kind === "note") {
+      // 제목이 달라졌을 수 있다.
+      loadContents();
+    } else {
+      // 태그나 메모로 찾은 결과가 달라질 수 있다.
+      loadTags();
+      searchNow();
+    }
   }
-  return done !== "";
+  return answer;
 }
+
+async function saveWrittenNote() {
+  const { id, epoch } = opened;
+  const old = noteOld;
+  const text = { title: noteTitle.value, body: noteBody.value };
+  const from = visit;
+  const request = invoke("save_note", { id, epoch, old, text });
+  const saved = await save(opened, request, noteSaved, noteFailed);
+  if (saved && visit === from) {
+    // 제목은 앞뒤 공백을 빼고 저장된다. 저장된 제목을 기억해야 다음에도 저장된다.
+    noteOld = { title: saved.title, body: text.body };
+    noteClean = noteOld;
+    if (noteTitle.value === text.title && text.title !== saved.title) {
+      noteTitle.value = saved.title;
+    }
+    if (noteChanged()) {
+      tellNote();
+    }
+    allowEdit();
+  }
+}
+
+onPress(saveNote, saveWrittenNote);
+for (const box of [noteTitle, noteBody]) {
+  box.addEventListener("keydown", (event) => saveOnKey(event, saveNote));
+  box.addEventListener("input", () => {
+    if (!saving) {
+      tellNote();
+    }
+    allowEdit();
+  });
+}
+
+onPress(openThis, () => openFile(opened));
+onPress(showThis, () => showInFolder(opened));
 
 async function addNewTag() {
   const { id, epoch } = opened;
@@ -994,16 +1110,19 @@ async function saveWrittenMemo() {
   }
 }
 
-onPress(saveMemo, saveWrittenMemo);
-memoBox.addEventListener("keydown", (event) => {
+/** Ctrl+S로 `button`을 누른다. */
+function saveOnKey(event, button) {
   // 한글 자판에서는 key가 "ㄴ"이라 자리로 본다. 브라우저의 저장 창은 열지 않는다.
   if (event.code === "KeyS" && event.ctrlKey && !event.altKey && !event.shiftKey) {
     event.preventDefault();
     if (!event.isComposing) {
-      saveMemo.click();
+      button.click();
     }
   }
-});
+}
+
+onPress(saveMemo, saveWrittenMemo);
+memoBox.addEventListener("keydown", (event) => saveOnKey(event, saveMemo));
 memoBox.addEventListener("input", () => {
   if (!saving) {
     noteMemo();
@@ -1022,7 +1141,848 @@ tagBox.addEventListener("keydown", (event) => {
   }
 });
 
+// 앱 안의 정리용 폴더. 왼쪽은 폴더 트리, 가운데는 지금 폴더에 든 것, 오른쪽은 고른 것이다.
+
+const TOP = "내 정리";
+const tree = byId("tree");
+const back = byId("back");
+const forward = byId("forward");
+const up = byId("up");
+const pathList = byId("path");
+const newFolder = byId("new-folder");
+const newNote = byId("new-note");
+const renameFolder = byId("rename-folder");
+const deleteFolder = byId("delete-folder");
+const listing = byId("listing");
+const itemRows = byId("item-rows");
+const empty = byId("empty");
+const changed = byId("changed");
+
+/** 번호로 찾는 폴더. 이름 순서로 들어 있다. */
+let tidy = new Map();
+/** 지나온 폴더의 번호와 지금 있는 자리. null은 [내 정리]다. */
+let trail = [null];
+let at = 0;
+/** 트리에서 펼친 폴더. */
+const expanded = new Set();
+/** 파일이나 노트를 보지 않을 때 오른쪽에 보이는 폴더. */
+let asideFolder = null;
+/** 지금 폴더에 든 노트와 파일. 아직 읽지 못했으면 null이다. */
+let held = null;
+/** `held`와 가운데 목록이 어느 폴더의 것인지. */
+let heldFor = null;
+let shownFor = null;
+let contentsTurn = 0;
+
+function here() {
+  return trail[at];
+}
+
+function foldersIn(parent) {
+  return [...tidy.values()].filter((folder) => folder.parentId === parent);
+}
+
+/** [내 정리]부터 그 폴더까지의 번호. */
+function pathTo(id) {
+  const path = [];
+  for (let now = id; now !== null; now = tidy.get(now)?.parentId ?? null) {
+    path.unshift(now);
+  }
+  return [null, ...path];
+}
+
+function nameOf(id) {
+  return id === null ? TOP : (tidy.get(id)?.name ?? "");
+}
+
+/** 종류를 나타내는 그림. 낭독기에는 `kind`를 읽어 준다. */
+function icon(name, kind) {
+  const picture = element("span", "");
+  picture.className = `icon ${name}`;
+  picture.setAttribute("aria-hidden", "true");
+  const text = element("span", `${kind} `);
+  text.className = "for-reader";
+  return [picture, text];
+}
+
+// 폴더 트리. 탭 키로는 한 곳에만 멈추고, 화살표로 옮긴다.
+
+/** 탭 키로 멈추는 폴더. */
+let treeStop = null;
+
+function treeItem(id, children, level) {
+  const inside = children.get(id) ?? [];
+  const isOpen = id === null || expanded.has(id);
+  const item = document.createElement("li");
+  item.setAttribute("role", "treeitem");
+  item.setAttribute("aria-level", level);
+  item.setAttribute("aria-label", nameOf(id));
+  item.setAttribute("aria-selected", String(id === here()));
+  item.dataset.id = id ?? "";
+  item.tabIndex = -1;
+  const row = document.createElement("div");
+  row.className = "row";
+  const toggle = element("span", "");
+  toggle.className = "toggle";
+  row.append(toggle, icon("folder", "")[0], pathElement(nameOf(id)));
+  item.append(row);
+  if (id !== null && inside.length > 0) {
+    item.setAttribute("aria-expanded", String(isOpen));
+  }
+  if (isOpen && inside.length > 0) {
+    const group = document.createElement("ul");
+    group.setAttribute("role", "group");
+    group.append(...inside.map((folder) => treeItem(folder.id, children, level + 1)));
+    item.append(group);
+  }
+  return item;
+}
+
+function treeId(item) {
+  return item.dataset.id === "" ? null : Number(item.dataset.id);
+}
+
+function treeItems() {
+  return [...tree.querySelectorAll('[role="treeitem"]')];
+}
+
+function stopAt(item) {
+  for (const other of treeItems()) {
+    other.tabIndex = other === item ? 0 : -1;
+  }
+  treeStop = treeId(item);
+}
+
+function showTree() {
+  const key = JSON.stringify([[...tidy.values()], [...expanded], here()]);
+  if (shown.get(tree) === key) {
+    return;
+  }
+  shown.set(tree, key);
+  const focused = tree.contains(document.activeElement);
+  const children = new Map();
+  for (const folder of tidy.values()) {
+    children.set(folder.parentId, [...(children.get(folder.parentId) ?? []), folder]);
+  }
+  tree.replaceChildren(treeItem(null, children, 1));
+  const find = (id) => treeItems().find((item) => treeId(item) === id);
+  const stop = (focused && find(treeStop)) || find(here()) || find(null);
+  stopAt(stop);
+  if (focused) {
+    stop.focus();
+  }
+}
+
+function toggleTree(id) {
+  if (!expanded.delete(id)) {
+    expanded.add(id);
+  }
+  showTree();
+}
+
+tree.addEventListener("click", (event) => {
+  const item = event.target.closest('[role="treeitem"]');
+  if (!item) {
+    return;
+  }
+  stopAt(item);
+  item.focus();
+  if (event.target.closest(".toggle") && item.hasAttribute("aria-expanded")) {
+    toggleTree(treeId(item));
+  } else {
+    goTo(treeId(item));
+  }
+});
+
+tree.addEventListener("keydown", (event) => {
+  const item = document.activeElement;
+  if (!tree.contains(item) || event.ctrlKey || event.altKey || event.metaKey) {
+    return;
+  }
+  const items = treeItems();
+  const index = items.indexOf(item);
+  const isOpen = item.getAttribute("aria-expanded");
+  let next = null;
+  if (event.key === "ArrowDown") {
+    next = items[index + 1];
+  } else if (event.key === "ArrowUp") {
+    next = items[index - 1];
+  } else if (event.key === "Home") {
+    next = items[0];
+  } else if (event.key === "End") {
+    next = items.at(-1);
+  } else if (event.key === "ArrowRight" && isOpen === "false") {
+    toggleTree(treeId(item));
+  } else if (event.key === "ArrowRight") {
+    next = item.querySelector('[role="treeitem"]');
+  } else if (event.key === "ArrowLeft" && isOpen === "true") {
+    toggleTree(treeId(item));
+  } else if (event.key === "ArrowLeft") {
+    next = item.parentElement.closest('[role="treeitem"]');
+  } else if (event.key === "Enter" || event.key === " ") {
+    goTo(treeId(item));
+  } else {
+    return;
+  }
+  event.preventDefault();
+  if (next) {
+    stopAt(next);
+    next.focus();
+  }
+});
+
+// 위쪽의 이동 단추와 현재 위치.
+
+function showPlace() {
+  allow(back, isSearching() || at > 0);
+  allow(forward, !isSearching() && at < trail.length - 1);
+  allow(up, here() !== null);
+  setText(byId("note-place"), here() === null ? "노트는 폴더 안에서 만들 수 있습니다." : "");
+  const path = pathTo(here());
+  const key = JSON.stringify(path.map((id) => [id, nameOf(id)]));
+  if (shown.get(pathList) === key) {
+    return;
+  }
+  shown.set(pathList, key);
+  const focused = pathList.contains(document.activeElement);
+  pathList.replaceChildren(
+    ...path.map((id) => {
+      const step = document.createElement("li");
+      const button = document.createElement("button");
+      button.type = "button";
+      button.append(pathElement(nameOf(id)));
+      onPress(button, () => goTo(id));
+      step.append(button);
+      return step;
+    }),
+  );
+  const last = pathList.lastElementChild.querySelector("button");
+  last.setAttribute("aria-current", "page");
+  if (focused) {
+    last.focus();
+  }
+}
+
+/** 옮긴 자리의 폴더를 보인다. 쓰던 글이 없을 때만 부른다. */
+function arrive() {
+  asideFolder = here();
+  closeDetails();
+  setText(changed, "");
+  showNotOpened("", "");
+  for (const id of pathTo(here()).slice(1, -1)) {
+    expanded.add(id);
+  }
+  showTree();
+  showPlace();
+  showAside();
+  allowEdit();
+  loadContents();
+}
+
+function goTo(id) {
+  leaveThen(() => {
+    endSearch();
+    const to = tidy.has(id) ? id : null;
+    if (to !== here()) {
+      trail = [...trail.slice(0, at + 1), to];
+      at = trail.length - 1;
+    }
+    arrive();
+  });
+}
+
+function step(by) {
+  leaveThen(() => {
+    at = Math.min(Math.max(at + by, 0), trail.length - 1);
+    arrive();
+  });
+}
+
+onPress(back, () => {
+  // 검색 결과에서는 검색하기 전의 폴더로 돌아간다.
+  if (isSearching()) {
+    endSearch();
+  } else {
+    step(-1);
+  }
+});
+onPress(forward, () => step(1));
+onPress(up, () => goTo(tidy.get(here())?.parentId ?? null));
+
+// 지금 폴더에 든 것. 폴더, 노트, 파일 순서다.
+
+const rowItems = new WeakMap();
+let currentItem = null;
+
+function itemRow(item) {
+  const row = document.createElement("tr");
+  row.setAttribute("role", "row");
+  row.tabIndex = -1;
+  rowItems.set(row, item);
+  const [picture, kind] = { folder: ["folder", "폴더"], note: ["note", "노트"] }[item.kind] ?? [
+    "file",
+    "파일",
+  ];
+  const name = cell("th", "rowheader", "name", ...icon(picture, kind), pathElement(item.name));
+  name.scope = "row";
+  addMark(name, item.missing);
+  const isFile = item.kind === undefined;
+  row.append(
+    name,
+    cell("td", "gridcell", "day", isFile ? modifiedDay(item.modifiedMs) : ""),
+    cell("td", "gridcell", "size", isFile ? item.size : ""),
+  );
+  return row;
+}
+
+function setCurrentItem(row) {
+  if (currentItem) {
+    currentItem.tabIndex = -1;
+  }
+  currentItem = row;
+  if (row) {
+    row.tabIndex = 0;
+  }
+}
+
+function focusItems() {
+  focusOrSearch(currentItem ?? empty);
+}
+
+/** 오른쪽에 보이는 것을 가운데 목록에도 표시한다. */
+function markChosen() {
+  const folder = { kind: "folder", id: asideFolder, epoch };
+  const chosen = opened ? itemKey(opened) : itemKey(folder);
+  for (const row of itemRows.children) {
+    row.setAttribute("aria-selected", String(itemKey(rowItems.get(row)) === chosen));
+  }
+}
+
+function showItems() {
+  const folder = here();
+  const items = [
+    ...foldersIn(folder).map(({ id, name }) => ({ kind: "folder", id, epoch, name })),
+    ...(held?.notes ?? []).map(({ id, title }) => ({ kind: "note", id, epoch, name: title })),
+    ...(held?.files ?? []).map((file) => ({ ...file, within: folder })),
+  ];
+  const key = JSON.stringify([folder, held === null, items]);
+  if (shown.get(itemRows) === key) {
+    return;
+  }
+  shown.set(itemRows, key);
+  const focused = listing.contains(document.activeElement);
+  const before = [...itemRows.children].indexOf(currentItem);
+  const old = currentItem && itemKey(rowItems.get(currentItem));
+  itemRows.replaceChildren(...items.map(itemRow));
+  byId("items").hidden = items.length === 0;
+  let text = "";
+  if (items.length === 0 && held === null) {
+    text = "읽는 중입니다…";
+  } else if (items.length === 0 && folder === null) {
+    text = "아직 폴더가 없습니다. 위의 [새 폴더]를 눌러 첫 폴더를 만드세요. 원본 파일은 옮기거나 고치지 않습니다.";
+  } else if (items.length === 0) {
+    text = "이 폴더는 비어 있습니다. 위의 [새 폴더]나 [새 노트]를 눌러 만드세요.";
+  }
+  setText(empty, text);
+  const rows = [...itemRows.children];
+  const same = rows.find((row) => itemKey(rowItems.get(row)) === old);
+  // 고른 줄이 없어졌으면 그 자리의 줄로, 다른 폴더로 옮겼으면 첫 줄로 간다.
+  const near = shownFor === folder ? Math.max(before, 0) : 0;
+  shownFor = folder;
+  setCurrentItem(same ?? rows[Math.min(near, rows.length - 1)] ?? null);
+  markChosen();
+  if (focused) {
+    focusItems();
+  }
+}
+
+/** 폴더는 이미 알고 있으므로 먼저 보이고, 노트와 파일은 읽은 다음에 더한다. */
+async function loadContents() {
+  contentsTurn += 1;
+  const turn = contentsTurn;
+  const id = here();
+  if (heldFor !== id) {
+    heldFor = id;
+    held = null;
+  }
+  setText(byId("listing-failed"), "");
+  if (id === null) {
+    held = { notes: [], files: [] };
+    showItems();
+    return;
+  }
+  showItems();
+  let answer = null;
+  let failure = "";
+  try {
+    answer = await invoke("tidy_contents", { id, epoch });
+  } catch (text) {
+    failure = text;
+  }
+  if (turn !== contentsTurn) {
+    return;
+  }
+  held = answer ?? held;
+  setText(byId("listing-failed"), failure);
+  if (failure) {
+    held ??= { notes: [], files: [] };
+    // DB의 문제로 막혔을 수 있다.
+    refresh();
+  }
+  showItems();
+  showAbout();
+}
+
+/** 한 번 눌렀을 때. 오른쪽에 보인다. */
+function choose(item) {
+  setText(changed, "");
+  if (item.kind !== "folder") {
+    openDetails(item);
+    return;
+  }
+  leaveThen(() => {
+    asideFolder = item.id;
+    closeDetails();
+    showAside();
+  });
+}
+
+/** 두 번 눌렀거나 Enter를 눌렀을 때. */
+function enter(item) {
+  if (item.kind === "folder") {
+    goTo(item.id);
+  } else if (item.kind === "note") {
+    openDetails(item, () => noteBody.focus());
+  } else {
+    openFile(item);
+  }
+}
+
+// 두 줄에 걸쳐 끌면 누른 곳이 줄이 아니라 표가 된다.
+itemRows.addEventListener("click", (event) => {
+  const row = event.target.closest("tr");
+  if (row) {
+    setCurrentItem(row);
+    row.focus();
+    choose(rowItems.get(row));
+  }
+});
+itemRows.addEventListener("dblclick", (event) => {
+  const row = event.target.closest("tr");
+  if (row) {
+    enter(rowItems.get(row));
+  }
+});
+itemRows.addEventListener("keydown", (event) => {
+  const row = event.target.closest("tr");
+  const rows = itemRows.children;
+  const next = {
+    ArrowDown: row.nextElementSibling,
+    ArrowUp: row.previousElementSibling,
+    Home: rows[0],
+    End: rows[rows.length - 1],
+  }[event.key];
+  if (event.key === "Enter") {
+    event.preventDefault();
+    enter(rowItems.get(row));
+  } else if (event.key === " ") {
+    event.preventDefault();
+    choose(rowItems.get(row));
+  } else if (next !== undefined) {
+    event.preventDefault();
+    if (next && next !== row) {
+      setCurrentItem(next);
+      next.focus();
+      choose(rowItems.get(next));
+    }
+  }
+});
+
+// 오른쪽. 파일이나 노트를 열지 않았으면 고른 폴더를 보인다.
+
+/** 원본이 없다는 표시는 폴더 목록을 읽을 때만 확인하므로 목록의 것을 쓴다. */
+function showAbout() {
+  if (opened === null || opened.kind === "note") {
+    return;
+  }
+  const listed = opened.within === undefined ? null : held?.files.find(({ id }) => id === opened.id);
+  const about = [opened.size, modifiedDay(opened.modifiedMs), listed?.missing ?? opened.missing];
+  setText(byId("details-about"), about.filter(Boolean).join(" · "));
+}
+
+function showAside() {
+  const isNote = opened?.kind === "note";
+  const folder = opened || isSearching() ? undefined : tidy.get(asideFolder);
+  byId("file-part").hidden = !opened || isNote;
+  byId("note-part").hidden = !isNote;
+  byId("folder-part").hidden = !folder;
+  // 검색하는 동안에는 어느 폴더에서 빼는지 보이지 않는다.
+  unlink.hidden = isSearching() || opened?.within === undefined;
+  let nothing = "";
+  if (isNote) {
+    detailsName.replaceChildren("노트");
+  } else if (opened || folder) {
+    detailsName.replaceChildren(pathElement((opened ?? folder).name));
+  } else if (isSearching()) {
+    detailsName.replaceChildren("찾은 파일");
+    nothing = "파일을 고르면 태그와 메모가 여기에 나옵니다.";
+  } else {
+    detailsName.replaceChildren(TOP);
+    nothing = "폴더나 노트, 파일을 고르면 여기에 나옵니다.";
+  }
+  setText(byId("nothing"), nothing);
+  showAbout();
+  markChosen();
+}
+
+// 폴더와 노트 만들기, 이름 바꾸기, 지우기.
+
+/** 마지막으로 시작한 읽기. 늦게 온 옛 답은 버리고 이것을 기다린다. */
+let foldersRead = null;
+
+/** 폴더를 모두 다시 읽고, 없어진 폴더를 기록과 고른 것에서 뺀다. 번호는 다시 쓰일 수 있다. */
+function loadFolders() {
+  const read = (async () => {
+    // 아래에서 `foldersRead`를 볼 때는 이미 정해져 있어야 한다.
+    await null;
+    let answer = null;
+    let failure = "";
+    try {
+      answer = await invoke("tidy_folders");
+    } catch (text) {
+      failure = text;
+    }
+    if (foldersRead !== read) {
+      await foldersRead;
+      return;
+    }
+    setText(byId("tree-failed"), failure);
+    // 그사이 백업을 되살렸으면 새 상태를 받은 다음에 다시 읽는다.
+    if (!answer || answer.epoch !== epoch) {
+      refresh();
+      return;
+    }
+    const before = tidy;
+    tidy = new Map(answer.folders.map((folder) => [folder.id, folder]));
+    let now = here();
+    while (now !== null && !tidy.has(now)) {
+      now = before.get(now)?.parentId ?? null;
+    }
+    trail[at] = now;
+    const kept = [];
+    let place = 0;
+    trail.forEach((id, index) => {
+      if ((id === null || tidy.has(id)) && (kept.length === 0 || kept.at(-1) !== id)) {
+        kept.push(id);
+      }
+      if (index === at) {
+        place = kept.length - 1;
+      }
+    });
+    trail = kept;
+    at = place;
+    for (const id of [...expanded].filter((id) => !tidy.has(id))) {
+      expanded.delete(id);
+    }
+    if (!tidy.has(asideFolder)) {
+      asideFolder = now;
+    }
+    showTree();
+    showPlace();
+    showAside();
+    allowEdit();
+    loadContents();
+  })();
+  foldersRead = read;
+  return read;
+}
+
+/** 백업을 되살리면 모든 번호가 다른 것에 붙을 수 있어 처음부터 다시 시작한다. */
+function forgetFolders() {
+  tidy = new Map();
+  trail = [null];
+  at = 0;
+  expanded.clear();
+  asideFolder = null;
+  contentsTurn += 1;
+  held = null;
+  heldFor = null;
+  // 목록의 번호가 그대로여도 준비되면 다시 읽게 한다.
+  listVersion = null;
+  setText(changed, "");
+  showTree();
+  showPlace();
+  showItems();
+  showAside();
+}
+
+/**
+ * 폴더나 노트를 바꾸고 목록을 다시 읽는다. 다 읽을 때까지 다른 것을 바꾸지 못하게 해, 지운
+ * 번호가 새 폴더에 붙어도 옛 기록과 섞이지 않는다. 하지 못했으면 null을 준다.
+ */
+async function change(request, tell) {
+  saving = true;
+  setText(changed, "");
+  allowEdit();
+  let answer = null;
+  let failure = "";
+  try {
+    answer = await request;
+    await loadFolders();
+  } catch (text) {
+    failure = text;
+  }
+  saving = false;
+  allowEdit();
+  tell(failure);
+  // 바꾼 뒤에 백업했거나, DB의 문제로 막혔을 수 있다.
+  refresh();
+  if (answer !== null) {
+    // 폴더에서 뺀 파일은 찾은 결과와 태그에서도 빠질 수 있다.
+    loadTags();
+    searchNow();
+  }
+  return answer;
+}
+
+const nameDialog = byId("name-dialog");
+const nameBox = byId("name-box");
+const nameFailed = byId("name-failed");
+const nameConfirm = byId("name-confirm");
+/** 이름을 받아 할 일. 창을 닫으면 없다. */
+let naming = null;
+
+/** `run`은 이름으로 할 요청을, `then`은 그 답으로 할 일을 한다. */
+function askName(asked) {
+  naming = asked;
+  setText(byId("name-heading"), asked.heading);
+  byId("name-place").replaceChildren(...asked.about);
+  setText(byId("name-label"), asked.label);
+  setText(nameConfirm, asked.confirm);
+  setText(nameFailed, "");
+  nameBox.value = asked.value;
+  nameDialog.showModal();
+  nameBox.select();
+}
+
+async function giveName() {
+  if (saving || naming === null) {
+    return;
+  }
+  const asked = naming;
+  const name = nameBox.value;
+  setText(nameFailed, "");
+  const answer = await change(asked.run(name), (failure) => {
+    if (naming === asked) {
+      setText(nameFailed, failure);
+    } else {
+      showNotOpened(name, failure);
+    }
+  });
+  if (answer !== null) {
+    if (naming === asked) {
+      nameDialog.close();
+    }
+    asked.then(answer, name.trim());
+  } else if (naming === asked) {
+    nameBox.focus();
+  }
+}
+
+nameDialog.addEventListener("close", () => {
+  naming = null;
+});
+onPress(byId("name-cancel"), () => nameDialog.close());
+onPress(nameConfirm, giveName);
+nameBox.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.isComposing) {
+    event.preventDefault();
+    giveName();
+  }
+});
+
+onPress(newFolder, () => {
+  const parent = here();
+  const from = epoch;
+  askName({
+    heading: "새 폴더",
+    about: [pathElement(nameOf(parent)), " 안에 만듭니다."],
+    label: "폴더 이름",
+    confirm: "만들기",
+    value: "",
+    run: (name) => invoke("create_tidy_folder", { parent, epoch, name }),
+    then: (id) => {
+      setText(changed, "폴더를 만들었습니다.");
+      // 쓰던 글이 있으면 그대로 두고 목록에만 더한다.
+      if (from === epoch && tidy.has(id) && !hasUnsaved()) {
+        asideFolder = id;
+        closeDetails();
+        showAside();
+      }
+    },
+  });
+});
+
+onPress(newNote, () =>
+  leaveThen(() => {
+    const folder = here();
+    const from = epoch;
+    askName({
+      heading: "새 노트",
+      about: [pathElement(nameOf(folder)), " 안에 만듭니다."],
+      label: "노트 제목",
+      confirm: "만들기",
+      value: "",
+      run: (title) => invoke("create_note", { folder, epoch, title }),
+      then: (id, name) => {
+        setText(changed, "노트를 만들었습니다.");
+        openDetails({ kind: "note", id, epoch: from, name }, () => noteBody.focus());
+      },
+    });
+  }),
+);
+
+onPress(renameFolder, () => {
+  const id = asideFolder;
+  askName({
+    heading: "이름 바꾸기",
+    about: [],
+    label: "폴더 이름",
+    confirm: "바꾸기",
+    value: nameOf(id),
+    run: (name) => invoke("rename_tidy_folder", { id, epoch, name }),
+    then: (told) => setText(changed, told),
+  });
+});
+
+/** 지우거나 뺀 다음에 `then`을 하고 결과를 알린다. `then`이 준 말이 있으면 덧붙인다. */
+async function remove(item, request, then) {
+  const told = await change(request, (failure) => showNotOpened(item.name, failure));
+  if (told !== null) {
+    const more = then();
+    setText(changed, more ? `${told} ${more}` : told);
+  }
+}
+
+/** 확인 창이 묻고 있는 폴더나 노트. 번호를 받은 때가 바뀌면 창은 닫힌다. */
+let deleting = null;
+const deleteFolderDialog = byId("delete-folder-dialog");
+const deleteNoteDialog = byId("delete-note-dialog");
+
+onPress(deleteFolder, async () => {
+  const id = asideFolder;
+  const from = epoch;
+  const name = nameOf(id);
+  let lines;
+  try {
+    lines = await invoke("tidy_folder_size", { id, epoch });
+  } catch (text) {
+    showNotOpened(name, text);
+    // DB의 문제로 막혔을 수 있다.
+    refresh();
+    return;
+  }
+  // 기다리는 사이에 다른 것을 골랐거나 다른 창을 열었으면 묻지 않는다.
+  if (dialogIsOpen() || from !== epoch || asideFolder !== id || byId("folder-part").hidden) {
+    return;
+  }
+  deleting = { id, epoch, name };
+  byId("delete-folder-name").textContent = name;
+  byId("delete-folder-detail").replaceChildren(...lines.map((line) => element("p", line)));
+  // 창을 닫으면 이 단추로 초점이 돌아온다.
+  deleteFolder.focus();
+  deleteFolderDialog.showModal();
+});
+onPress(byId("delete-folder-cancel"), () => deleteFolderDialog.close());
+onPress(byId("delete-folder-confirm"), () => {
+  const { id, epoch } = deleting;
+  deleteFolderDialog.close();
+  // 지운 폴더가 보이고 있었으면 목록을 다시 읽을 때 상위 폴더로 옮긴다.
+  remove(deleting, invoke("delete_tidy_folder", { id, epoch }), () => {
+    // 초점이 사라진 단추에 있었을 때만 목록으로 옮긴다. 기다리는 동안 다른 칸으로 갔을 수 있다.
+    const focused = document.activeElement;
+    if (focused === document.body || focused.closest("[hidden]")) {
+      focusItems();
+    }
+  });
+});
+
+onPress(deleteNote, () => {
+  deleting = opened;
+  byId("delete-note-name").textContent = opened.name;
+  deleteNote.focus();
+  deleteNoteDialog.showModal();
+});
+onPress(byId("delete-note-cancel"), () => deleteNoteDialog.close());
+onPress(byId("delete-note-confirm"), () => {
+  const { id, epoch } = deleting;
+  const item = deleting;
+  deleteNoteDialog.close();
+  erasing = item;
+  const erased = remove(item, invoke("delete_note", { id, epoch }), () => {
+    if (isOpened(item)) {
+      // 저장하지 않은 글도 사라진다고 확인 창에서 알렸다.
+      discard();
+      closeDetails();
+    }
+  });
+  erased.then(() => {
+    erasing = null;
+    allowEdit();
+  });
+});
+
+/** 파일을 폴더에서 뺀 다음에 한다. 그동안 쓴 글이 있으면 닫지 않고 알릴 말을 준다. */
+function afterUnlink(item) {
+  if (!isOpened(item)) {
+    return "";
+  }
+  opened = { ...opened, within: undefined, loose: true };
+  showAside();
+  if (reading !== null && !isOpened(reading)) {
+    // 그사이 고른 다른 것의 답이 오면 그것을 보인다. 쓴 글이 있으면 그때 묻는다.
+    return "";
+  }
+  if (!hasUnsaved()) {
+    closeDetails();
+    return "";
+  }
+  // 아직 볼 수 있는 파일인지 확인한다. 볼 수 없어도 태그와 메모는 저장된다.
+  openDetails(opened);
+  return "쓰던 글은 그대로 두었습니다. 저장하면 이 파일의 태그와 메모로 남습니다.";
+}
+
+onPress(unlink, () =>
+  leaveThen(() => {
+    const item = opened;
+    const { within: folder, id, epoch } = item;
+    remove(item, invoke("unlink_file", { folder, id, epoch }), () => afterUnlink(item));
+  }),
+);
+
 // 검색. 한 번에 하나만 묻고, 기다리는 사이에 바뀐 검색어는 마지막 것만 다시 묻는다.
+
+/** 검색어나 고른 태그가 있는지. 없으면 폴더에 든 것을 보인다. */
+function isSearching() {
+  return searchBox.value.trim() !== "" || picked.size > 0;
+}
+
+function showView() {
+  listing.hidden = isSearching();
+  byId("results").hidden = !isSearching();
+  showPlace();
+  showAside();
+  allowEdit();
+}
+
+function endSearch() {
+  if (!isSearching()) {
+    return;
+  }
+  searchBox.value = "";
+  clearPicked();
+  searchPicked();
+}
 
 let limit = PAGE;
 let searchTimer = 0;
@@ -1060,6 +2020,7 @@ function showFound(found, failure, waited = false) {
 
 async function searchNow() {
   clearTimeout(searchTimer);
+  showView();
   if (searching) {
     searchAgain = true;
     return;
@@ -1067,6 +2028,10 @@ async function searchNow() {
   searching = true;
   do {
     searchAgain = false;
+    if (!isSearching()) {
+      showFound(null, "");
+      continue;
+    }
     const query = searchBox.value;
     const tags = [...picked];
     const asked = limit;
@@ -1184,8 +2149,8 @@ async function loadTags() {
     refresh();
     return;
   }
-  const empty = "아직 단 태그가 없습니다. 파일의 [태그와 메모]에서 추가하세요.";
-  setText(none, tags.length === 0 ? empty : "");
+  const noTags = "아직 단 태그가 없습니다. 파일을 고르면 오른쪽에서 추가할 수 있습니다.";
+  setText(none, tags.length === 0 ? noTags : "");
   const key = JSON.stringify(tags);
   if (shown.get(filterTags) !== key) {
     shown.set(filterTags, key);
@@ -1205,11 +2170,15 @@ async function loadTags() {
   }
 }
 
-onPress(byId("clear-tags"), () => {
+function clearPicked() {
   picked.clear();
   for (const box of filterTags.querySelectorAll("input")) {
     box.checked = false;
   }
+}
+
+onPress(byId("clear-tags"), () => {
+  clearPicked();
   searchPicked();
 });
 
@@ -1268,32 +2237,26 @@ function allowWork() {
 function showWork(status) {
   latest = status;
   const ready = phase === "ready";
-  const appeared = ready && folderPane.hidden;
-  for (const part of [folderPane, byId("search"), byId("results")]) {
+  for (const part of [byId("bar"), byId("side"), byId("middle")]) {
     part.hidden = !ready;
   }
-  document.body.classList.toggle("with-folders", ready);
+  document.body.classList.toggle("ready", ready);
   if (!ready || status.epoch !== epoch) {
     // 열린 창과 물을 것은 이제 다른 것을 가리킬 수 있는 옛 번호를 갖고 있다.
     epoch = status.epoch;
     questions = [];
-    if (hasUnsaved()) {
-      // 저장할 수 없게 된 글은 복사할 수 있게 남긴다. 기다리던 답은 버린다.
-      detailsTurn += 1;
-      reading = null;
-    } else {
-      closeDetails();
-    }
+    // 저장할 수 없게 된 글은 복사할 수 있게 남는다. 기다리던 답은 버린다.
+    closeDetails();
+    forgetFolders();
     stopDeciding();
     for (const dialog of document.querySelectorAll("dialog[open]")) {
       dialog.close();
     }
   }
+  // 막힌 뒤에도 저장하지 못한 글은 복사할 수 있게 남긴다.
+  details.hidden = !ready && opened === null;
   setText(byId("remove-detail"), status.removeDetail);
   showFolders(ready ? status.folders : []);
-  if (appeared) {
-    fitFolders();
-  }
   allowWork();
   allowEdit();
 
@@ -1312,7 +2275,9 @@ function showWork(status) {
 
 function show(status) {
   phase = status.phase;
-  setText(byId("progress"), status.progress);
+  // 하는 일이 없을 때의 말은 원본 폴더를 훑는 것에 대한 설명이다.
+  setText(byId("progress"), status.busy ? status.progress : "");
+  setText(byId("scan-about"), status.busy ? "" : status.progress);
   showNotice(status);
   showWork(status);
   const problem = byId("problem");
@@ -1324,9 +2289,10 @@ function show(status) {
     // 결과는 기다리지 않는다. 준비 신호는 검색과 상관없다.
     searchNow();
     loadTags();
-    const file = reading ?? opened;
-    if (file && file.epoch === epoch) {
-      openDetails(file);
+    loadFolders();
+    const item = reading ?? opened;
+    if (item && item.epoch === epoch) {
+      openDetails(item);
     }
   }
 }

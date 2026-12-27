@@ -15,13 +15,13 @@ use file_tidy_core::{
     Connection, Error,
     annotate::{self, TagCount},
     backup::{self, Outcome},
-    db,
+    db, organize,
     platform::FileIds,
     roots::{self, Root},
     scan::{self, Report},
     search::{self, FileRow},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::message::{self, Choice, Message, NOT_CONTENT, Told};
 
@@ -35,6 +35,9 @@ const MAX_QUERY: usize = 200;
 const MAX_TAG: usize = 100;
 /// 메모의 한도. 세는 방법과 거부하는 이유는 태그와 같다.
 const MAX_MEMO: usize = 10_000;
+/// 정리용 폴더의 이름과 노트의 제목, 노트 본문의 한도. 역시 태그처럼 세고 거부한다.
+const MAX_NAME: usize = 100;
+const MAX_NOTE: usize = 100_000;
 
 /// 한 번에 하나만 하는 작업.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -71,10 +74,10 @@ enum Phase {
 struct Inner {
     phase: Phase,
     job: Option<Job>,
-    /// 마지막으로 백업한 결과. `Made`나 `AlreadyMade`가 아니면 태그와 메모를 고치지 못하게
-    /// 한다.
+    /// 마지막으로 백업한 결과. `Made`나 `AlreadyMade`가 아니면 정리한 내용(태그, 메모,
+    /// 정리용 폴더, 노트, 폴더에 넣은 파일)을 고치지 못하게 한다.
     backup: Option<Result<Outcome, Message>>,
-    /// 마지막으로 백업해 본 날. 날이 바뀌면 태그나 메모를 고친 뒤에 다시 백업한다.
+    /// 마지막으로 백업해 본 날. 날이 바뀌면 정리한 내용을 고친 뒤에 다시 백업한다.
     backup_day: Option<String>,
     /// 백업 사본의 경로.
     copy: PathBuf,
@@ -117,7 +120,7 @@ pub struct AppState {
     unsaved: AtomicBool,
     /// 작업이 쓰는 연결. 작업하는 동안 잠겨 있으므로 작업이 아닌 것은 기다리지 않는다.
     writer: Mutex<Option<Connection>>,
-    /// 태그와 메모를 고치는 연결. 훑는 동안에도 고칠 수 있게 `writer`와 따로 두고, 다른 연결이 쓰는
+    /// 정리한 내용을 고치는 연결. 훑는 동안에도 고칠 수 있게 `writer`와 따로 두고, 다른 연결이 쓰는
     /// 동안 기다려도 검색이 멈추지 않게 `reader`와 따로 둔다.
     editor: Mutex<Option<Connection>>,
     /// 작업하는 동안에도 읽을 수 있는 연결. 백업을 되살리거나 바꾸는 동안만 잠겨 있다.
@@ -150,7 +153,7 @@ pub struct Status {
     can_choose: bool,
     /// 알림에 [다시 백업하기] 단추를 함께 보일지.
     can_retry: bool,
-    /// 태그와 메모를 고칠 수 없는 이유.
+    /// 정리한 내용을 고칠 수 없는 이유.
     edit_blocked: Option<&'static str>,
     problem: Option<Message>,
 }
@@ -205,6 +208,51 @@ pub struct Details {
     file: FoundFile,
     tags: Vec<String>,
     memo: String,
+}
+
+/// 앱 안의 정리용 폴더 전부. `Status`의 `folders`는 등록한 원본 폴더로, 이것과 다르다.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct TidyFolders {
+    /// 폴더의 번호와 함께 돌려받는다.
+    epoch: u64,
+    folders: Vec<TidyFolder>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TidyFolder {
+    id: i64,
+    /// 맨 위 폴더에는 없다.
+    parent_id: Option<i64>,
+    name: String,
+}
+
+/// 정리용 폴더에 바로 든 노트와 파일.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct TidyContents {
+    notes: Vec<NoteTitle>,
+    files: Vec<FoundFile>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct NoteTitle {
+    id: i64,
+    title: String,
+}
+
+/// 노트의 제목과 본문.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteText {
+    title: String,
+    body: String,
+}
+
+/// 노트를 저장한 결과.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct SavedNote {
+    told: &'static str,
+    /// 앞뒤 공백을 빼고 저장한 제목. 화면은 다음에 저장할 때 이것을 `old`로 보낸다.
+    title: String,
 }
 
 /// 검색 결과를 좁힐 때 고를 태그와 그 태그가 달린 파일의 수.
@@ -420,8 +468,161 @@ impl AppState {
         Ok(message::SAVED)
     }
 
-    /// 태그나 메모를 고친다. 훑는 중에도 할 수 있다. 백업이 온전하다고 확인하지 못했거나, 번호를
-    /// 받은 뒤에 백업을 되살렸으면 고치지 않는다.
+    /// 앱 안의 모든 정리용 폴더.
+    pub fn tidy_folders(&self) -> Result<TidyFolders, String> {
+        let find = |conn: &Connection| {
+            let epoch = lock(&self.inner).epoch;
+            Ok((organize::folders(conn)?, epoch))
+        };
+        let (folders, epoch) = self.read(find, message::tidy_failed)?;
+        let folder = |folder: organize::Folder| TidyFolder {
+            id: folder.id,
+            parent_id: folder.parent_id,
+            name: folder.name,
+        };
+        Ok(TidyFolders {
+            epoch,
+            folders: folders.into_iter().map(folder).collect(),
+        })
+    }
+
+    /// 정리용 폴더에 바로 든 노트와 파일. `online_only`로 원본이 제자리에 있는지 본다.
+    pub fn tidy_contents(
+        &self,
+        id: i64,
+        epoch: u64,
+        online_only: impl Fn(&Path) -> io::Result<bool>,
+    ) -> Result<TidyContents, String> {
+        let found = self.read_tidy(epoch, |conn| organize::contents(conn, id))?;
+        // 느린 드라이브일 수 있으므로 연결을 놓은 다음에 본다. 다른 오류로는 원본이 없다고
+        // 할 수 없다.
+        let file = |row: FileRow| {
+            let gone = online_only(Path::new(&row.path))
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+            let mut file = FoundFile::new(row, epoch);
+            if gone {
+                file.missing = Some(message::NO_ORIGINAL);
+            }
+            file
+        };
+        let note = |note: organize::NoteTitle| NoteTitle {
+            id: note.id,
+            title: note.title,
+        };
+        Ok(TidyContents {
+            notes: found.notes.into_iter().map(note).collect(),
+            files: found.files.into_iter().map(file).collect(),
+        })
+    }
+
+    /// `parent` 안에 정리용 폴더를 만들고 번호를 돌려준다. 없으면 맨 위에 만든다.
+    pub fn create_tidy_folder(
+        &self,
+        parent: Option<i64>,
+        epoch: u64,
+        name: &str,
+    ) -> Result<i64, String> {
+        check_name(name)?;
+        self.edit(epoch, |conn| organize::add_folder(conn, parent, name))
+    }
+
+    pub fn rename_tidy_folder(
+        &self,
+        id: i64,
+        epoch: u64,
+        name: &str,
+    ) -> Result<&'static str, String> {
+        check_name(name)?;
+        self.edit(epoch, |conn| organize::rename_folder(conn, id, name))?;
+        Ok(message::RENAMED)
+    }
+
+    /// 정리용 폴더를 지우면 함께 지워지는 것과 남는 것을 알리는 말. 지우지는 않는다.
+    pub fn tidy_folder_size(&self, id: i64, epoch: u64) -> Result<Vec<String>, String> {
+        let size = self.read_tidy(epoch, |conn| organize::folder_size(conn, id))?;
+        Ok(message::delete_folder_detail(size))
+    }
+
+    /// 정리용 폴더를 그 안의 모든 것과 함께 지운다. 원본 파일과 그 태그, 메모는 남는다.
+    pub fn delete_tidy_folder(&self, id: i64, epoch: u64) -> Result<&'static str, String> {
+        self.edit(epoch, |conn| organize::remove_folder(conn, id))?;
+        Ok(message::FOLDER_DELETED)
+    }
+
+    /// 정리용 폴더에서 파일을 뺀다. 연결만 지운다.
+    pub fn unlink_file(&self, folder: i64, id: i64, epoch: u64) -> Result<&'static str, String> {
+        self.edit(epoch, |conn| organize::remove_file(conn, folder, id))?;
+        Ok(message::UNLINKED)
+    }
+
+    /// 본문이 빈 노트를 만들고 번호를 돌려준다.
+    pub fn create_note(&self, folder: i64, epoch: u64, title: &str) -> Result<i64, String> {
+        check_name(title)?;
+        self.edit(epoch, |conn| organize::add_note(conn, folder, title))
+    }
+
+    pub fn read_note(&self, id: i64, epoch: u64) -> Result<NoteText, String> {
+        let note = self.read_tidy(epoch, |conn| organize::note(conn, id))?;
+        Ok(NoteText {
+            title: note.title,
+            body: note.body,
+        })
+    }
+
+    /// 노트의 제목과 본문을 저장한다. `old`는 화면이 마지막으로 읽었거나 저장한 것이다.
+    pub fn save_note(
+        &self,
+        id: i64,
+        epoch: u64,
+        old: &NoteText,
+        text: &NoteText,
+    ) -> Result<SavedNote, String> {
+        check_name(&text.title)?;
+        let length = text.body.encode_utf16().count();
+        if length > MAX_NOTE {
+            return Err(message::note_too_long(length));
+        }
+        let title = self.edit(epoch, |conn| {
+            let result =
+                organize::set_note(conn, id, (&old.title, &old.body), (&text.title, &text.body));
+            if !matches!(result, Err(Error::NoteChanged)) {
+                result?;
+                return Ok(organize::note(conn, id)?.title);
+            }
+            // 이미 저장하려는 글과 같으면 덮어쓸 것이 없다.
+            let now = organize::note(conn, id)?;
+            match now.title == text.title.trim() && now.body == text.body {
+                true => Ok(now.title),
+                false => Err(Error::NoteChanged),
+            }
+        })?;
+        Ok(SavedNote {
+            told: message::SAVED,
+            title,
+        })
+    }
+
+    pub fn delete_note(&self, id: i64, epoch: u64) -> Result<&'static str, String> {
+        self.edit(epoch, |conn| organize::remove_note(conn, id))?;
+        Ok(message::NOTE_DELETED)
+    }
+
+    /// 정리용 폴더나 노트를 번호로 읽는다. 번호를 받은 뒤에 백업을 되살렸으면 읽지 않는다.
+    fn read_tidy<T>(
+        &self,
+        epoch: u64,
+        work: impl FnOnce(&Connection) -> file_tidy_core::Result<T>,
+    ) -> Result<T, String> {
+        let find = |conn: &Connection| match lock(&self.inner).epoch == epoch {
+            true => work(conn).map(Some),
+            false => Ok(None),
+        };
+        let found = self.read(find, message::tidy_failed)?;
+        found.ok_or_else(|| message::LIST_CHANGED.into())
+    }
+
+    /// 태그와 메모, 정리용 폴더와 노트를 고친다. 훑는 중에도 할 수 있다. 백업이 온전하다고
+    /// 확인하지 못했거나, 번호를 받은 뒤에 백업을 되살렸으면 고치지 않는다.
     fn edit<T>(
         &self,
         epoch: u64,
@@ -850,7 +1051,7 @@ impl AppState {
 }
 
 impl Inner {
-    /// 태그와 메모를 고칠 수 없는 이유. 백업을 비교하지 못했거나 사용자가 답하기 전에 고치면,
+    /// 정리한 내용을 고칠 수 없는 이유. 백업을 비교하지 못했거나 사용자가 답하기 전에 고치면,
     /// 백업이 덮이거나 백업으로 되살릴 수 없게 된다.
     fn edit_blocked(&self) -> Option<&'static str> {
         match self.backup {
@@ -910,6 +1111,15 @@ fn folder_of<'a>(path: &'a str, name: &str) -> &'a str {
     match folder.strip_suffix(['\\', '/']) {
         Some(rest) if !rest.is_empty() && !rest.ends_with(':') => rest,
         _ => folder,
+    }
+}
+
+/// 정리용 폴더의 이름이나 노트의 제목이 한도를 넘지 않는지. 앞뒤 공백은 저장하지 않으므로
+/// 세지 않는다.
+fn check_name(name: &str) -> Result<(), &'static str> {
+    match name.trim().encode_utf16().count() > MAX_NAME {
+        true => Err(message::NAME_TOO_LONG),
+        false => Ok(()),
     }
 }
 
@@ -3334,6 +3544,333 @@ mod tests {
         assert_eq!(notice(&state), None);
         state.add_tag(1, 0, "셋째").unwrap();
         assert_eq!(restorable(), 2);
+    }
+
+    /// 원본이 모두 제자리에 있는 것으로 본다.
+    fn contents(state: &AppState, id: i64) -> TidyContents {
+        let epoch = state.status().epoch;
+        state.tidy_contents(id, epoch, |_| Ok(false)).unwrap()
+    }
+
+    fn folder_names(state: &AppState) -> Vec<String> {
+        let folders = state.tidy_folders().unwrap().folders;
+        folders.into_iter().map(|folder| folder.name).collect()
+    }
+
+    fn note(title: &str, body: &str) -> NoteText {
+        NoteText {
+            title: title.into(),
+            body: body.into(),
+        }
+    }
+
+    /// 파일을 정리용 폴더에 넣는다. 화면에서 넣는 기능은 아직 없다.
+    fn link(data: &Data, folder: i64, path: &Path) {
+        organize::add_files(&mut data.open(), folder, &[path.to_path_buf()]).unwrap();
+    }
+
+    /// 원본 폴더를 등록하지 않아도 폴더와 노트를 만들고, 다시 켜도 남는다.
+    #[test]
+    fn tidy_folders_and_notes_work_without_a_registered_folder() {
+        let data = Data::new();
+        let state = data.start();
+        assert_eq!(state.tidy_folders().unwrap().folders, []);
+        let top = state.create_tidy_folder(None, 0, " A 프로젝트 ").unwrap();
+        let inner = state.create_tidy_folder(Some(top), 0, "회의자료").unwrap();
+        let id = state.create_note(top, 0, " 진행 메모 ").unwrap();
+        assert_eq!(state.read_note(id, 0), Ok(note("진행 메모", "")));
+        assert_eq!(
+            state.rename_tidy_folder(inner, 0, "회의"),
+            Ok(message::RENAMED)
+        );
+        assert!(state.status().folders.is_empty());
+        drop(state);
+
+        // 화면이 읽는 이름이 바뀌면 app.js도 함께 고쳐야 한다.
+        let state = data.start();
+        let json = serde_json::to_value(state.tidy_folders().unwrap()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "epoch": 0,
+                "folders": [
+                    { "id": top, "parentId": null, "name": "A 프로젝트" },
+                    { "id": inner, "parentId": top, "name": "회의" },
+                ],
+            })
+        );
+        let json = serde_json::to_value(contents(&state, top)).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "notes": [{ "id": id, "title": "진행 메모" }], "files": [] })
+        );
+        assert_eq!(contents(&state, inner).notes, []);
+
+        assert_eq!(state.delete_note(id, 0), Ok(message::NOTE_DELETED));
+        assert_eq!(contents(&state, top).notes, []);
+        let gone = Err(message::tidy_failed(&Error::NoteNotFound(id)).text);
+        assert_eq!(state.read_note(id, 0), gone);
+    }
+
+    /// 지우기 전에 함께 지워지는 수를 알리고, 지워도 원본 파일과 태그, 메모는 남는다.
+    #[test]
+    fn deleting_a_tidy_folder_keeps_the_files() {
+        let data = Data::new();
+        let state = data.start();
+        let files = data.files("문서", &["a.txt", "b.txt"]);
+        let top = state.create_tidy_folder(None, 0, "A").unwrap();
+        let inner = state.create_tidy_folder(Some(top), 0, "안쪽").unwrap();
+        let other = state.create_tidy_folder(None, 0, "B").unwrap();
+        state.create_note(inner, 0, "노트").unwrap();
+        for (folder, name) in [(top, "a.txt"), (inner, "a.txt"), (inner, "b.txt")] {
+            link(&data, folder, &files.join(name));
+        }
+        let id = contents(&state, top).files[0].id;
+        state.add_tag(id, 0, "계약").unwrap();
+        state.save_memo(id, 0, "", "메모").unwrap();
+
+        let size = organize::FolderSize {
+            folders: 1,
+            files: 3,
+            notes: 1,
+        };
+        let detail = message::delete_folder_detail(size);
+        assert_eq!(state.tidy_folder_size(top, 0), Ok(detail));
+        assert_eq!(folder_names(&state).len(), 3);
+
+        assert_eq!(
+            state.delete_tidy_folder(top, 0),
+            Ok(message::FOLDER_DELETED)
+        );
+        assert_eq!(folder_names(&state), ["B"]);
+        let left: Vec<_> = files_in(&files).into_iter().map(|file| file.0).collect();
+        assert_eq!(left, ["a.txt", "b.txt"]);
+        assert_eq!(rows(&state)[0], ("a.txt".into(), 1, "메모".into(), false));
+        // 다른 폴더에 다시 넣으면 태그와 메모가 이어진다.
+        link(&data, other, &files.join("a.txt"));
+        assert_eq!(contents(&state, other).files[0].id, id);
+        assert_eq!(tags(&state, id, 0), ["계약"]);
+
+        // 없는 폴더에는 아무것도 하지 않고 다시 고르게 한다.
+        let gone = message::tidy_failed(&Error::FolderNotFound(top)).text;
+        for refused in [
+            state.tidy_folder_size(top, 0).map(drop),
+            state.delete_tidy_folder(top, 0).map(drop),
+            state.rename_tidy_folder(top, 0, "C").map(drop),
+            state.create_tidy_folder(Some(top), 0, "C").map(drop),
+            state.create_note(top, 0, "C").map(drop),
+            state.unlink_file(top, id, 0).map(drop),
+            state.tidy_contents(top, 0, |_| Ok(false)).map(drop),
+        ] {
+            assert_eq!(refused, Err(gone.clone()));
+        }
+    }
+
+    /// 정리용 폴더에 든 파일은 등록한 원본 폴더의 것이 아니어도 찾고, 보고, 고친다.
+    #[test]
+    fn linked_file_is_found_until_it_is_taken_out() {
+        let data = Data::new();
+        let state = data.start();
+        let files = data.files("문서", &["보고서.hwp"]);
+        let folder = state.create_tidy_folder(None, 0, "A").unwrap();
+        link(&data, folder, &files.join("보고서.hwp"));
+
+        let file = &contents(&state, folder).files[0];
+        assert_eq!(file.folder, files.to_str().unwrap());
+        assert_eq!(state.search("보고서", PAGE).unwrap().files[0], *file);
+        assert!(state.file_path(file.id, 0).is_ok());
+        state.add_tag(file.id, 0, "계약").unwrap();
+        assert_eq!(state.tags().unwrap().len(), 1);
+
+        assert_eq!(state.unlink_file(folder, file.id, 0), Ok(message::UNLINKED));
+        assert_eq!(contents(&state, folder).files, []);
+        assert_eq!(found_names(&state, "보고서"), [""; 0]);
+        assert!(state.file_details(file.id, 0).is_err());
+        // 원본과 태그는 남는다.
+        assert_eq!(files_in(&files).len(), 1);
+        assert_eq!(rows(&state)[0].1, 1);
+    }
+
+    /// 원본이 없다고 확인했을 때만 표시한다. 느린 드라이브일 수 있어 보는 동안 아무것도
+    /// 잠그지 않는다.
+    #[test]
+    fn only_absent_originals_are_marked() {
+        let data = Data::new();
+        let state = data.start();
+        let files = data.files("문서", &["a.txt", "b.txt", "c.txt", "d.txt"]);
+        let folder = state.create_tidy_folder(None, 0, "A").unwrap();
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            link(&data, folder, &files.join(name));
+        }
+        data.open()
+            .execute("UPDATE files SET missing = 1 WHERE name = 'd.txt'", [])
+            .unwrap();
+        let look = |path: &Path| {
+            assert!(state.reader.try_lock().is_ok() && state.inner.try_lock().is_ok());
+            assert_eq!(path.parent(), Some(files.as_path()));
+            match path.file_name().unwrap().to_str().unwrap() {
+                "a.txt" => Err(io::ErrorKind::NotFound.into()),
+                "b.txt" => Err(io::ErrorKind::PermissionDenied.into()),
+                _ => Ok(true),
+            }
+        };
+        let found = state.tidy_contents(folder, 0, look).unwrap().files;
+        let marks: Vec<_> = found.iter().map(|f| (f.name.as_str(), f.missing)).collect();
+        assert_eq!(
+            marks,
+            [
+                ("a.txt", Some(message::NO_ORIGINAL)),
+                ("b.txt", None),
+                ("c.txt", None),
+                ("d.txt", Some(message::FILE_GONE)),
+            ]
+        );
+    }
+
+    #[test]
+    fn note_is_saved_as_written_except_around_the_title() {
+        let data = Data::new();
+        let state = data.start();
+        let folder = state.create_tidy_folder(None, 0, "A").unwrap();
+        let id = state.create_note(folder, 0, "메모").unwrap();
+        let empty = note("메모", "");
+        let written = note(" 진행 메모 ", "  12/27 초안\n\n예산 \t\n");
+        let saved = state.save_note(id, 0, &empty, &written).unwrap();
+        // 화면은 돌려받은 제목으로 다음에 저장한다.
+        assert_eq!((saved.told, &*saved.title), (message::SAVED, "진행 메모"));
+        let stored = note(&saved.title, &written.body);
+        assert_eq!(state.read_note(id, 0).as_ref(), Ok(&stored));
+
+        // 화면이 읽은 뒤에 바뀐 노트는 덮어쓰지 않는다. 이미 같은 글이면 저장된 것이다.
+        let changed = Err(message::edit_failed(&Error::NoteChanged).text);
+        for other in [
+            note("진행 메모", "다른 글"),
+            note("다른 제목", &written.body),
+        ] {
+            assert_eq!(state.save_note(id, 0, &empty, &other), changed);
+        }
+        assert_eq!(state.save_note(id, 0, &empty, &written), Ok(saved));
+        assert_eq!(state.read_note(id, 0).as_ref(), Ok(&stored));
+        let next = note("진행 메모", "");
+        assert!(state.save_note(id, 0, &stored, &next).is_ok());
+        assert_eq!(state.read_note(id, 0), Ok(next));
+        let gone = Err(message::edit_failed(&Error::NoteNotFound(99)).text);
+        assert_eq!(state.save_note(99, 0, &empty, &written), gone);
+    }
+
+    #[test]
+    fn unusable_names_and_long_notes_are_refused() {
+        let data = Data::new();
+        let state = data.start();
+        let folder = state.create_tidy_folder(None, 0, "A").unwrap();
+        let id = state.create_note(folder, 0, "메모").unwrap();
+        let old = note("메모", "");
+        let bad = message::edit_failed(&Error::InvalidName).text;
+        for (name, expected) in [
+            // 앞뒤의 공백은 저장하지 않으므로 세지 않는다.
+            (format!(" {} ", "가".repeat(MAX_NAME)), None),
+            // 이 이모지는 UTF-16으로 두 자다.
+            (
+                "😀".repeat(MAX_NAME / 2) + "a",
+                Some(message::NAME_TOO_LONG),
+            ),
+            ("가".repeat(MAX_NAME + 1), Some(message::NAME_TOO_LONG)),
+            (" ".into(), Some(&*bad)),
+            (String::new(), Some(&*bad)),
+            ("a\nb".into(), Some(&*bad)),
+        ] {
+            let before = folder_names(&state);
+            let body = "본문";
+            for result in [
+                state.create_tidy_folder(None, 0, &name).map(drop),
+                state.create_note(folder, 0, &name).map(drop),
+                state.rename_tidy_folder(folder, 0, &name).map(drop),
+                state.save_note(id, 0, &old, &note(&name, body)).map(drop),
+            ] {
+                assert_eq!(result.err().as_deref(), expected, "{name}");
+            }
+            if expected.is_some() {
+                assert_eq!(folder_names(&state), before);
+            }
+        }
+        assert!(message::NAME_TOO_LONG.contains("100자"));
+
+        let old = state.read_note(id, 0).unwrap();
+        for (body, length) in [
+            ("가".repeat(MAX_NOTE) + " ", MAX_NOTE + 1),
+            ("😀".repeat(MAX_NOTE / 2) + "a", MAX_NOTE + 1),
+        ] {
+            let refused = state.save_note(id, 0, &old, &note("메모", &body));
+            assert_eq!(refused, Err(message::note_too_long(length)));
+        }
+        let longest = note("메모", &"가".repeat(MAX_NOTE));
+        assert!(state.save_note(id, 0, &old, &longest).is_ok());
+        assert_eq!(state.read_note(id, 0), Ok(longest));
+        let text = message::note_too_long(MAX_NOTE + 1);
+        assert!(text.contains("100,000자까지") && text.contains("100,001자"));
+    }
+
+    /// 백업을 되살린 뒤의 옛 번호와, 백업이 어떻게 될지 모르는 동안의 쓰기를 모두 거부한다.
+    #[test]
+    fn tidy_edits_follow_the_same_rules_as_tags() {
+        let data = Data::new();
+        let state = data.start();
+        let file = data.files("문서", &["a.txt"]).join("a.txt");
+        let folder = state.create_tidy_folder(None, 0, "A").unwrap();
+        let id = state.create_note(folder, 0, "메모").unwrap();
+        link(&data, folder, &file);
+        let old = note("메모", "");
+        let edits = |epoch: u64| {
+            [
+                state.create_tidy_folder(None, epoch, "B").map(drop),
+                state.create_tidy_folder(Some(folder), epoch, "B").map(drop),
+                state.rename_tidy_folder(folder, epoch, "B").map(drop),
+                state.create_note(folder, epoch, "B").map(drop),
+                state.save_note(id, epoch, &old, &note("B", "")).map(drop),
+                state.unlink_file(folder, 1, epoch).map(drop),
+                state.delete_note(id, epoch).map(drop),
+                state.delete_tidy_folder(folder, epoch).map(drop),
+            ]
+        };
+        let refused = |reason: &str| [(); 8].map(|()| Err(reason.to_string()));
+
+        let kept = Outcome::Kept { lost: 3, total: 4 };
+        let made = lock(&state.inner).backup.replace(Ok(kept));
+        assert_eq!(edits(0), refused(message::EDIT_UNDECIDED));
+        // 볼 수는 있다.
+        assert_eq!(state.read_note(id, 0), Ok(note("메모", "")));
+        lock(&state.inner).backup = made;
+
+        lock(&state.inner).epoch = 1;
+        assert_eq!(edits(0), refused(message::LIST_CHANGED));
+        let look = |_: &Path| -> io::Result<bool> { panic!("옛 번호의 파일을 보았다") };
+        for read in [
+            state.read_note(id, 0).map(drop),
+            state.tidy_folder_size(folder, 0).map(drop),
+            state.tidy_contents(folder, 0, look).map(drop),
+        ] {
+            assert_eq!(read, Err(message::LIST_CHANGED.to_string()));
+        }
+        assert_eq!(state.tidy_folders().unwrap().epoch, 1);
+        assert_eq!(folder_names(&state), ["A"]);
+        let now = contents(&state, folder);
+        assert_eq!((now.notes.len(), now.files.len()), (1, 1));
+        assert!(state.read_note(id, 1) == Ok(old));
+    }
+
+    /// 폴더를 만들어도 그날 처음 고친 것이면 백업한다.
+    #[test]
+    fn first_folder_of_a_new_day_is_backed_up() {
+        let data = Data::new();
+        let state = data.start();
+        let copy = Connection::open(data.copy()).unwrap();
+        copy.execute("UPDATE backup SET day = '2000-01-01'", [])
+            .unwrap();
+        copy.close().unwrap();
+        lock(&state.inner).backup_day = Some("2000-01-01".into());
+        state.create_tidy_folder(None, 0, "A").unwrap();
+        assert_eq!(backup::restorable(&data.copy()).unwrap(), 1);
+        assert_eq!(notice(&state), None);
     }
 
     /// 바꾸다 난 오류가 지금 DB의 손상 때문이면 알리기만 하고 계속 쓰게 두지 않는다.

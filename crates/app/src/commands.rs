@@ -1,6 +1,10 @@
-//! 화면이 부르는 명령. 화면에서 받는 값은 폴더나 파일의 번호와 그 번호를 준 때, 검색어,
-//! 보일 수, 태그 이름, 메모, 저장하지 않은 글이 있는지, 확인 여부, 확인한 내용의 지문뿐이고
-//! 경로는 받지 않는다. `async`여야 화면 스레드가 아닌 곳에서 실행된다.
+//! 화면이 부르는 명령. 화면에서 받는 값은 폴더, 파일, 노트의 번호와 그 번호를 준 때, 검색어,
+//! 보일 수, 태그와 정리용 폴더의 이름, 메모, 노트의 제목과 본문, 저장하지 않은 글이 있는지,
+//! 확인 여부, 확인한 내용의 지문뿐이고 경로는 받지 않는다. `async`여야 화면 스레드가 아닌
+//! 곳에서 실행된다.
+//!
+//! `add_folder`와 `remove_folder`는 등록한 원본 폴더의 것이고, 앱 안의 정리용 폴더는 이름에
+//! `tidy`가 있다.
 
 use file_tidy_core::platform::online_only;
 use tauri::{AppHandle, Manager, State, WebviewWindow, async_runtime::spawn_blocking};
@@ -8,7 +12,10 @@ use tauri::{AppHandle, Manager, State, WebviewWindow, async_runtime::spawn_block
 use crate::{
     message::{self, Choice},
     native, open,
-    state::{AppState, Details, Found, ScanReport, Status, Tag},
+    state::{
+        AppState, Details, Found, NoteText, SavedNote, ScanReport, Status, Tag, TidyContents,
+        TidyFolders,
+    },
 };
 
 #[tauri::command(async)]
@@ -99,6 +106,98 @@ pub async fn save_memo(
     text: String,
 ) -> Result<&'static str, String> {
     wait_for(app, move |state| state.save_memo(id, epoch, &old, &text)).await
+}
+
+#[tauri::command]
+pub async fn tidy_folders(app: AppHandle) -> Result<TidyFolders, String> {
+    wait_for(app, AppState::tidy_folders).await
+}
+
+#[tauri::command]
+pub async fn tidy_contents(app: AppHandle, id: i64, epoch: u64) -> Result<TidyContents, String> {
+    wait_for(app, move |state| {
+        state.tidy_contents(id, epoch, online_only)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn create_tidy_folder(
+    app: AppHandle,
+    parent: Option<i64>,
+    epoch: u64,
+    name: String,
+) -> Result<i64, String> {
+    wait_for(app, move |state| {
+        state.create_tidy_folder(parent, epoch, &name)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn rename_tidy_folder(
+    app: AppHandle,
+    id: i64,
+    epoch: u64,
+    name: String,
+) -> Result<&'static str, String> {
+    wait_for(app, move |state| state.rename_tidy_folder(id, epoch, &name)).await
+}
+
+/// 지우기 전에 확인 창에 보일 말을 돌려준다.
+#[tauri::command]
+pub async fn tidy_folder_size(app: AppHandle, id: i64, epoch: u64) -> Result<Vec<String>, String> {
+    wait_for(app, move |state| state.tidy_folder_size(id, epoch)).await
+}
+
+#[tauri::command]
+pub async fn delete_tidy_folder(
+    app: AppHandle,
+    id: i64,
+    epoch: u64,
+) -> Result<&'static str, String> {
+    wait_for(app, move |state| state.delete_tidy_folder(id, epoch)).await
+}
+
+#[tauri::command]
+pub async fn unlink_file(
+    app: AppHandle,
+    folder: i64,
+    id: i64,
+    epoch: u64,
+) -> Result<&'static str, String> {
+    wait_for(app, move |state| state.unlink_file(folder, id, epoch)).await
+}
+
+#[tauri::command]
+pub async fn create_note(
+    app: AppHandle,
+    folder: i64,
+    epoch: u64,
+    title: String,
+) -> Result<i64, String> {
+    wait_for(app, move |state| state.create_note(folder, epoch, &title)).await
+}
+
+#[tauri::command]
+pub async fn read_note(app: AppHandle, id: i64, epoch: u64) -> Result<NoteText, String> {
+    wait_for(app, move |state| state.read_note(id, epoch)).await
+}
+
+#[tauri::command]
+pub async fn save_note(
+    app: AppHandle,
+    id: i64,
+    epoch: u64,
+    old: NoteText,
+    text: NoteText,
+) -> Result<SavedNote, String> {
+    wait_for(app, move |state| state.save_note(id, epoch, &old, &text)).await
+}
+
+#[tauri::command]
+pub async fn delete_note(app: AppHandle, id: i64, epoch: u64) -> Result<&'static str, String> {
+    wait_for(app, move |state| state.delete_note(id, epoch)).await
 }
 
 #[tauri::command]
