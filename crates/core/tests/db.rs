@@ -87,7 +87,9 @@ fn new_db_has_schema_and_settings() {
 /// 버전 1 프로그램이 만든 DB. 파일 `a`에 태그와 메모가 있다.
 fn put_v1_db(path: &Path) {
     let conn = Connection::open(path).unwrap();
-    conn.execute_batch(include_str!("schema_v1.sql")).unwrap();
+    // 만든 SQL의 글자를 비교하므로, 저장소를 받을 때 Windows의 줄바꿈으로 바뀐 것을 되돌린다.
+    let sql = include_str!("schema_v1.sql").replace("\r\n", "\n");
+    conn.execute_batch(&sql).unwrap();
     conn.close().unwrap();
 }
 
