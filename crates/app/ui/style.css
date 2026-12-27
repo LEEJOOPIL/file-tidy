@@ -114,6 +114,97 @@ summary h2 {
   display: inline;
 }
 
+/* 파일 정보를 보는 동안에는 폴더 대신 오른쪽에 파일 정보를 둔다. 표가 좁아지므로 파일
+   정보에 있는 크기와 날짜는 표에서 뺀다. */
+.with-details main {
+  grid-template-columns: minmax(0, 1fr) 340px;
+}
+
+.with-details #folder-pane,
+.with-details #files :is(th, td):is(:nth-child(3), :nth-child(4)) {
+  display: none;
+}
+
+.with-details main > :not(#folder-pane) {
+  grid-column: 1;
+}
+
+.with-details main > #details {
+  position: sticky;
+  top: 16px;
+  grid-row: 1 / span 3;
+  grid-column: 2;
+  align-self: start;
+  max-height: calc(100vh - 32px);
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow-y: auto;
+}
+
+#details-head,
+#new-tag {
+  display: flex;
+  gap: 8px;
+  align-items: start;
+  justify-content: space-between;
+}
+
+#details-head h2 {
+  font-size: 1.125rem;
+}
+
+#details button {
+  flex: none;
+  margin: 0;
+  padding: 4px 12px;
+}
+
+#details-folder,
+#details-about,
+#tag-help,
+#memo-help,
+#move-help {
+  color: var(--quiet);
+  font-size: 0.875rem;
+}
+
+#move-help {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+
+#tags {
+  margin: 0 0 8px;
+  padding: 0;
+  list-style: none;
+}
+
+#tags li {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+#tag-name {
+  flex: 1;
+  min-width: 0;
+  margin-bottom: 4px;
+  padding: 4px 10px;
+  border: 1px solid var(--button-line);
+  border-radius: 6px;
+  background: var(--back);
+  color: var(--text);
+  font: inherit;
+}
+
+/* 메모의 줄바꿈과 빈칸을 그대로 보인다. */
+#memo {
+  white-space: pre-wrap;
+}
+
 #query {
   width: 100%;
   margin-bottom: 8px;
@@ -239,6 +330,16 @@ summary h2 {
     padding: 16px;
   }
 
+  .with-details #search,
+  .with-details #results {
+    display: none;
+  }
+
+  .with-details main > #details {
+    position: static;
+    max-height: none;
+  }
+
   #folder-pane {
     margin-bottom: 8px;
   }
@@ -328,7 +429,9 @@ p:empty {
 }
 
 #failed:not(:empty),
-#search-failed:not(:empty) {
+#search-failed:not(:empty),
+#edit-blocked:not(:empty),
+#tag-failed:not(:empty) {
   padding: 8px 12px;
   border-left: 6px solid var(--notice-line);
   background: var(--notice-back);

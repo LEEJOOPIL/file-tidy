@@ -61,7 +61,22 @@ fn no_remote_address() {
 
 /// 화면에서 값을 받는 명령과, 화면이 넘기는 모양, 명령이 받는 값. 경로는 어디에도 없다.
 /// 파일을 여는 명령은 확인 여부도 그대로 적어, 묻지 않고 확인했다고 하는 것이 드러나게 한다.
-const WITH_VALUES: [(&str, &[&str], &[&str]); 6] = [
+const WITH_VALUES: [(&str, &[&str], &[&str]); 9] = [
+    (
+        "file_details",
+        &["{ id, epoch }"],
+        &["id: i64", "epoch: u64"],
+    ),
+    (
+        "add_tag",
+        &["{ id, epoch, name }"],
+        &["id: i64", "epoch: u64", "name: String"],
+    ),
+    (
+        "remove_tag",
+        &["{ id, epoch, name }"],
+        &["id: i64", "epoch: u64", "name: String"],
+    ),
     (
         "remove_folder",
         &["{ id, epoch }"],
@@ -215,6 +230,15 @@ fn numbers_written_twice_are_the_same() {
     assert!(include_str!("../src/state.rs").contains("const MAX_QUERY: usize = 200;"));
     assert!(APP_JS.contains("const PAGE = 100;"));
     assert!(include_str!("../src/state.rs").contains("const PAGE: usize = 100;"));
+}
+
+/// 한도를 넘은 태그를 말없이 자르지 않는다. 프로그램이 거부하고 이유를 알린다.
+#[test]
+fn long_tag_is_not_cut() {
+    let (_, input) = INDEX_HTML.split_once(r#"<input id="tag-name""#).unwrap();
+    let (input, _) = input.split_once('>').unwrap();
+    assert!(!input.contains("maxlength"), "{input}");
+    assert!(!APP_JS.contains("maxLength"));
 }
 
 /// CSP가 막는 style 속성을 화면 코드가 쓰지 않는다.

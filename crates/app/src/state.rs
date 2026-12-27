@@ -4,6 +4,7 @@ use std::{
     fs, io, mem,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::{Path, PathBuf},
+    str::Utf8Error,
     sync::{
         Mutex, MutexGuard, PoisonError, TryLockError,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
@@ -11,7 +12,7 @@ use std::{
 };
 
 use file_tidy_core::{
-    Connection, Error,
+    Connection, Error, annotate,
     backup::{self, Outcome},
     db,
     platform::FileIds,
@@ -28,6 +29,9 @@ const PAGE: usize = 100;
 const MAX_FILES: usize = 1_000;
 /// 검색어의 한도. 화면의 `maxlength`처럼 UTF-16으로 센다.
 const MAX_QUERY: usize = 200;
+/// 태그 하나의 한도. UTF-16으로 센다. 넘는 글을 말없이 자르지 않도록 화면에는 한도를 두지
+/// 않고 여기서 거부한다.
+const MAX_TAG: usize = 100;
 
 /// 한 번에 하나만 하는 작업.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,6 +46,8 @@ enum Job {
     Restore,
     /// 지금 상태를 백업으로 삼는다.
     Replace,
+    /// 켠 뒤에 하루에 한 번 하는 백업.
+    Backup,
 }
 
 /// 시작한 뒤의 작업을 마치지 못한 이유.
@@ -62,9 +68,10 @@ enum Phase {
 struct Inner {
     phase: Phase,
     job: Option<Job>,
-    /// 마지막으로 백업한 결과. `KeptUnmarked`면 답을 받을 때까지 태그와 메모를 고치게
-    /// 하면 안 되므로 문구로 바꾸지 않고 그대로 둔다.
+    /// 마지막으로 백업한 결과. `Made`나 `AlreadyMade`가 아니면 태그를 고치지 못하게 한다.
     backup: Option<Result<Outcome, Message>>,
+    /// 마지막으로 백업해 본 날. 날이 바뀌면 태그를 고친 뒤에 다시 백업한다.
+    backup_day: Option<String>,
     /// 백업 사본의 경로.
     copy: PathBuf,
     /// 등록한 폴더. 화면이 물을 때마다 DB를 읽지 않도록 바꿀 때마다 새로 담는다.
@@ -72,7 +79,8 @@ struct Inner {
     /// 검색 결과가 달라질 수 있을 때마다 늘어난다. 화면은 이것이 바뀌면 다시 찾는다.
     list_version: u64,
     /// 되살릴 때마다 늘어난다. 파일 번호는 같은 `epoch`에서 받은 것만 쓸 수 있다. 되살리면
-    /// 같은 번호가 다른 파일에 붙기 때문이다. `reader`를 잠근 채로만 바꾸고 읽는다.
+    /// 같은 번호가 다른 파일에 붙기 때문이다. `editor`와 `reader`를 모두 잠근 채로 바꾸므로,
+    /// 둘 중 하나를 잠그고 읽으면 그 연결을 쓰는 동안 바뀌지 않는다.
     epoch: u64,
     /// 마지막 작업의 결과.
     told: Option<Told>,
@@ -102,8 +110,12 @@ pub struct AppState {
     checked: AtomicU64,
     /// 작업이 쓰는 연결. 작업하는 동안 잠겨 있으므로 작업이 아닌 것은 기다리지 않는다.
     writer: Mutex<Option<Connection>>,
+    /// 태그를 고치는 연결. 훑는 동안에도 고칠 수 있게 `writer`와 따로 두고, 다른 연결이 쓰는
+    /// 동안 기다려도 검색이 멈추지 않게 `reader`와 따로 둔다.
+    editor: Mutex<Option<Connection>>,
     /// 작업하는 동안에도 읽을 수 있는 연결. 백업을 되살리거나 바꾸는 동안만 잠겨 있다.
-    /// `writer`와 함께 잠글 때는 `writer`를 먼저 잠근다.
+    ///
+    /// 여럿을 함께 잠글 때는 `writer`, `editor`, `reader`, `inner` 순서로 잠근다.
     reader: Mutex<Option<Connection>>,
 }
 
@@ -129,6 +141,10 @@ pub struct Status {
     notice: Option<Message>,
     /// 알림에 [결정하기] 단추를 함께 보일지.
     can_choose: bool,
+    /// 알림에 [다시 백업하기] 단추를 함께 보일지.
+    can_retry: bool,
+    /// 태그를 고칠 수 없는 이유.
+    edit_blocked: Option<&'static str>,
     problem: Option<Message>,
 }
 
@@ -176,6 +192,14 @@ struct FoundFile {
     missing: Option<&'static str>,
 }
 
+/// 파일 하나의 정보와 태그, 메모.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Details {
+    file: FoundFile,
+    tags: Vec<String>,
+    memo: String,
+}
+
 impl AppState {
     pub fn new() -> Self {
         Self {
@@ -183,6 +207,7 @@ impl AppState {
                 phase: Phase::Opening,
                 job: None,
                 backup: None,
+                backup_day: None,
                 copy: PathBuf::new(),
                 folders: Vec::new(),
                 list_version: 0,
@@ -193,6 +218,7 @@ impl AppState {
             cancel: AtomicBool::new(false),
             checked: AtomicU64::new(0),
             writer: Mutex::new(None),
+            editor: Mutex::new(None),
             reader: Mutex::new(None),
         }
     }
@@ -203,7 +229,7 @@ impl AppState {
         let cancelled = self.cancel.load(Relaxed);
         let (phase, progress) = match (&inner.phase, inner.job) {
             (Phase::Opening, _) => ("opening", message::OPENING),
-            (Phase::Ready, Some(Job::Startup)) => ("ready", message::CHECKING_BACKUP),
+            (Phase::Ready, Some(Job::Startup | Job::Backup)) => ("ready", message::CHECKING_BACKUP),
             (Phase::Ready, Some(Job::AddFolder)) => ("ready", message::ADDING),
             (Phase::Ready, Some(Job::RemoveFolder)) => ("ready", message::REMOVING),
             (Phase::Ready, Some(Job::Scan)) if cancelled => ("ready", message::CANCELLING),
@@ -247,6 +273,8 @@ impl AppState {
                 unsure: message::unsure(inner.report.unsure.len()),
             },
             can_choose: notice.is_some() && inner.waits_for_choice(),
+            can_retry: notice.is_some() && matches!(inner.backup, Some(Err(_))),
+            edit_blocked: inner.edit_blocked(),
             notice,
             problem,
         }
@@ -300,6 +328,93 @@ impl AppState {
         Ok(self.read(find, message::lookup_failed)?.path)
     }
 
+    /// 파일의 정보와 태그, 메모. 번호는 `file_path`와 똑같이 확인한다.
+    pub fn file_details(&self, id: i64, epoch: u64) -> Result<Details, String> {
+        let find = |conn: &Connection| {
+            if lock(&self.inner).epoch != epoch {
+                return Err(Error::FileNotFound(id));
+            }
+            Ok(Details {
+                file: FoundFile::new(search::file(conn, id)?, epoch),
+                tags: annotate::tags(conn, id)?,
+                memo: annotate::memo(conn, id)?,
+            })
+        };
+        self.read(find, message::details_failed)
+    }
+
+    /// 태그를 달고 결과를 알리는 문장을 돌려준다.
+    pub fn add_tag(&self, id: i64, epoch: u64, name: &str) -> Result<&'static str, String> {
+        if name.trim().encode_utf16().count() > MAX_TAG {
+            return Err(message::TAG_TOO_LONG.into());
+        }
+        self.edit(epoch, |conn| {
+            let before = annotate::tags(conn, id)?;
+            annotate::add_tag(conn, id, name)?;
+            Ok(match annotate::tags(conn, id)? == before {
+                true => message::TAG_ALREADY,
+                false => message::SAVED,
+            })
+        })
+    }
+
+    pub fn remove_tag(&self, id: i64, epoch: u64, name: &str) -> Result<&'static str, String> {
+        self.edit(epoch, |conn| annotate::remove_tag(conn, id, name))?;
+        Ok(message::SAVED)
+    }
+
+    /// 태그를 고친다. 훑는 중에도 할 수 있다. 백업이 온전하다고 확인하지 못했거나, 번호를
+    /// 받은 뒤에 백업을 되살렸으면 고치지 않는다.
+    fn edit<T>(
+        &self,
+        epoch: u64,
+        work: impl FnOnce(&mut Connection) -> file_tidy_core::Result<T>,
+    ) -> Result<T, String> {
+        let (result, today) = {
+            let mut editor = lock(&self.editor);
+            {
+                // 연결을 기다리는 사이에 막혔거나 되살렸을 수 있어 잠근 다음에 본다.
+                let inner = lock(&self.inner);
+                if !matches!(inner.phase, Phase::Ready) {
+                    return Err(message::NOT_READY.into());
+                }
+                if let Some(reason) = inner.edit_blocked() {
+                    return Err(reason.into());
+                }
+                if inner.epoch != epoch {
+                    return Err(message::LIST_CHANGED.into());
+                }
+            }
+            let conn = editor.as_mut().ok_or(message::NOT_READY)?;
+            (work(conn), backup::today(conn).ok())
+        };
+        let done = result.map_err(|e| match message::sqlite_code(&e) {
+            // 저장하지 않은 것은 확실하다. DB를 읽지도 못하는 상태면 다음 검색이 막는다.
+            Some(message::IO) => message::edit_failed(&e).text,
+            _ => self.told_or_stop(&e, message::edit_failed),
+        })?;
+        // 그날 처음 고쳤으면 백업한다. 다른 작업을 하고 있으면 다음에 고칠 때 한다. 백업하지
+        // 못해도 저장은 되었고, 백업의 결과는 `status`로 알린다.
+        if today.is_some() && lock(&self.inner).backup_day != today {
+            let _ = self.retry_backup();
+        }
+        Ok(done)
+    }
+
+    /// 다시 백업해 본다. 백업하지 못해 태그를 고칠 수 없을 때 앱을 다시 켜지 않고 푼다.
+    pub fn retry_backup(&self) -> Result<(), &'static str> {
+        self.work(Job::Backup, || {
+            let copy = lock(&self.inner).copy.clone();
+            self.with_writer(|conn| Ok(self.back_up(conn, &copy)))
+                .map_err(|e| self.failure(&e, message::retry_failed))?
+                .map_err(Failure::Blocked)?;
+            Ok(match lock(&self.inner).backup {
+                Some(Err(_)) => Some(message::still_no_backup()),
+                _ => None,
+            })
+        })
+    }
+
     /// 멈춘 백업을 어떻게 할지 고르도록 지금과 백업의 차이를 알려 준다. 아무것도 바꾸지
     /// 않는다.
     pub fn choice(&self) -> Result<Choice, String> {
@@ -349,7 +464,9 @@ impl AppState {
             let mut outdated = false;
             let result = self
                 .with_writer(|conn| {
-                    // 번호와 목록이 함께 바뀌도록 끝날 때까지 검색과 열기를 기다리게 한다.
+                    // 번호와 목록이 함께 바뀌도록 끝날 때까지 검색과 열기, 태그 고치기를
+                    // 기다리게 한다.
+                    let _editor = lock(&self.editor);
                     let _reader = lock(&self.reader);
                     let result = catch_unwind(AssertUnwindSafe(|| {
                         // 손상된 사본이 마지막 사본일 수 있어, 바꾸기도 온전할 때만 한다.
@@ -402,12 +519,16 @@ impl AppState {
 
     /// 하루에 한 번 백업하고 결과를 남긴다. DB를 계속 쓸 수 없으면 전체 화면 안내를 낸다.
     fn back_up(&self, writer: &Connection, copy: &Path) -> Result<(), Message> {
+        // 백업하는 사이에 날이 바뀌면 다음에 한 번 더 백업하도록 먼저 읽는다.
+        let day = backup::today(writer).ok();
         let backup = match backup::daily(writer, copy) {
             Ok(outcome) => Ok(outcome),
             Err(e) if can_go_on(&e) => Err(message::backup_failed(&e)),
             Err(e) => return Err(message::check_failed(&e, has_backup(copy))),
         };
-        lock(&self.inner).backup = Some(backup);
+        let mut inner = lock(&self.inner);
+        inner.backup = Some(backup);
+        inner.backup_day = day;
         Ok(())
     }
 
@@ -425,13 +546,19 @@ impl AppState {
             // 기다리는 사이에 막혔을 수 있다.
             work(reader.as_ref().ok_or(message::NOT_READY)?)
         };
-        result.map_err(|e| match self.failure(&e, told) {
+        result.map_err(|e| self.told_or_stop(&e, told))
+    }
+
+    /// 작업이 아닌 일을 하다 난 오류를 알릴 문장. DB를 믿을 수 없으면 막는다. 연결을 하나도
+    /// 잠그지 않은 채로 부른다.
+    fn told_or_stop(&self, error: &Error, told: fn(&Error) -> Told) -> String {
+        match self.failure(error, told) {
             Failure::Told(told) => told.text,
             Failure::Blocked(problem) => {
                 self.stop(problem);
                 message::NOT_READY.into()
             }
-        })
+        }
     }
 
     /// `pick`으로 고른 폴더를 등록하고 이어서 훑는다. 고르지 않으면 아무것도 바꾸지 않는다.
@@ -554,6 +681,11 @@ impl AppState {
 
     /// DB의 손상일 수 있는 오류면 막고, 나머지는 `told`의 문구로 알린다.
     fn failure(&self, error: &Error, told: fn(&Error) -> Told) -> Failure {
+        // SQLite는 글자가 깨진 것을 손상으로 보지 않지만, 되살리는 방법은 같다.
+        let error = match is_broken_text(error) {
+            true => &Error::DamagedDatabase,
+            false => error,
+        };
         let is_db = error.is_damaged_db() || matches!(error, Error::Sqlite(_));
         if !is_db || can_go_on(error) {
             return Failure::Told(told(error));
@@ -606,13 +738,15 @@ impl AppState {
         Ok(())
     }
 
-    /// 두 연결을 더 쓰지 않고 막는다. 작업하는 중에 검색이 불러도 작업을 기다리지 않는다.
+    /// 연결을 모두 더 쓰지 않고 막는다. 작업하는 중에 검색이 불러도 작업을 기다리지 않는다.
     fn stop(&self, problem: Message) {
         // 먼저 막아야, 아래에서 비켜 간 작업이 끝날 때 막힌 것을 알고 연결을 버린다.
         self.block(problem);
         // 연결을 닫으면 SQLite가 -wal을 손상된 DB에 합칠 수 있어 일부러 닫지 않는다.
         // 앱이 끝나면 운영체제가 파일을 놓는다.
         mem::forget(lock(&self.reader).take());
+        // 태그를 고치는 중이면 길어도 몇 초 안에 끝난다.
+        mem::forget(lock(&self.editor).take());
         match self.writer.try_lock() {
             Ok(mut writer) => mem::forget(writer.take()),
             Err(TryLockError::Poisoned(e)) => mem::forget(e.into_inner().take()),
@@ -643,9 +777,10 @@ impl AppState {
         let failed = |e: Error| message::open_failed(&e, has_backup(&copy));
 
         fs::create_dir_all(folder).map_err(|e| failed(e.into()))?;
-        // 새 DB를 두 연결이 동시에 만들면 실패할 수 있어 차례로 연다.
+        // 새 DB를 여러 연결이 동시에 만들면 실패할 수 있어 차례로 연다.
         let mut writer = lock(&self.writer);
         let writer = writer.insert(db::open(&path).map_err(failed)?);
+        *lock(&self.editor) = Some(db::open(&path).map_err(failed)?);
         *lock(&self.reader) = Some(db::open(&path).map_err(failed)?);
         lock(&self.inner).copy.clone_from(&copy);
         self.reload_folders().map_err(|e| match can_go_on(&e) {
@@ -658,6 +793,19 @@ impl AppState {
 }
 
 impl Inner {
+    /// 태그를 고칠 수 없는 이유. 백업을 비교하지 못했거나 사용자가 답하기 전에 고치면, 백업이
+    /// 덮이거나 백업으로 되살릴 수 없게 된다.
+    fn edit_blocked(&self) -> Option<&'static str> {
+        match self.backup {
+            Some(Ok(Outcome::Made | Outcome::AlreadyMade)) => None,
+            Some(Ok(Outcome::Kept { .. } | Outcome::KeptUnmarked { .. })) => {
+                Some(message::EDIT_UNDECIDED)
+            }
+            Some(Err(_)) => Some(message::EDIT_NO_BACKUP),
+            None => Some(message::EDIT_CHECKING),
+        }
+    }
+
     /// 사용자가 백업을 어떻게 할지 고를 때까지 백업이 멈춰 있는지.
     fn waits_for_choice(&self) -> bool {
         matches!(
@@ -728,6 +876,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// 되살릴 태그나 메모가 든 온전한 백업이 있는지. 손상된 DB를 옮겨도 되는 근거다.
 fn has_backup(copy: &Path) -> bool {
     backup::restorable(copy).is_ok_and(|count| count > 0)
+}
+
+/// DB에 든 글자가 깨져 읽지 못했는지.
+fn is_broken_text(error: &Error) -> bool {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = cause {
+        if error.is::<Utf8Error>() {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
 }
 
 /// DB를 다루다 난 오류 가운데 DB의 손상이 아니라서 계속 써도 되는 것.
@@ -971,7 +1131,7 @@ mod tests {
         assert!(data.copy().exists());
         // 태그도 메모도 없는 백업은 되살릴 것이 없다.
         assert!(!has_backup(&data.copy()));
-        for conn in [&state.writer, &state.reader] {
+        for conn in [&state.writer, &state.editor, &state.reader] {
             let conn = lock(conn);
             let version: i64 = conn
                 .as_ref()
@@ -980,7 +1140,7 @@ mod tests {
                 .unwrap();
             assert_eq!(version, db::SCHEMA_VERSION);
         }
-        // 두 연결은 같은 DB를 본다.
+        // 모든 연결은 같은 DB를 본다.
         lock(&state.writer)
             .as_ref()
             .unwrap()
@@ -1841,6 +2001,9 @@ mod tests {
         for read in [
             (|state: &AppState| state.search("a", PAGE).map(drop)) as fn(&AppState) -> _,
             |state| state.file_path(1, 0).map(drop),
+            |state| state.file_details(1, 0).map(drop),
+            |state| state.add_tag(1, 0, "계약").map(drop),
+            |state| state.remove_tag(1, 0, "계약").map(drop),
         ] {
             let data = Data::new();
             let (state, before) = damaged_while_running(&data);
@@ -1851,6 +2014,7 @@ mod tests {
             assert_eq!(read(&state), Err(message::NOT_READY.into()));
             assert_eq!(state.start_scan(), Err(message::NOT_READY));
             assert!(lock(&state.reader).is_none() && lock(&state.writer).is_none());
+            assert!(lock(&state.editor).is_none());
             drop(state);
             // 연결을 닫지 않아 손상된 DB에 -wal이 합쳐지지 않는다.
             assert_eq!(files_of(&data), before);
@@ -2534,7 +2698,7 @@ mod tests {
         assert_eq!(AppState::new().restore_backup(""), Err(message::NOT_READY));
     }
 
-    /// 바꾸는 동안 검색과 열기는 옛 목록과 새 목록을 섞어 보지 않게 기다린다.
+    /// 바꾸는 동안 검색과 열기, 태그 고치기는 옛 목록과 새 목록을 섞어 보지 않게 기다린다.
     #[test]
     fn readers_wait_while_the_backup_is_settled() {
         let lost = Lost::new();
@@ -2550,10 +2714,10 @@ mod tests {
                 assert_eq!(status.progress, progress);
                 assert!(status.progress.contains("취소할 수 없습니다"));
                 assert_eq!(state.start_scan(), Err(message::WORKING));
-                waited = Some(matches!(
-                    state.reader.try_lock(),
-                    Err(TryLockError::WouldBlock)
-                ));
+                waited = Some([&state.reader, &state.editor].iter().all(|conn| {
+                    let locked = conn.try_lock();
+                    matches!(locked, Err(TryLockError::WouldBlock))
+                }));
                 Ok(())
             };
             state.settle(job, &stamp, change).unwrap();
@@ -2747,6 +2911,266 @@ mod tests {
         }
     }
 
+    /// 켠 뒤에 검색하거나 파일 정보를 읽다가 깨진 글자를 만나도 같은 순서를 안내한다.
+    #[test]
+    fn unreadable_text_found_while_running_leads_to_the_copy() {
+        for column in ["path_key", "name", "memo"] {
+            for has_memo in [true, false] {
+                let data = Data::new();
+                let state = data.start();
+                add(&state, &data.files("문서", &["a.txt"])).unwrap();
+                if has_memo {
+                    back_up_with_memo(&data, &state);
+                }
+                let sql = format!("UPDATE files SET {column} = CAST(x'2fff41' AS TEXT)");
+                data.open().execute_batch(&sql).unwrap();
+                let found = state.search("없는 말", PAGE).and(state.search("", PAGE));
+                assert_eq!(found, Err(message::NOT_READY.into()), "{column}");
+                let expected = message::open_failed(&Error::DamagedDatabase, has_memo);
+                assert_eq!(problem(&state), expected, "{column}");
+            }
+        }
+    }
+
+    fn tags(state: &AppState, id: i64, epoch: u64) -> Vec<String> {
+        state.file_details(id, epoch).unwrap().tags
+    }
+
+    #[test]
+    fn tags_survive_restart() {
+        let data = Data::new();
+        let state = data.start();
+        let folder = data.files("문서", &["a.txt", "b.txt"]);
+        add(&state, &folder).unwrap();
+        // 번호는 훑은 순서대로 붙어 어느 파일의 것인지 정해져 있지 않다.
+        let id = |name| state.search(name, PAGE).unwrap().files[0].id;
+        let (a, b) = (id("a.txt"), id("b.txt"));
+        set_memo(&data.open(), a, "", "첫 줄\r\n둘째 줄").unwrap();
+        assert_eq!(state.add_tag(a, 0, " 계약 "), Ok(message::SAVED));
+        assert_eq!(state.add_tag(a, 0, "ABC"), Ok(message::SAVED));
+        assert_eq!(state.add_tag(a, 0, "abc"), Ok(message::TAG_ALREADY));
+        assert_eq!(state.add_tag(a, 0, "지울 것"), Ok(message::SAVED));
+        assert_eq!(state.remove_tag(a, 0, "지울 것"), Ok(message::SAVED));
+        let check = |state: &AppState| {
+            let details = state.file_details(a, 0).unwrap();
+            assert_eq!(details.tags, ["ABC", "계약"]);
+            assert_eq!(details.memo, "첫 줄\r\n둘째 줄");
+            assert_eq!(details.file, state.search("a.txt", PAGE).unwrap().files[0]);
+            assert_eq!(tags(state, b, 0), [""; 0]);
+        };
+        check(&state);
+        drop(state);
+        check(&data.start());
+        // 정리하는 폴더에는 아무것도 만들지 않는다.
+        let left: Vec<_> = files_in(&folder).into_iter().map(|file| file.0).collect();
+        assert_eq!(left, ["a.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn unusable_tags_are_refused() {
+        let data = Data::new();
+        let state = data.start();
+        add(&state, &data.files("문서", &["a.txt"])).unwrap();
+        // 이 이모지는 UTF-16으로 두 자다. 앞뒤의 공백은 저장하지 않으므로 세지 않는다.
+        for (name, fits) in [
+            ("가".repeat(MAX_TAG), true),
+            (format!(" {} ", "나".repeat(MAX_TAG)), true),
+            ("가".repeat(MAX_TAG + 1), false),
+            ("😀".repeat(MAX_TAG / 2) + "a", false),
+        ] {
+            let expected = match fits {
+                true => Ok(message::SAVED),
+                false => Err(message::TAG_TOO_LONG.into()),
+            };
+            assert_eq!(state.add_tag(1, 0, &name), expected, "{name}");
+        }
+        assert!(message::TAG_TOO_LONG.contains("100자"));
+        for name in ["", " ", "a\nb"] {
+            let expected = message::edit_failed(&Error::InvalidTagName).text;
+            assert_eq!(state.add_tag(1, 0, name), Err(expected));
+        }
+        assert_eq!(tags(&state, 1, 0).len(), 2);
+        let changed = Err(message::LIST_CHANGED.to_string());
+        assert_eq!(state.add_tag(99, 0, "a").map(drop), changed);
+        assert_eq!(state.file_details(99, 0).map(drop), changed);
+    }
+
+    /// 백업을 비교하지 못했거나 사용자가 답하기 전에는 화면이 막지 못해도 고치지 않는다.
+    #[test]
+    fn edits_are_refused_until_the_backup_is_known() {
+        let kept = Outcome::Kept { lost: 3, total: 4 };
+        let unmarked = Outcome::KeptUnmarked { lost: 3, total: 4 };
+        let failed = message::backup_failed(&Error::DamagedBackup);
+        for (backup, reason) in [
+            (None, message::EDIT_CHECKING),
+            (Some(Ok(kept)), message::EDIT_UNDECIDED),
+            (Some(Ok(unmarked)), message::EDIT_UNDECIDED),
+            (Some(Err(failed)), message::EDIT_NO_BACKUP),
+        ] {
+            let data = Data::with_backup();
+            let state = data.start();
+            assert_eq!(state.status().edit_blocked, None);
+            state.add_tag(1, 0, "계약").unwrap();
+            let can_retry = matches!(backup, Some(Err(_)));
+            lock(&state.inner).backup = backup;
+            let (before, copy) = (rows(&state), bytes(&data.copy()));
+
+            let status = state.status();
+            assert_eq!(status.edit_blocked, Some(reason));
+            assert_eq!(status.can_retry, can_retry);
+            assert_eq!(state.add_tag(1, 0, "중요"), Err(reason.into()));
+            assert_eq!(state.remove_tag(1, 0, "계약"), Err(reason.into()));
+            assert_eq!(rows(&state), before);
+            assert!(bytes(&data.copy()) == copy);
+            // 볼 수는 있다.
+            assert_eq!(tags(&state, 1, 0), ["계약"]);
+        }
+        let not_ready = Err(message::NOT_READY.to_string());
+        assert_eq!(AppState::new().add_tag(1, 0, "a").map(drop), not_ready);
+    }
+
+    #[test]
+    fn retry_backup_opens_editing() {
+        let data = Data::with_backup();
+        Data::damage_after_first_page(&data.copy());
+        let state = data.start();
+        assert!(state.status().can_retry);
+        assert_eq!(state.retry_backup(), Ok(()));
+        assert_eq!(told(&state), Some(message::still_no_backup()));
+        assert!(state.add_tag(1, 0, "계약").is_err());
+
+        // 안내한 대로 손상된 사본을 옮기면 앱을 다시 켜지 않아도 풀린다.
+        fs::create_dir_all(data.0.path().join("옮긴 곳")).unwrap();
+        move_file(&data.copy(), &data.0.path().join("옮긴 곳/meta-backup.db"));
+        assert_eq!(state.retry_backup(), Ok(()));
+        assert_eq!((told(&state), notice(&state)), (None, None));
+        assert!(!state.status().can_retry);
+        assert_eq!(backup::restorable(&data.copy()).unwrap(), 4);
+        assert_eq!(state.add_tag(1, 0, "계약"), Ok(message::SAVED));
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn move_file(from: &Path, to: &Path) {
+        std::fs::rename(from, to).unwrap();
+    }
+
+    /// 되살리면 같은 번호가 다른 파일에 붙는다. 전에 받은 번호로는 읽지도 고치지도 않는다.
+    #[test]
+    fn old_epoch_is_refused_after_restore() {
+        let lost = Lost::new();
+        let state = lost.start();
+        let old = state.status().epoch;
+        restore(&state).unwrap();
+        let before = rows(&state);
+        let changed = Err(message::LIST_CHANGED.to_string());
+        assert_eq!(state.add_tag(1, old, "새 태그").map(drop), changed);
+        assert_eq!(state.remove_tag(1, old, "계약").map(drop), changed);
+        assert_eq!(state.file_details(1, old).map(drop), changed);
+        assert_eq!(rows(&state), before);
+        let new = state.status().epoch;
+        assert_eq!(state.add_tag(1, new, "새 태그"), Ok(message::SAVED));
+        assert_eq!(tags(&state, 1, new), ["계약", "새 태그", "중요"]);
+    }
+
+    /// 연결을 기다리는 사이에 되살렸거나 막혔으면 고치지 않는다.
+    #[test]
+    fn waiting_edit_is_checked_again() {
+        for (change, refused) in [
+            (
+                (|inner| inner.epoch += 1) as fn(&mut Inner),
+                message::LIST_CHANGED,
+            ),
+            (
+                |inner| inner.phase = Phase::Blocked(message::crashed()),
+                message::NOT_READY,
+            ),
+        ] {
+            let data = Data::with_backup();
+            let state = data.start();
+            thread::scope(|scope| {
+                let editor = lock(&state.editor);
+                let edit = scope.spawn(|| state.add_tag(1, 0, "계약"));
+                // 늦게 시작해도 결과는 같다. 기다리는 도중에 바뀌는 경우를 보려고 잠시 둔다.
+                thread::sleep(Duration::from_millis(100));
+                change(&mut lock(&state.inner));
+                drop(editor);
+                assert_eq!(edit.join().unwrap(), Err(refused.into()));
+            });
+            assert_eq!(rows(&state)[0].1, 0);
+        }
+    }
+
+    #[test]
+    fn edit_works_in_the_middle_of_a_scan() {
+        let data = Data::new();
+        let state = Arc::new(data.start());
+        add(&state, &data.files("문서", &["a.txt"])).unwrap();
+        data.files("문서", &["b.txt"]);
+        in_the_middle_of_a_scan(&state, || {
+            // 날이 바뀌어 백업할 때여도 훑기를 기다리지 않고, 다음에 고칠 때로 미룬다.
+            lock(&state.inner).backup_day = None;
+            let added = in_time(&state, |s| s.add_tag(1, 0, "계약"));
+            assert_eq!(added, Ok(message::SAVED));
+            assert_eq!(in_time(&state, |s| tags(s, 1, 0)), ["계약"]);
+            assert_eq!(lock(&state.inner).backup_day, None);
+        });
+        assert_eq!(told(&state), Some(message::scan_done(false)));
+        assert_eq!(names(&state), ["a.txt", "b.txt"]);
+        assert_eq!(tags(&state, 1, 0), ["계약"]);
+    }
+
+    /// 잠김과 디스크 오류는 알리기만 한다. 앱을 계속 쓸 수 있어 다시 저장할 수 있다.
+    #[test]
+    fn failed_save_is_told_and_changes_nothing() {
+        let data = Data::new();
+        let state = data.start();
+        add(&state, &data.files("문서", &["a.txt"])).unwrap();
+        lock(&state.editor)
+            .as_ref()
+            .unwrap()
+            .busy_timeout(Duration::ZERO)
+            .unwrap();
+        let other = data.open();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let busy = state.add_tag(1, 0, "계약").unwrap_err();
+        assert!(busy.contains("저장하지 못했습니다"), "{busy}");
+        other.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(tags(&state, 1, 0), [""; 0]);
+
+        let disk_error = || Error::Sqlite(io::Error::other("").into());
+        let failed = state.edit(0, |_| Err::<(), _>(disk_error()));
+        assert_eq!(failed, Err(message::edit_failed(&disk_error()).text));
+        assert_eq!(state.status().phase, "ready");
+        assert_eq!(state.add_tag(1, 0, "계약"), Ok(message::SAVED));
+    }
+
+    /// 며칠 켜 두어도 그날 처음 고친 뒤에 백업한다.
+    #[test]
+    fn first_save_of_a_new_day_is_backed_up() {
+        let data = Data::new();
+        let state = data.start();
+        add(&state, &data.files("문서", &["a.txt"])).unwrap();
+        let restorable = || backup::restorable(&data.copy()).unwrap();
+        state.add_tag(1, 0, "계약").unwrap();
+        // 오늘 백업한 뒤에 고친 것은 다음 백업에 들어간다.
+        assert_eq!(restorable(), 0);
+
+        let copy = Connection::open(data.copy()).unwrap();
+        copy.execute("UPDATE backup SET day = '2000-01-01'", [])
+            .unwrap();
+        copy.close().unwrap();
+        lock(&state.inner).backup_day = Some("2000-01-01".into());
+        // 저장하지 못했으면 백업하지 않는다.
+        assert!(state.add_tag(1, 0, "").is_err());
+        assert_eq!(restorable(), 0);
+        assert_eq!(state.add_tag(1, 0, "중요"), Ok(message::SAVED));
+        assert_eq!(restorable(), 2);
+        assert_ne!(lock(&state.inner).backup_day.as_deref(), Some("2000-01-01"));
+        assert_eq!(notice(&state), None);
+        state.add_tag(1, 0, "셋째").unwrap();
+        assert_eq!(restorable(), 2);
+    }
+
     /// 바꾸다 난 오류가 지금 DB의 손상 때문이면 알리기만 하고 계속 쓰게 두지 않는다.
     #[test]
     fn db_damaged_during_the_change_blocks() {
@@ -2807,6 +3231,8 @@ mod tests {
                 "listVersion": 0,
                 "epoch": 0,
                 "canChoose": false,
+                "canRetry": false,
+                "editBlocked": message::EDIT_CHECKING,
                 "removeDetail": message::REMOVE_DETAIL,
                 "report": { "version": 0, "unseen": null, "unsure": null },
                 "notice": null,
@@ -2860,6 +3286,12 @@ mod tests {
                 "more": null,
                 "capped": null,
             })
+        );
+        state.add_tag(1, 0, "<b>").unwrap();
+        let details = serde_json::to_value(state.file_details(1, 0).unwrap()).unwrap();
+        assert_eq!(
+            details,
+            serde_json::json!({ "file": found["files"][0], "tags": ["<b>"], "memo": "" })
         );
     }
 }
