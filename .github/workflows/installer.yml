@@ -1,16 +1,8 @@
 name: installer
 
 # Windows 설치 파일을 만들고, 러너에 설치하고 제거해 태그와 메모가 남는지 확인한다.
-on:
-  pull_request:
-    paths:
-      - crates/**
-      - Cargo.toml
-      - Cargo.lock
-      - rust-toolchain.toml
-      - .moai/tools/check-installer.ps1
-      - .github/workflows/installer.yml
-  workflow_dispatch:
+# 사용자가 새 설치 파일을 만들라고 할 때만 직접 실행한다.
+on: workflow_dispatch
 
 permissions:
   contents: read
