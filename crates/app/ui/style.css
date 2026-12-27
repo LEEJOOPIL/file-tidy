@@ -690,7 +690,41 @@ tbody tr:hover {
   color: var(--quiet);
 }
 
+/* 놓으면 들어갈 곳. 고른 줄과 헷갈리지 않게 테두리도 점선으로 바꾼다. */
+.drop-here,
+#items tr.drop-here,
+[aria-selected] > .row.drop-here {
+  outline: 3px dashed var(--focus);
+  outline-offset: -3px;
+  background: var(--chosen);
+}
+
+/* 끄는 동안 자리를 가리지 않고, 놓을 곳을 찾을 때도 없는 것으로 친다. */
+#drop-hint {
+  position: fixed;
+  bottom: 40px;
+  left: 50%;
+  max-width: calc(100% - 24px);
+  margin: 0;
+  padding: 6px 16px;
+  border: 2px solid var(--focus);
+  border-radius: 6px;
+  background: var(--back);
+  pointer-events: none;
+  transform: translateX(-50%);
+}
+
+#drop-hint bdi {
+  font-weight: bold;
+}
+
+#drop-hint.refused {
+  border-color: var(--notice-line);
+  background: var(--notice-back);
+}
+
 #failed:not(:empty),
+#drop-failed:not(:empty),
 #tree-failed:not(:empty),
 #listing-failed:not(:empty),
 #search-failed:not(:empty),

@@ -8,6 +8,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod drops;
 mod message;
 #[allow(unsafe_code)]
 mod native;
@@ -16,8 +17,12 @@ mod state;
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+use drops::Spot;
 use state::AppState;
-use tauri::{Manager, Url, WebviewUrl, WebviewWindowBuilder, Window, WindowEvent};
+use tauri::{
+    DragDropEvent, Manager, PhysicalPosition, Url, WebviewUrl, WebviewWindowBuilder, Window,
+    WindowEvent,
+};
 
 fn main() -> tauri::Result<()> {
     let context = tauri::generate_context!();
@@ -48,6 +53,9 @@ fn main() -> tauri::Result<()> {
             commands::rename_tidy_folder,
             commands::tidy_folder_size,
             commands::delete_tidy_folder,
+            commands::watch_drops,
+            commands::forget_drop,
+            commands::link_dropped,
             commands::unlink_file,
             commands::create_note,
             commands::read_note,
@@ -95,8 +103,36 @@ fn main() -> tauri::Result<()> {
                 api.prevent_close();
                 ask_to_close(window.clone());
             }
+            if let WindowEvent::DragDrop(event) = event {
+                on_drag(window, event);
+            }
         })
         .run(context)
+}
+
+/// 파일을 창 위로 끌거나 놓았다. 경로는 프로그램에만 두고 화면에는 자리만 알린다.
+fn on_drag(window: &Window, event: &DragDropEvent) {
+    let drops = &window.state::<AppState>().drops;
+    let spot = |at: &PhysicalPosition<f64>| {
+        let size = window.inner_size().ok()?;
+        let scale = window.scale_factor().ok()?;
+        // macOS는 이름과 달리 물리 픽셀이 아니라 배율을 곱하지 않은 값을 준다.
+        let in_points = cfg!(target_os = "macos");
+        Spot::new((at.x, at.y), (size.width, size.height), scale, in_points)
+    };
+    match event {
+        DragDropEvent::Enter { position, .. } | DragDropEvent::Over { position } => {
+            if let Some(at) = spot(position) {
+                drops.over(at);
+            }
+        }
+        DragDropEvent::Drop { paths, position } => match spot(position) {
+            Some(at) => drops.drop(at, paths.clone()),
+            None => drops.leave(),
+        },
+        // 나갔거나 아직 모르는 이벤트면 강조를 지운다.
+        _ => drops.leave(),
+    }
 }
 
 /// 저장하지 않은 글을 버리고 창을 닫을지 묻는다. 화면이 멈춰도 닫을 수 있게 화면이 아니라

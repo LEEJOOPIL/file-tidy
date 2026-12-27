@@ -169,8 +169,11 @@
       <p id="changed" role="status"></p>
       <p id="done" role="status"></p>
       <p id="failed" role="alert"></p>
+      <p id="drop-failed" role="alert"></p>
       <p id="disconnected" role="alert" hidden>프로그램에서 답이 없습니다. 앱을 닫고 다시 켜 주세요.</p>
     </div>
+    <!-- 파일을 끄는 동안 어느 폴더에 들어가는지 알린다. 놓은 결과는 아래쪽 알림 줄에 나온다. -->
+    <p id="drop-hint" hidden></p>
     <!-- 새 폴더, 새 노트, 이름 바꾸기가 함께 쓴다. -->
     <dialog id="name-dialog" aria-labelledby="name-heading">
       <h2 id="name-heading"></h2>

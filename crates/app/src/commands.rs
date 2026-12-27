@@ -1,15 +1,19 @@
 //! 화면이 부르는 명령. 화면에서 받는 값은 폴더, 파일, 노트의 번호와 그 번호를 준 때, 검색어,
 //! 보일 수, 태그와 정리용 폴더의 이름, 메모, 노트의 제목과 본문, 저장하지 않은 글이 있는지,
-//! 확인 여부, 확인한 내용의 지문뿐이고 경로는 받지 않는다. `async`여야 화면 스레드가 아닌
+//! 확인 여부, 확인한 내용의 지문, 놓은 파일을 가리키는 번호, 프로그램이 알릴 채널뿐이고 경로는
+//! 받지 않는다. `async`여야 화면 스레드가 아닌
 //! 곳에서 실행된다.
 //!
 //! `add_folder`와 `remove_folder`는 등록한 원본 폴더의 것이고, 앱 안의 정리용 폴더는 이름에
 //! `tidy`가 있다.
 
 use file_tidy_core::platform::online_only;
-use tauri::{AppHandle, Manager, State, WebviewWindow, async_runtime::spawn_blocking};
+use tauri::{
+    AppHandle, Manager, State, WebviewWindow, async_runtime::spawn_blocking, ipc::Channel,
+};
 
 use crate::{
+    drops::Dragged,
     message::{self, Choice},
     native, open,
     state::{
@@ -36,6 +40,29 @@ pub fn cancel_scan(state: State<'_, AppState>) {
 #[tauri::command(async)]
 pub fn set_unsaved(state: State<'_, AppState>, unsaved: bool) {
     state.set_unsaved(unsaved);
+}
+
+/// 파일을 창 위로 끌거나 놓을 때 알릴 곳을 정한다. 경로는 알리지 않는다.
+#[tauri::command(async)]
+pub fn watch_drops(state: State<'_, AppState>, channel: Channel<Dragged>) {
+    state.drops.watch(channel);
+}
+
+/// 놓은 파일을 받지 않기로 했다.
+#[tauri::command(async)]
+pub fn forget_drop(state: State<'_, AppState>, ticket: u64) {
+    state.drops.take(ticket);
+}
+
+/// 놓은 파일을 폴더에 넣고 결과를 알리는 문장을 돌려준다.
+#[tauri::command]
+pub async fn link_dropped(
+    app: AppHandle,
+    ticket: u64,
+    folder: i64,
+    epoch: u64,
+) -> Result<String, String> {
+    wait_for(app, move |state| state.link_dropped(ticket, folder, epoch)).await
 }
 
 #[tauri::command]

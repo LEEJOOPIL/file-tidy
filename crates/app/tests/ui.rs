@@ -61,7 +61,19 @@ fn no_remote_address() {
 
 /// 화면에서 값을 받는 명령과, 화면이 넘기는 모양, 명령이 받는 값. 경로는 어디에도 없다.
 /// 파일을 여는 명령은 확인 여부도 그대로 적어, 묻지 않고 확인했다고 하는 것이 드러나게 한다.
-const WITH_VALUES: [(&str, &[&str], &[&str]); 21] = [
+const WITH_VALUES: [(&str, &[&str], &[&str]); 24] = [
+    // 채널로는 끌고 있는 자리와 한 번만 쓰는 번호만 받는다.
+    (
+        "watch_drops",
+        &["{ channel }"],
+        &["channel: Channel<Dragged>"],
+    ),
+    ("forget_drop", &["{ ticket }"], &["ticket: u64"]),
+    (
+        "link_dropped",
+        &["{ ticket, folder, epoch }"],
+        &["ticket: u64", "folder: i64", "epoch: u64"],
+    ),
     (
         "tidy_contents",
         &["{ id, epoch }"],
@@ -205,6 +217,44 @@ fn called_commands_are_registered() {
     assert!(!APP_JS.contains("__TAURI_INTERNALS__"));
 }
 
+/// Tauri가 보내는 끌어다 놓기 이벤트와 브라우저의 것에는 경로나 파일이 들어 있다. 화면은 둘 다
+/// 듣지 않고, 프로그램이 경로 없이 알려 주는 채널 하나만 쓴다.
+#[test]
+fn page_never_gets_the_dropped_paths() {
+    // 이벤트와 창을 다루는 Tauri의 다른 기능에는 손대지 않는다.
+    assert_eq!(APP_JS.matches("__TAURI__").count(), 1);
+    assert!(APP_JS.contains("const { invoke, Channel } = window.__TAURI__?.core ?? {};"));
+    assert_eq!(APP_JS.matches("new Channel(").count(), 1);
+    for word in ["listen(", "tauri:", "drag-", "dataTransfer", "dragover"] {
+        assert!(!APP_JS.contains(word), "{word}");
+    }
+    // 프로그램도 정해 둔 채널로만 알리고, 경로를 기록으로 남기지 않는다.
+    for source in [
+        MAIN,
+        COMMANDS,
+        include_str!("../src/drops.rs"),
+        include_str!("../src/state.rs"),
+    ] {
+        for word in ["Emitter", "println!", "dbg!", "log::", "tracing"] {
+            assert!(!source.contains(word), "{word}");
+        }
+    }
+    // 창에 놓은 파일로 화면이 옮겨 가지 못하게 하는 것도 그대로다.
+    assert!(MAIN.contains(".on_navigation(is_app_url)"));
+}
+
+/// 놓을 수 없는 곳이면 넣지 않고, 놓은 번호는 어느 쪽이든 한 번에 하나의 명령에만 쓴다.
+#[test]
+fn refused_drop_is_forgotten() {
+    let (_, body) = APP_JS.split_once("async function putFiles(").unwrap();
+    let (body, _) = body.split_once("\n}").unwrap();
+    let (refused, taken) = body.split_once("return;").unwrap();
+    assert!(refused.contains("if (reason) {"), "{refused}");
+    assert!(refused.contains(r#"invoke("forget_drop""#), "{refused}");
+    assert!(taken.contains(r#"invoke("link_dropped""#), "{taken}");
+    assert_eq!(APP_JS.matches("putFiles(").count(), 2);
+}
+
 /// 온라인 전용 파일은 먼저 물어야 한다. 확인했다고 하는 곳은 확인 창의 [열기]뿐이다.
 #[test]
 fn only_the_dialog_confirms_opening() {
@@ -292,6 +342,59 @@ fn unsaved_text_is_checked_right_before_closing() {
         let start = format!(r#"onPress(byId("{name}"), "#);
         assert!(body(&start).contains("discard();"), "{name}");
     }
+}
+
+/// 글을 쓰는 칸의 내용은 정해 둔 함수만 바꾼다. 다른 곳에서 바꾸면 쓰던 글이 말없이 사라진다.
+#[test]
+fn written_text_is_replaced_only_by_the_agreed_functions() {
+    let agreed: Vec<&str> = [
+        "function discard() {",
+        "function showFile(",
+        "function showNote(",
+        "function showItem(",
+        "async function saveWrittenNote() {",
+        "async function addNewTag() {",
+    ]
+    .iter()
+    .map(|start| {
+        assert_eq!(APP_JS.matches(start).count(), 1, "{start}");
+        let (_, after) = APP_JS.split_once(start).unwrap();
+        after.split_once("\n}").unwrap().0
+    })
+    .collect();
+    for name in ["tagBox", "memoBox", "noteTitle", "noteBody"] {
+        let change = format!("{name}.value = ");
+        let inside: usize = agreed.iter().map(|b| b.matches(&change).count()).sum();
+        assert!(inside > 0, "{name}");
+        assert_eq!(APP_JS.matches(&change).count(), inside, "{name}");
+        // 이름을 하나만 써야 위에서 센 것이 전부다.
+        let id = match name {
+            "tagBox" => "tag-name",
+            "memoBox" => "memo",
+            "noteTitle" => "note-title",
+            _ => "note-body",
+        };
+        assert_eq!(APP_JS.matches(&format!("byId(\"{id}\")")).count(), 1);
+    }
+}
+
+/// 지우기로 한 노트에는 답을 기다리는 동안 쓰지 못한다. 끝나면 지우지 못했어도 다시 쓴다.
+#[test]
+fn note_being_deleted_is_read_only() {
+    assert_eq!(APP_JS.matches("readOnly").count(), 1);
+    assert!(
+        APP_JS.contains(
+            r#"box.readOnly = stranded !== "" || (erasing !== null && isOpened(erasing));"#
+        )
+    );
+    let start = r#"onPress(byId("delete-note-confirm"), () => {"#;
+    let (_, after) = APP_JS.split_once(start).unwrap();
+    let (action, _) = after.split_once("\n});").unwrap();
+    let (before, after) = action.split_once(r#"invoke("delete_note""#).unwrap();
+    assert!(before.contains("erasing = item;"), "{action}");
+    let (_, ended) = after.split_once("erased.then(() => {").unwrap();
+    let (_, ended) = ended.split_once("erasing = null;").unwrap();
+    assert!(ended.contains("allowEdit();"), "{action}");
 }
 
 /// 검색어도 고른 태그도 없으면 폴더 목록을 보이고 찾지 않는다.
