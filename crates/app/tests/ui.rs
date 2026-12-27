@@ -505,8 +505,10 @@ fn delete_dialogs_never_show_old_counts() {
         let (before, after) = action.split_once(count).unwrap();
         assert!(before.contains("const counted = changes;"), "{action}");
         let (checked, _) = after.split_once(".showModal();").unwrap();
-        let old = "if (saving || counted !== changes) {\n    return;";
-        assert!(checked.contains(old), "{action}");
+        // Windows에서 받은 파일은 줄바꿈이 CRLF라 두 줄을 한 번에 찾지 않는다.
+        let old = "if (saving || counted !== changes) {";
+        let (_, refused) = checked.split_once(old).unwrap();
+        assert!(refused.trim_start().starts_with("return;"), "{action}");
     }
 }
 
@@ -519,12 +521,19 @@ fn choosing_a_row_clears_selected_text() {
     assert!(body_of("function clearSelected() {").contains(clear));
     let pressed = r#"list.addEventListener("mousedown", clearSelected);"#;
     let (before, _) = APP_JS.split_once(pressed).unwrap();
-    assert!(before.ends_with("for (const list of [tree, itemRows]) {\n  "));
-    for list in ["tree", "itemRows"] {
+    let lists = "for (const list of [tree, itemRows]) {";
+    assert!(before.trim_end().ends_with(lists));
+    // 화살표로 옮길 때와 스페이스로 고를 때 저마다 푼다.
+    for (list, branch, chosen) in [
+        ("tree", "if (next) {", "next.focus();"),
+        ("itemRows", "if (next && next !== row) {", "next.focus();"),
+        ("itemRows", r#"event.key === " ") {"#, "choose("),
+    ] {
         let start = format!(r#"{list}.addEventListener("keydown", (event) => {{"#);
         let (_, after) = APP_JS.split_once(&start).unwrap();
         let (action, _) = after.split_once("\n});").unwrap();
-        let (before, _) = action.split_once("next.focus();").unwrap();
+        let (_, taken) = action.split_once(branch).unwrap();
+        let (before, _) = taken.split_once(chosen).unwrap();
         assert!(before.contains("clearSelected();"), "{action}");
     }
 }
