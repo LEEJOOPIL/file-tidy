@@ -78,6 +78,14 @@ impl Error {
     }
 }
 
+impl Error {
+    /// 백신이나 암호화 프로그램처럼 다른 프로그램이 파일을 잡고 있어서 났을 수 있는지.
+    /// Windows의 접근 거부(5), 공유 위반(32), 잠금 위반(33)이다. 권한이 없을 때도 5가 난다.
+    pub fn may_be_in_use(&self) -> bool {
+        matches!(self, Error::Io(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)))
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

@@ -233,6 +233,56 @@ fn db_is_not_upgraded_without_a_copy() {
     assert_eq!(memo_in_v1_copy(&upgrade_copy(&path, 1)), "나중에 쓴 메모");
 }
 
+/// 백신처럼 삭제를 막고 여는 프로그램이 임시 파일을 잡은 것처럼 한다.
+#[cfg(windows)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+fn hold_temporary(path: &Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let temporary = path.with_file_name("메타 100%25#-v1.tmp");
+    put(&temporary, b"left");
+    // 읽기(1)와 쓰기(2)만 함께 쓰게 하고 삭제(4)는 막는다.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).share_mode(1 | 2);
+    options.open(&temporary).unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn file_released_soon_does_not_stop_the_upgrade() {
+    let (_dir, path) = temp_db();
+    put_v1_db_with_wal(&path);
+    let held = hold_temporary(&path);
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            thread::sleep(std::time::Duration::from_millis(300));
+            drop(held);
+        });
+        db::open(&path).unwrap().close().unwrap();
+    });
+    assert_eq!(memo_in_v1_copy(&upgrade_copy(&path, 1)), "나중에 쓴 메모");
+}
+
+#[cfg(windows)]
+#[test]
+fn file_held_to_the_end_leaves_the_version_1_db() {
+    let (_dir, path) = temp_db();
+    put_v1_db_with_wal(&path);
+    let before = (bytes(&path), bytes(&wal_of(&path)));
+    let held = hold_temporary(&path);
+    let err = db::open(&path).expect_err("열리면 안 된다");
+    let Error::NoCopyBeforeUpgrade(cause) = &err else {
+        panic!("{err:?}");
+    };
+    assert!(cause.may_be_in_use(), "{err:?}");
+    assert_eq!((bytes(&path), bytes(&wal_of(&path))), before);
+    assert!(!upgrade_copy(&path, 1).exists());
+
+    drop(held);
+    db::open(&path).unwrap().close().unwrap();
+    assert_eq!(memo_in_v1_copy(&upgrade_copy(&path, 1)), "나중에 쓴 메모");
+}
+
 /// 손상된 내용을 온전한 사본이라고 남기지 않고, 손상된 DB의 구조도 바꾸지 않는다.
 #[test]
 fn broken_version_1_db_is_neither_copied_nor_upgraded() {

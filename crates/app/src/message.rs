@@ -163,8 +163,14 @@ pub fn open_failed(error: &Error, has_backup: bool) -> Message {
         Error::NoCopyBeforeUpgrade(cause) => (
             "새 버전으로 바꾸기 전에 사본을 남기지 못했습니다",
             format!(
-                "{} 정리한 내용은 그대로 있고, 아무것도 바꾸지 않았습니다. 디스크에 빈 공간이 있는지, 데이터 폴더에 파일을 만들 수 있는지 확인한 뒤 앱을 다시 켜 주세요. 데이터 폴더의 파일은 옮기거나 지우지 마세요.",
-                reason(cause)
+                "{} 정리한 내용은 그대로 있고, 아무것도 바꾸지 않았습니다. {} 데이터 폴더의 파일은 옮기거나 지우지 마세요.",
+                reason(cause),
+                match cause.may_be_in_use() {
+                    true =>
+                        "백신이나 암호화 프로그램 같은 다른 프로그램이 파일을 쓰고 있을 수 있으니, 앱을 닫고 잠시 뒤에 다시 켜 주세요. 계속 이 안내가 나오면 데이터 폴더에 파일을 만들 수 있는지 확인해 주세요.",
+                    false =>
+                        "디스크에 빈 공간이 있는지, 데이터 폴더에 파일을 만들 수 있는지 확인한 뒤 앱을 다시 켜 주세요.",
+                }
             ),
         ),
         Error::NewerVersion { .. } => (
@@ -1147,6 +1153,21 @@ mod tests {
             assert!(text.contains(part), "{part}: {text}");
         }
         assert!(m.open_folder);
+        assert!(!text.contains("다른 프로그램"), "{text}");
+
+        // 접근 거부, 공유 위반, 잠금 위반.
+        for code in [5, 32, 33] {
+            let held = Error::Io(io::Error::from_raw_os_error(code));
+            let m = open_failed(&Error::NoCopyBeforeUpgrade(Box::new(held)), true);
+            let text = all_text(&m);
+            for part in [
+                "다른 프로그램이 파일을 쓰고 있을 수 있으니",
+                "잠시 뒤에 다시 켜 주세요",
+                "바꾸지 않았습니다",
+            ] {
+                assert!(text.contains(part), "{part}: {text}");
+            }
+        }
     }
 
     /// 머리말이 깨진 DB도 다른 프로그램의 DB로 보인다.
