@@ -1,5 +1,6 @@
 //! 화면이 부르는 명령. 화면에서 받는 값은 폴더나 파일의 번호와 그 번호를 준 때, 검색어,
-//! 보일 수, 확인 여부뿐이고 경로는 받지 않는다. `async`여야 화면 스레드가 아닌 곳에서 실행된다.
+//! 보일 수, 확인 여부, 확인한 내용의 지문뿐이고 경로는 받지 않는다. `async`여야 화면
+//! 스레드가 아닌 곳에서 실행된다.
 
 use file_tidy_core::platform::online_only;
 use tauri::{AppHandle, Manager, State, WebviewWindow, async_runtime::spawn_blocking};
@@ -34,8 +35,8 @@ pub async fn add_folder(app: AppHandle, window: WebviewWindow) -> Result<(), Str
 }
 
 #[tauri::command]
-pub async fn remove_folder(app: AppHandle, id: i64) -> Result<(), String> {
-    wait_for(app, move |state| state.remove_folder(id)).await
+pub async fn remove_folder(app: AppHandle, id: i64, epoch: u64) -> Result<(), String> {
+    wait_for(app, move |state| state.remove_folder(id, epoch)).await
 }
 
 #[tauri::command]
@@ -54,14 +55,15 @@ pub async fn backup_choice(app: AppHandle) -> Result<Choice, String> {
     wait_for(app, AppState::choice).await
 }
 
+/// `seen`은 화면이 보여 준 `Choice`의 지문이다.
 #[tauri::command]
-pub async fn restore_backup(app: AppHandle) -> Result<(), String> {
-    wait_for(app, AppState::restore_backup).await
+pub async fn restore_backup(app: AppHandle, seen: String) -> Result<(), String> {
+    wait_for(app, move |state| state.restore_backup(&seen)).await
 }
 
 #[tauri::command]
-pub async fn replace_backup(app: AppHandle) -> Result<(), String> {
-    wait_for(app, AppState::replace_backup).await
+pub async fn replace_backup(app: AppHandle, seen: String) -> Result<(), String> {
+    wait_for(app, move |state| state.replace_backup(&seen)).await
 }
 
 /// 온라인 전용이라 먼저 물어야 하면 열지 않고 물을 말을 돌려준다.

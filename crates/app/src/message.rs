@@ -268,6 +268,8 @@ pub struct Choice {
     restore: Way,
     replace: Way,
     later: &'static str,
+    /// 이 내용이 나온 때의 지문. 고르면 함께 돌려받아, 그 뒤에 바뀌었는지 본다.
+    pub stamp: String,
 }
 
 /// 고를 수 있는 일 하나.
@@ -296,7 +298,7 @@ pub fn choice(found: &Comparison) -> Choice {
             _ => format!("지금 목록에는 태그와 메모가 {now}개 있습니다."),
         },
         match found.lost {
-            0 => "백업에 있는 태그와 메모는 모두 지금 목록에도 있습니다.".into(),
+            0 => "백업에 있는 것 중 지금 목록에서 없어진 것은 없습니다. 메모는 내용이 다를 수 있습니다.".into(),
             _ => format!(
                 "백업에 있는 것 중 {lost}개가 지금 목록에 없습니다. 직접 지웠거나, 목록이 새로 만들어지면서 없어졌을 수 있습니다."
             ),
@@ -307,6 +309,7 @@ pub fn choice(found: &Comparison) -> Choice {
         restore: restore_way(found),
         replace: replace_way(found),
         later: "아무것도 바꾸지 않습니다. 정할 때까지 백업은 멈춰 있습니다. 위쪽 알림의 [결정하기]로 언제든 다시 고를 수 있습니다.",
+        stamp: found.stamp.clone(),
     }
 }
 
@@ -321,7 +324,7 @@ fn restore_way(found: &Comparison) -> Way {
     if found.lost == 0 {
         return blocked(
             vec![
-                "되살릴 것이 없습니다. 백업에 있는 태그와 메모가 모두 지금 목록에 있습니다.".into(),
+                "없어진 태그나 메모가 없어서 되살리지 않습니다. 메모를 고쳤다면 백업에는 고치기 전의 메모가 있지만, 여기서는 그 메모만 골라 되살릴 수 없습니다.".into(),
             ],
             &[],
         );
@@ -398,6 +401,13 @@ pub fn nothing_to_choose() -> Told {
     )
 }
 
+/// 확인 창에 보인 것과 지금이 다를 때.
+pub fn choice_changed() -> Told {
+    Told::failed(
+        "그사이 목록이나 백업이 바뀌어 아무것도 하지 않았습니다. 위쪽 알림의 [결정하기]를 눌러 달라진 내용을 다시 확인해 주세요.",
+    )
+}
+
 pub fn restored() -> Told {
     Told::done("백업에서 되살렸습니다. [다시 훑기]를 눌러 목록을 새로 맞추세요.")
 }
@@ -408,7 +418,11 @@ pub fn restore_failed(error: &Error) -> Told {
             "지금 목록에 태그나 메모가 있어서 되살리지 않았습니다. 지금 목록과 백업은 그대로입니다."
                 .into()
         }
-        _ => format!("백업에서 되살리지 못했습니다. ({})", reason(error)),
+        // 되살린 다음의 마무리에서 실패했을 수도 있어, 되살리지 못했다고 하지 않는다.
+        _ => format!(
+            "백업에서 되살리는 작업을 끝까지 마치지 못했습니다. ({})",
+            reason(error)
+        ),
     })
 }
 
@@ -416,9 +430,10 @@ pub fn replaced() -> Told {
     Told::done("지금 상태를 새 백업으로 저장했습니다.")
 }
 
+/// 복사한 다음의 마무리에서 실패했을 수도 있어, 저장하지 못했다고 하지 않는다.
 pub fn replace_failed(error: &Error) -> Told {
     Told::failed(format!(
-        "지금 상태를 백업으로 저장하지 못했습니다. 지금 목록은 그대로입니다. ({})",
+        "지금 상태를 백업으로 저장하는 작업을 끝까지 마치지 못했습니다. 지금 목록은 그대로입니다. ({})",
         reason(error)
     ))
 }
@@ -1154,6 +1169,7 @@ mod tests {
             saved,
             lost,
             now,
+            stamp: String::new(),
         })
     }
 
@@ -1181,10 +1197,28 @@ mod tests {
         assert_eq!(busy.steps, MOVE_DB_STEPS);
         assert!(busy.open_folder);
 
-        let same = compared(4, 0, 4).restore;
-        assert_eq!(same.confirm, None);
-        assert!(same.steps.is_empty() && !same.open_folder);
-        assert!(same.body.concat().contains("되살릴 것이 없습니다"));
+        let same = compared(4, 0, 4);
+        assert_eq!(same.restore.confirm, None);
+        assert!(same.restore.steps.is_empty() && !same.restore.open_folder);
+        // 메모의 내용만 다른 것은 잃은 것으로 세지 않으므로, 모두 있다고 하지 않는다.
+        let text = same.restore.body.concat();
+        assert!(text.contains("없어진 태그나 메모가 없어서"), "{text}");
+        assert!(text.contains("고치기 전의 메모가 있지만"), "{text}");
+        let about = same.about.concat();
+        assert!(about.contains("내용이 다를 수 있습니다"), "{about}");
+        for text in [&text, &about] {
+            assert!(!text.contains("모두 지금 목록에"), "{text}");
+        }
+    }
+
+    /// 복사는 됐는데 마무리만 실패했을 수도 있다.
+    #[test]
+    fn failed_change_does_not_say_nothing_was_done() {
+        let error = Error::DamagedBackup;
+        for text in [restore_failed(&error).text, replace_failed(&error).text] {
+            assert!(text.contains("끝까지 마치지 못했습니다"), "{text}");
+            assert!(text.contains(&reason(&error)), "{text}");
+        }
     }
 
     #[test]
@@ -1227,6 +1261,7 @@ mod tests {
             saved: 4,
             lost: 3,
             now: 1,
+            stamp: String::new(),
         });
         assert!(unknown.about[0].starts_with("백업에는"), "{unknown:?}");
     }

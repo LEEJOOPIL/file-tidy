@@ -1143,6 +1143,18 @@ fn only_an_intact_copy_is_restorable() {
         ),
     ];
     cases.extend(BROKEN.map(|sql| (sql, with(sql), None)));
+    // 되살리면 앱이 목록을 읽지 못한다. 음수가 된 표시는 `daily`가 읽지 못한다.
+    let unreadable = [
+        "UPDATE roots SET path = CAST(x'2fff41' AS TEXT)",
+        "UPDATE files SET path = CAST(x'2fff41' AS TEXT)",
+        "UPDATE files SET name = CAST(x'2fff41' AS TEXT)",
+        "UPDATE files SET name_key = CAST(x'2fff41' AS TEXT)",
+        "UPDATE files SET memo = CAST(x'2fff41' AS TEXT)",
+        "UPDATE tags SET name = CAST(x'2fff41' AS TEXT)",
+        "CREATE TABLE kept (lost INTEGER NOT NULL, total INTEGER NOT NULL) STRICT;
+         INSERT INTO kept VALUES (-2, 2)",
+    ];
+    cases.extend(unreadable.map(|sql| (sql, with(sql), None)));
     for (name, content, expected) in cases {
         let dir = tempfile::tempdir().unwrap();
         let copy = dir.path().join("사본 100%25#.db");
@@ -1189,6 +1201,152 @@ fn half_written_copy_is_not_restorable_and_is_left_alone() {
     assert!(!before[1].1.is_empty());
     assert!(restorable(&copy).is_err());
     assert!(folder_content(&dir) == before);
+}
+
+/// 답을 기다리는 사본. 원래 있던 태그와 메모의 수와 함께 돌려준다.
+fn kept_with_many_files() -> (Fixture, usize) {
+    let f = Fixture::with_old_copy();
+    add_many_files(&f);
+    assert_eq!(f.daily(), Outcome::Made);
+    f.conn
+        .execute_batch("DELETE FROM file_tags; UPDATE files SET memo = '', size = 2;")
+        .unwrap();
+    assert_eq!(f.daily(), Outcome::Kept { lost: 2, total: 2 });
+    (f, 2)
+}
+
+/// 바꾸기 시작한 뒤, 사본에 쓰기 전에 강제 종료되면 첫 바이트가 0인 저널이 남는다. SQLite는
+/// 이것을 지우지 않으므로 거부하면 다시 켜도 고를 수 없다.
+#[test]
+fn journal_that_needs_no_rollback_does_not_block_the_choice() {
+    let (f, saved) = kept_with_many_files();
+    let original = bytes(&f.copy());
+    let mut to = open_copy(&f.copy());
+    let backup = Backup::new(&f.conn, &mut to).unwrap();
+    assert_eq!(backup.step(30).unwrap(), StepResult::More);
+    let mut journal = f.copy().into_os_string();
+    journal.push("-journal");
+    let journal = bytes(Path::new(&journal));
+    assert!(bytes(&f.copy()) == original, "아직 쓰기 전이어야 한다");
+    assert_eq!(journal.first(), Some(&0));
+    drop(backup);
+    drop(to);
+
+    // 마지막에 저널 설정을 되돌리다 강제 종료되면 사본이 WAL로 설정된 채다.
+    let mut wal = original.clone();
+    wal[18..20].fill(2);
+    for content in [original, wal] {
+        let killed = |journal: &[u8]| {
+            let dir = tempfile::tempdir().unwrap();
+            let copy = dir.path().join("copy.db");
+            put(&copy, &content);
+            put(&dir.path().join("copy.db-journal"), journal);
+            (dir, copy)
+        };
+        let (dir, copy) = killed(&journal);
+        let before = folder_content(&dir);
+        assert_eq!(restorable(&copy).unwrap(), saved);
+        assert_eq!(compare(&f.conn, &copy).unwrap().saved, saved);
+        assert!(folder_content(&dir) == before);
+        assert!(matches!(daily(&f.conn, &copy), Ok(Outcome::Kept { .. })));
+        assert_eq!(compare(&f.conn, &copy).unwrap().lost, saved);
+        let mut new = Fixture::new();
+        restore(&mut new.conn, &copy).unwrap();
+        assert_eq!(new.content().len(), saved);
+
+        let (_dir, copy) = killed(&journal);
+        replace(&f.conn, &copy).unwrap();
+        assert_eq!(restorable(&copy).unwrap(), 0);
+        assert_eq!(daily(&f.conn, &copy).unwrap(), Outcome::AlreadyMade);
+
+        // 되돌려야 하는 저널이면 지금처럼 거부하고, 아무것도 바꾸지 않는다.
+        let mut hot = journal.clone();
+        hot[0] = 0xd9;
+        let (dir, copy) = killed(&hot);
+        let before = folder_content(&dir);
+        assert!(restorable(&copy).is_err());
+        assert!(folder_content(&dir) == before);
+    }
+}
+
+/// 사본에 쓰다가 강제 종료되었으면 다음에 켤 때 `daily`가 열면서 되돌린다.
+#[test]
+fn half_written_kept_copy_is_rolled_back_by_the_next_start() {
+    let (f, saved) = kept_with_many_files();
+    let (_dir, copy) = kill_halfway(&f);
+    assert!(restorable(&copy).is_err());
+    let kept = Outcome::Kept { lost: 2, total: 2 };
+    assert_eq!(daily(&f.conn, &copy).unwrap(), kept);
+    assert_eq!(compare(&f.conn, &copy).unwrap().lost, saved);
+    let mut new = Fixture::new();
+    restore(&mut new.conn, &copy).unwrap();
+    assert_eq!(new.content().len(), saved);
+}
+
+/// 수가 같아도 내용이 바뀌었으면 지문이 달라진다.
+#[test]
+fn stamp_tells_whether_either_side_changed() {
+    let f = Fixture::with_old_copy();
+    let stamp = || compare(&f.conn, &f.copy()).unwrap().stamp;
+    let mut seen = vec![stamp()];
+    assert_eq!(stamp(), seen[0]);
+    for sql in [
+        "UPDATE files SET memo = '고친 메모'",
+        "UPDATE tags SET name = '바꾼 이름'",
+        "UPDATE roots SET active = 0",
+        "UPDATE backup SET day = '2000-01-03'",
+    ] {
+        if !sql.contains("backup") {
+            f.conn.execute(sql, []).unwrap();
+            seen.push(stamp());
+        }
+        open_copy(&f.copy()).execute(sql, []).unwrap();
+        seen.push(stamp());
+    }
+    let different: std::collections::HashSet<_> = seen.iter().collect();
+    assert_eq!(different.len(), seen.len(), "{seen:?}");
+}
+
+/// 되살리면 앱이 읽지 못할 사본으로 지금 DB를 바꾸지 않는다.
+#[test]
+fn unreadable_text_is_not_restored() {
+    let f = Fixture::with_old_copy();
+    open_copy(&f.copy())
+        .execute("UPDATE roots SET path = CAST(x'2fff41' AS TEXT)", [])
+        .unwrap();
+    let mut new = Fixture::new();
+    new.file("b");
+    let count = |f: &Fixture| {
+        f.conn
+            .query_row("SELECT count(*) FROM files", [], |r| r.get(0))
+    };
+    let before: i64 = count(&new).unwrap();
+    assert!(restore(&mut new.conn, &f.copy()).is_err());
+    assert_eq!(count(&new).unwrap(), before);
+}
+
+/// 되살릴 수 없는 DB로 온전한 사본을 덮어쓰지 않는다.
+#[test]
+fn unusable_db_does_not_replace_an_intact_copy() {
+    let broken_link = "PRAGMA foreign_keys = OFF; INSERT INTO file_tags VALUES (1, 99);";
+    let broken_text = "UPDATE files SET path = CAST(x'2fff41' AS TEXT);";
+    for (sql, damaged) in [(broken_link, true), (broken_text, false)] {
+        let f = Fixture::with_old_copy();
+        f.conn.execute_batch(sql).unwrap();
+        let before = bytes(&f.copy());
+        for result in [
+            daily(&f.conn, &f.copy()).map(drop),
+            replace(&f.conn, &f.copy()),
+            compare(&f.conn, &f.copy()).map(drop),
+        ] {
+            let error = result.unwrap_err();
+            // 사본의 오류로 보이면 사용자가 멀쩡한 사본을 옮기게 된다.
+            assert!(!matches!(error, Error::DamagedBackup), "{sql}");
+            assert_eq!(error.is_damaged_db(), damaged, "{sql}: {error:?}");
+        }
+        assert!(bytes(&f.copy()) == before, "{sql}");
+        assert_eq!(restorable(&f.copy()).unwrap(), 2);
+    }
 }
 
 /// 다른 프로그램이 잠근 사본도 읽어서 확인할 수 있다.

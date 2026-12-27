@@ -137,6 +137,8 @@ function onPress(button, action) {
 let working = false;
 /** 프로그램이 작업을 거부했거나 답하지 않은 이유. */
 let refused = "";
+/** 이미 보아서 지운 지난 작업의 실패. 새 작업의 실패는 글이 같아도 보인다. */
+let cleared = null;
 const NO_ANSWER = byId("disconnected").textContent;
 
 async function work(call) {
@@ -145,6 +147,7 @@ async function work(call) {
   }
   working = true;
   refused = "";
+  cleared = null;
   const done = call();
   refresh();
   try {
@@ -210,9 +213,10 @@ function folderRow({ id, path }) {
 
 onPress(byId("remove-cancel"), () => removeDialog.close());
 onPress(byId("remove-confirm"), () => {
+  // 폴더의 번호를 받은 때가 바뀌면 이 창은 닫히므로 `epoch`는 이 번호의 것이다.
   const id = removingId;
   removeDialog.close();
-  work(() => invoke("remove_folder", { id }));
+  work(() => invoke("remove_folder", { id, epoch }));
 });
 
 /** 바뀐 줄만 넣고 뺀다. 남는 줄은 건드리지 않아 초점이 그대로다. */
@@ -258,10 +262,14 @@ function showNotice(notice, canChoose) {
   }
 }
 
-/** `name`은 화면의 id다. `run`은 확인 창에서 고른 뒤에만 부른다. */
+/**
+ * `name`은 화면의 id다. `run`은 확인 창에서 고른 뒤에만, 그 창에 보인 내용의 지문을 넘겨
+ * 부른다.
+ */
 function choice(name, run) {
   const button = byId(name);
   const dialog = byId(`${name}-dialog`);
+  let seen = "";
   onPress(button, () => {
     // 확인 창을 닫으면 이 단추로 초점이 돌아온다.
     button.focus();
@@ -271,41 +279,62 @@ function choice(name, run) {
   onPress(byId(`${name}-confirm`), () => {
     dialog.close();
     backupDialog.close();
-    work(run);
+    work(() => run(seen));
   });
-  return (way) => {
+  return (way, stamp) => {
+    seen = stamp;
     byId(`${name}-way`).replaceChildren(...contents(way));
     byId(`${name}-detail`).replaceChildren(...(way.confirm ?? []).map((line) => element("p", line)));
     allow(button, way.confirm !== null);
   };
 }
 
-const showRestore = choice("restore", () => invoke("restore_backup"));
-const showReplace = choice("replace", () => invoke("replace_backup"));
+const showRestore = choice("restore", (seen) => invoke("restore_backup", { seen }));
+const showReplace = choice("replace", (seen) => invoke("replace_backup", { seen }));
+
+const comparing = byId("comparing");
+const COMPARING = "백업을 지금 목록과 견주는 중입니다… 끝나면 고르는 창이 열립니다.";
+/** [결정하기]를 누르고 창이 열리기를 기다리는지. 그동안 다른 작업을 시작하지 않게 한다. */
+let deciding = false;
+/** 창에 보일 내용. 다른 창이 열려 있으면 닫힌 뒤에 보인다. */
+let found = null;
+
+function stopDeciding() {
+  deciding = false;
+  found = null;
+  setText(comparing, "");
+}
 
 onPress(decide, async () => {
-  // 창을 닫으면 이 단추로 초점이 돌아온다.
-  decide.focus();
+  deciding = true;
   refused = "";
-  let found;
+  cleared = JSON.stringify(latest.told);
+  setText(comparing, COMPARING);
+  showTold(latest.told);
+  allowWork();
   try {
     found = await invoke("backup_choice");
+    askNext();
   } catch (text) {
+    stopDeciding();
     // DB의 문제로 막혔을 수 있다.
     refused = text;
     refresh();
-    return;
   }
-  // 기다리는 사이에 다른 창을 열었거나 다른 작업을 시작했을 수 있다.
-  if (!decide.isConnected || decide.getAttribute("aria-disabled") === "true" || dialogIsOpen()) {
-    return;
-  }
-  byId("backup-about").replaceChildren(...found.about.map((line) => element("p", line)));
-  showRestore(found.restore);
-  showReplace(found.replace);
-  byId("backup-later-way").textContent = found.later;
-  backupDialog.showModal();
 });
+
+function showChoice() {
+  const { about, restore, replace, later, stamp } = found;
+  stopDeciding();
+  allowWork();
+  byId("backup-about").replaceChildren(...about.map((line) => element("p", line)));
+  showRestore(restore, stamp);
+  showReplace(replace, stamp);
+  byId("backup-later-way").textContent = later;
+  // 창을 닫으면 이 단추로 초점이 돌아온다.
+  decide.focus();
+  backupDialog.showModal();
+}
 onPress(byId("backup-later"), () => backupDialog.close());
 
 // 훑은 결과에서 알릴 곳의 목록. 길 수 있어 펼칠 때 받아 100개씩 보인다.
@@ -457,7 +486,14 @@ let questions = [];
 let asking = null;
 
 function askNext() {
-  if (questions.length === 0 || phase !== "ready" || dialogIsOpen()) {
+  if (phase !== "ready" || dialogIsOpen()) {
+    return;
+  }
+  if (found) {
+    showChoice();
+    return;
+  }
+  if (questions.length === 0) {
     return;
   }
   asking = questions.shift();
@@ -736,6 +772,9 @@ function showTold(told) {
   const failed = byId("failed");
   const ok = told && !told.failed;
   setText(done, ok ? told.text : "");
+  if (told?.failed && JSON.stringify(told) === cleared) {
+    told = null;
+  }
   const key = JSON.stringify([told, refused]);
   if (shown.get(failed) !== key) {
     shown.set(failed, key);
@@ -753,10 +792,23 @@ function showTold(told) {
 
 /** 화면이 가진 폴더와 파일의 번호를 받은 때. */
 let epoch = null;
+/** 마지막으로 받은 상태. */
+let latest = null;
+
+/** 다른 작업을 하는 동안에는 작업을 시작하는 단추를 못 쓰게 한다. */
+function allowWork() {
+  const idle = phase === "ready" && !latest.busy && !working && !deciding;
+  allow(decide, idle);
+  allow(addFolder, idle);
+  allow(startScan, idle && latest.folders.length > 0);
+  for (const button of folderList.querySelectorAll("button")) {
+    allow(button, idle);
+  }
+}
 
 function showWork(status) {
+  latest = status;
   const ready = phase === "ready";
-  const idle = ready && !status.busy && !working;
   const appeared = ready && folderPane.hidden;
   for (const part of [folderPane, byId("search"), byId("results")]) {
     part.hidden = !ready;
@@ -766,6 +818,7 @@ function showWork(status) {
     // 열린 창과 물을 것은 이제 다른 것을 가리킬 수 있는 옛 번호를 갖고 있다.
     epoch = status.epoch;
     questions = [];
+    stopDeciding();
     for (const dialog of document.querySelectorAll("dialog[open]")) {
       dialog.close();
     }
@@ -775,12 +828,7 @@ function showWork(status) {
   if (appeared) {
     fitFolders();
   }
-  allow(decide, idle);
-  allow(addFolder, idle);
-  allow(startScan, idle && status.folders.length > 0);
-  for (const button of folderList.querySelectorAll("button")) {
-    allow(button, idle);
-  }
+  allowWork();
 
   const count = byId("count");
   count.hidden = status.count === null;
