@@ -39,6 +39,12 @@ pub enum Error {
     /// 없는 정리용 폴더.
     FolderNotFound(i64),
     NoteNotFound(i64),
+    /// 정리용 폴더를 자기 자신이나 그 하위 폴더로 옮기려 했다.
+    FolderIntoItself,
+    /// 정리용 폴더는 옮길 수만 있고 복사할 수 없다.
+    CannotCopyFolder,
+    /// 맨 위에는 폴더만 둘 수 있는데 노트나 파일을 옮기려 했다.
+    OnlyFoldersAtTop,
     /// 비어 있거나 한 줄로 보일 수 없는 정리용 폴더 이름이나 노트 제목.
     InvalidName,
     /// 화면이 읽은 뒤에 노트가 바뀌어, 덮어쓰지 않으려고 저장하지 않았다.
@@ -114,6 +120,11 @@ impl fmt::Display for Error {
             Error::NotAFile => write!(f, "폴더나 링크는 정리용 폴더에 넣을 수 없습니다"),
             Error::FolderNotFound(id) => write!(f, "정리용 폴더를 찾을 수 없습니다: {id}"),
             Error::NoteNotFound(id) => write!(f, "노트를 찾을 수 없습니다: {id}"),
+            Error::FolderIntoItself => {
+                write!(f, "폴더를 자기 자신이나 하위 폴더로 옮길 수 없습니다")
+            }
+            Error::CannotCopyFolder => write!(f, "정리용 폴더는 복사할 수 없습니다"),
+            Error::OnlyFoldersAtTop => write!(f, "맨 위에는 폴더만 둘 수 있습니다"),
             Error::InvalidName => write!(
                 f,
                 "이름이나 제목이 비어 있거나 줄바꿈 같은 제어 문자가 들어 있습니다"

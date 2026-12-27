@@ -11,6 +11,7 @@ use file_tidy_core::{
     annotate::{add_tag, remove_tag, set_memo},
     backup::{Outcome, compare, daily, replace, restorable, restore},
     db::{self, SCHEMA_VERSION},
+    organize::{Item, copy_items, move_items, remove_file},
     text::search_key,
 };
 use rusqlite::{
@@ -1110,20 +1111,63 @@ fn editing_folders_and_notes_loses_nothing_but_removing_does() {
         )
         .unwrap();
     assert_eq!(f.compared(), (4, 1, 4));
-    // 연결은 폴더와 파일이 모두 같아야 한다.
+    // 파일도 어느 폴더에 있든 한 번만 센다.
+    for sql in [
+        "UPDATE folder_files SET folder_id = 5",
+        "INSERT INTO folder_files VALUES (2, 1)",
+    ] {
+        f.conn.execute(sql, []).unwrap();
+        assert_eq!(f.compared(), (4, 1, 4), "{sql}");
+    }
+    // 다른 파일이면 잃은 것이다.
     f.conn
-        .execute_batch("UPDATE folder_files SET folder_id = 5")
-        .unwrap();
-    assert_eq!(f.compared(), (4, 2, 4));
-    f.conn
-        .execute_batch(
-            "UPDATE folder_files SET folder_id = 2; UPDATE files SET path_key = '다른 곳';",
-        )
+        .execute("UPDATE files SET path_key = '다른 곳'", [])
         .unwrap();
     assert_eq!(f.compared(), (4, 2, 4));
     f.conn.execute_batch(LOSE_FOLDERS).unwrap();
     assert_eq!(f.compared(), (4, 4, 0));
     assert_eq!(f.daily(), Outcome::Kept { lost: 4, total: 4 });
+}
+
+/// 파일을 다른 폴더로 옮긴 것은 잃은 것이 아니다. 어느 폴더에도 없게 된 파일만 잃은 것이다.
+#[test]
+fn moving_files_is_not_losing_them_but_taking_them_out_is() {
+    let of = |ids: std::ops::RangeInclusive<i64>| ids.map(Item::File).collect::<Vec<_>>();
+    let mut f = with_groups(0, 8);
+    move_items(&mut f.conn, &of(1..=7), Some(1), Some(2)).unwrap();
+    copy_items(&mut f.conn, &of(8..=8), 2).unwrap();
+    // 메모 둘, 폴더 둘, 노트 둘, 파일 여덟.
+    assert_eq!(f.compared(), (14, 0, 14));
+    assert_eq!(f.daily(), Outcome::Made);
+    f.set_day("2000-01-01");
+
+    // 두 폴더에 있는 파일은 한 곳에서 빼도 남아 있다.
+    remove_file(&mut f.conn, 1, 8).unwrap();
+    for id in 1..=4 {
+        remove_file(&mut f.conn, 2, id).unwrap();
+    }
+    assert_eq!(f.compared(), (14, 4, 10));
+    remove_file(&mut f.conn, 2, 5).unwrap();
+    assert_eq!(f.daily(), Outcome::Kept { lost: 5, total: 14 });
+}
+
+/// 이전 버전의 사본도 같은 방법으로 센다.
+#[test]
+fn moving_a_file_loses_nothing_from_a_version_2_copy() {
+    let f = Fixture::new();
+    let upgraded = f.dir.path().join("upgraded.db");
+    put_v2_copy(&upgraded);
+    let mut conn = db::open(&upgraded).unwrap();
+    put_v2_copy(&f.copy());
+    let lost = |conn: &Connection| compare(conn, &f.copy()).unwrap().lost;
+    move_items(&mut conn, &[Item::File(1)], Some(2), Some(5)).unwrap();
+    assert_eq!(lost(&conn), 0);
+    move_items(&mut conn, &[Item::Folder(2)], Some(5), None).unwrap();
+    assert_eq!(lost(&conn), 0);
+    remove_file(&mut conn, 5, 1).unwrap();
+    assert_eq!(lost(&conn), 1);
+    let kept = daily(&conn, &f.copy()).unwrap();
+    assert_eq!(kept, Outcome::Kept { lost: 1, total: 8 });
 }
 
 /// 옮긴 파일은 경로가 달라도 파일 ID로 알아본다.

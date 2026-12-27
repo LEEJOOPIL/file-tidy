@@ -1,7 +1,8 @@
 //! 태그와 메모, 정리용 폴더와 노트의 백업. 모두 DB 하나에만 있으므로 하루에 한 번 사본을
 //! 남긴다. 아래에서 '항목'은 태그, 메모, 정리용 폴더, 폴더에 든 파일, 노트 하나하나다.
-//! 노트가 어느 폴더에 있는지는 항목으로 세지 않는다. 이전 버전의 프로그램이 만든 사본도 그대로
-//! 비교하고 되살릴 수 있다. 버전 1의 사본에는 태그와 메모만 있다.
+//! 노트와 파일이 어느 폴더에 있는지는 세지 않으므로, 다른 폴더로 옮긴 것은 잃은 것이 아니다.
+//! 여러 폴더에 있어도 하나로 센다. 이전 버전의 프로그램이 만든 사본도 그대로 비교하고 되살릴 수
+//! 있다. 버전 1의 사본에는 태그와 메모만 있다.
 
 use std::{
     collections::HashSet,
@@ -434,27 +435,27 @@ struct Annotation {
     item: Item,
 }
 
-/// 같은 항목인지 알아보는 값. 철자, 메모, 폴더 이름, 노트의 내용을 고치거나 폴더와 노트의
-/// 자리를 바꾼 것은 잃은 것이 아니므로 넣지 않는다.
+/// 같은 항목인지 알아보는 값. 철자, 메모, 폴더 이름, 노트의 내용을 고치거나 폴더, 노트,
+/// 파일의 자리를 바꾼 것은 잃은 것이 아니므로 넣지 않는다.
 #[derive(PartialEq, Eq, Hash)]
 enum Item {
     /// 태그의 키.
     Tag(String),
     Memo,
-    /// 파일이 든 폴더의 uid.
-    InFolder(Vec<u8>),
+    /// 파일이 정리용 폴더 어딘가에 들어 있다. 파일마다 하나다.
+    InFolder,
     Folder(Vec<u8>),
     Note(Vec<u8>),
 }
 
 impl Item {
-    /// 잃었는지 따로 세는 묶음의 순번. 연결처럼 수가 많은 항목에 섞으면 태그와 메모를 모두
-    /// 잃어도 절반이 안 될 수 있다.
+    /// 잃었는지 따로 세는 묶음의 순번. 폴더에 든 파일처럼 수가 많은 항목에 섞으면 태그와 메모를
+    /// 모두 잃어도 절반이 안 될 수 있다.
     fn group(&self) -> usize {
         match self {
             Item::Tag(_) | Item::Memo => 0,
             Item::Folder(_) | Item::Note(_) => 1,
-            Item::InFolder(_) => 2,
+            Item::InFolder => 2,
         }
     }
 }
@@ -514,10 +515,10 @@ fn annotations(conn: &Connection) -> Result<Vec<Annotation>> {
     }
 
     let mut stmt = conn.prepare(
-        "SELECT f.path_key, f.volume_serial, f.file_id, d.uid
-         FROM folder_files l JOIN files f ON f.id = l.file_id JOIN folders d ON d.id = l.folder_id",
+        "SELECT path_key, volume_serial, file_id FROM files
+         WHERE id IN (SELECT file_id FROM folder_files)",
     )?;
-    for row in stmt.query_map([], |r| on_file(r, Item::InFolder(r.get(3)?)))? {
+    for row in stmt.query_map([], |r| on_file(r, Item::InFolder))? {
         found.push(row?);
     }
     let mut stmt =

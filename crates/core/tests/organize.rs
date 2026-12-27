@@ -8,9 +8,9 @@ use file_tidy_core::{
     annotate::{add_tag, all_tags, memo, set_memo, tags},
     db,
     organize::{
-        Contents, FolderSize, Note, add_files, add_folder, add_note, contents, copy_note,
-        folder_size, folders, move_note, note, other_folders, remove_file, remove_folder,
-        remove_note, rename_folder, set_note,
+        Contents, Counts, FolderSize, Item, Note, Placed, add_files, add_folder, add_note,
+        contents, copy_items, folder_size, folders, items_anywhere, items_in, move_items, note,
+        other_folders, remove_file, remove_folder, remove_note, rename_folder, set_note,
     },
     platform::FileIds,
     roots, scan,
@@ -40,6 +40,28 @@ fn delete(path: &Path) {
 fn set_modified(path: &Path, time: SystemTime) {
     let file = std::fs::File::options().write(true).open(path).unwrap();
     file.set_modified(time).unwrap();
+}
+
+/// 노트 하나를 복사하고, 새로 들어갔는지 돌려준다.
+fn copy_note(conn: &mut Connection, id: i64, to: i64) -> file_tidy_core::Result<bool> {
+    let placed = copy_items(conn, &[Item::Note(id)], to)?;
+    assert_eq!(placed.added.notes + placed.already.notes, 1);
+    Ok(placed.added.notes == 1)
+}
+
+/// 노트 하나를 옮기고, 새로 들어갔는지 돌려준다.
+fn move_note(conn: &mut Connection, id: i64, from: i64, to: i64) -> file_tidy_core::Result<bool> {
+    let placed = move_items(conn, &[Item::Note(id)], Some(from), Some(to))?;
+    assert_eq!(placed.added.notes + placed.already.notes, 1);
+    Ok(placed.added.notes == 1)
+}
+
+fn counts(folders: usize, notes: usize, files: usize) -> Counts {
+    Counts {
+        folders,
+        notes,
+        files,
+    }
 }
 
 /// 임시 폴더와 그 안의 DB. 경로는 모두 임시 폴더 기준으로 적는다.
@@ -907,6 +929,262 @@ fn removing_a_folder_keeps_notes_that_are_also_elsewhere() {
     assert_eq!(fx.notes(other), [shared]);
     assert_eq!((fx.count("notes"), fx.count("folder_notes")), (1, 1));
     assert_eq!(size(&fx, other), (1, 0));
+}
+
+/// 파일은 연결만 바꾸므로 태그와 메모가 어느 폴더에서나 같고, 원본이 없어도 된다.
+#[test]
+fn placed_file_keeps_its_row_tags_and_memo() {
+    let mut fx = Fixture::new();
+    let [a, b, c] = ["가", "나", "다"].map(|name| fx.folder(None, name));
+    let path = fx.put("a.txt");
+    fx.link(a, &[&path]);
+    let id = fx.only_file(a);
+    add_tag(&mut fx.conn, id, "계약").unwrap();
+    set_memo(&fx.conn, id, "", "메모").unwrap();
+    delete(&path);
+    let rows = |fx: &Fixture| -> Vec<String> {
+        let rows = fx.dump().into_iter();
+        rows.filter(|r| !r.starts_with("folder_files ")).collect()
+    };
+    let before = rows(&fx);
+
+    let one = counts(0, 0, 1);
+    let copied = copy_items(&mut fx.conn, &[Item::File(id)], b).unwrap();
+    assert_eq!((copied.added, copied.already), (one, counts(0, 0, 0)));
+    assert_eq!(fx.contents(a).files, fx.contents(b).files);
+    let again = copy_items(&mut fx.conn, &[Item::File(id)], b).unwrap();
+    assert_eq!((again.added, again.already), (counts(0, 0, 0), one));
+
+    let moved = move_items(&mut fx.conn, &[Item::File(id)], Some(a), Some(c)).unwrap();
+    assert_eq!(moved.added, one);
+    // 옮길 폴더에 이미 있으면 원래 폴더에서만 빠진다.
+    let merged = move_items(&mut fx.conn, &[Item::File(id)], Some(b), Some(c)).unwrap();
+    assert_eq!((merged.added, merged.already), (counts(0, 0, 0), one));
+    assert_eq!(fx.contents(a).files, []);
+    assert_eq!(fx.contents(b).files, []);
+    assert_eq!(fx.only_file(c), id);
+    assert_eq!(rows(&fx), before);
+    assert_eq!(tags(&fx.conn, id).unwrap(), ["계약"]);
+    assert_eq!(memo(&fx.conn, id).unwrap(), "메모");
+}
+
+/// 검색 결과의 파일은 정리용 폴더에 없을 수도 있다. 목록에 보이지 않는 파일은 넣지 않는다.
+#[test]
+fn found_file_is_copied_from_no_folder() {
+    let mut fx = Fixture::new();
+    let folder = fx.folder(None, "폴더");
+    fx.put("자료/a.txt");
+    fx.put("자료/b.txt");
+    let root = fx.root("자료");
+    fx.rescan();
+    let id = |fx: &Fixture, name| search(&fx.conn, name, &[], 1).unwrap().files[0].id;
+    let (a, b) = (id(&fx, "a.txt"), id(&fx, "b.txt"));
+    copy_items(&mut fx.conn, &[Item::File(a)], folder).unwrap();
+    assert_eq!(fx.only_file(folder), a);
+    roots::remove(&fx.conn, root).unwrap();
+    let result = copy_items(&mut fx.conn, &[Item::File(b)], folder);
+    assert!(
+        matches!(result, Err(Error::FileNotFound(id)) if id == b),
+        "{result:?}"
+    );
+    assert_eq!(fx.only_file(folder), a);
+}
+
+/// 폴더 '가'에 하위 폴더 하나와 노트 둘, 파일 셋이 있고 '나'는 비었다. 그 항목들도 돌려준다.
+fn mixed(fx: &mut Fixture) -> (i64, i64, Vec<Item>) {
+    let (a, b) = (fx.folder(None, "가"), fx.folder(None, "나"));
+    let mut items = vec![Item::Folder(fx.folder(Some(a), "안"))];
+    items.extend(["하나", "둘"].map(|title| Item::Note(fx.note(a, title))));
+    let paths = ["1.txt", "2.txt", "3.txt"].map(|name| fx.put(name));
+    fx.link(a, &paths.each_ref().map(PathBuf::as_path));
+    items.extend(fx.contents(a).files.iter().map(|f| Item::File(f.id)));
+    (a, b, items)
+}
+
+#[test]
+fn many_items_are_placed_at_once() {
+    let mut fx = Fixture::new();
+    let (a, b, items) = mixed(&mut fx);
+    // 노트 하나와 파일 하나는 이미 '나'에 있다.
+    copy_items(&mut fx.conn, &[items[1], items[5]], b).unwrap();
+    // 폴더만 빼고 복사한다. 같은 항목을 두 번 골라도 하나다.
+    let twice: Vec<_> = items[1..].iter().chain(&items[1..]).copied().collect();
+    let placed = copy_items(&mut fx.conn, &twice, b).unwrap();
+    let expected = Placed {
+        added: counts(0, 1, 2),
+        already: counts(0, 1, 1),
+    };
+    assert_eq!(placed, expected);
+    assert_eq!(fx.contents(a), fx.contents(b));
+
+    let c = fx.folder(None, "다");
+    let twice: Vec<_> = items.iter().chain(&items).copied().collect();
+    let placed = move_items(&mut fx.conn, &twice, Some(a), Some(c)).unwrap();
+    let expected = Placed {
+        added: counts(1, 2, 3),
+        already: counts(0, 0, 0),
+    };
+    assert_eq!(placed, expected);
+    assert_eq!(fx.contents(b), fx.contents(c));
+    let left = fx.contents(a);
+    assert!(left.files.is_empty() && left.notes.is_empty(), "{left:?}");
+    assert_eq!(fx.count(&format!("folders WHERE parent_id = {c}")), 1);
+    // 고른 것이 없으면 아무 일도 없다.
+    let before = fx.dump();
+    copy_items(&mut fx.conn, &[], a).unwrap();
+    move_items(&mut fx.conn, &[], Some(c), Some(a)).unwrap();
+    assert_eq!(fx.dump(), before);
+}
+
+#[test]
+fn one_refused_item_changes_nothing() {
+    let mut fx = Fixture::new();
+    let (a, b, items) = mixed(&mut fx);
+    let Item::Folder(inner) = items[0] else {
+        panic!("{items:?}")
+    };
+    let (gone, before) = (999, fx.dump());
+    for bad in [Item::Folder(gone), Item::Note(gone), Item::File(gone)] {
+        for (from, to) in [(a, b), (a, a)] {
+            for list in [[&items[..], &[bad]].concat(), [&[bad], &items[..]].concat()] {
+                let result = move_items(&mut fx.conn, &list, Some(from), Some(to));
+                let expected = match (bad, &result) {
+                    (Item::Folder(_), Err(Error::FolderNotFound(id)))
+                    | (Item::Note(_), Err(Error::NoteNotFound(id)))
+                    | (Item::File(_), Err(Error::FileNotFound(id))) => *id == gone,
+                    _ => false,
+                };
+                assert!(expected, "{bad:?}: {result:?}");
+            }
+        }
+        let result = copy_items(&mut fx.conn, &[items[1], items[3], bad], b);
+        assert!(result.is_err(), "{bad:?}");
+    }
+    // 폴더는 복사할 수 없다.
+    let result = copy_items(&mut fx.conn, &[items[1], items[0]], b);
+    assert!(matches!(result, Err(Error::CannotCopyFolder)), "{result:?}");
+    // 맨 위에는 폴더만 간다.
+    for item in [items[1], items[3]] {
+        let result = move_items(&mut fx.conn, &[items[0], item], Some(a), None);
+        assert!(matches!(result, Err(Error::OnlyFoldersAtTop)), "{result:?}");
+    }
+    // 있지 않은 곳에서 옮길 수 없다.
+    for &item in &items {
+        for from in [Some(b), Some(inner), None] {
+            let result = move_items(&mut fx.conn, &[item], from, Some(b));
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::FolderNotFound(_) | Error::NoteNotFound(_) | Error::FileNotFound(_))
+                ),
+                "{item:?} {from:?}: {result:?}"
+            );
+        }
+    }
+    // 저장하다 실패해도 앞에서 옮긴 것이 남지 않는다.
+    for (event, table) in [
+        ("INSERT", "folder_files"),
+        ("DELETE", "folder_files"),
+        ("UPDATE", "folders"),
+    ] {
+        fx.conn
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER stop AFTER {event} ON main.{table}
+                 BEGIN SELECT RAISE(ABORT, 'stop'); END;"
+            ))
+            .unwrap();
+        let mut list = items.clone();
+        list.rotate_left(1);
+        for list in [&items, &list] {
+            assert!(move_items(&mut fx.conn, list, Some(a), Some(b)).is_err());
+        }
+        fx.conn.execute_batch("DROP TRIGGER stop").unwrap();
+    }
+    assert_eq!(fx.dump(), before);
+}
+
+/// 고른 뒤에 지우거나 옮긴 항목을 가려낸다. 나머지는 그대로 쓸 수 있다.
+#[test]
+fn items_are_known_to_be_there_or_not() {
+    let mut fx = Fixture::new();
+    let (a, b, items) = mixed(&mut fx);
+    assert_eq!(items_in(&fx.conn, &items, Some(a)).unwrap(), [true; 6]);
+    assert_eq!(items_in(&fx.conn, &items, None).unwrap(), [false; 6]);
+    assert_eq!(items_anywhere(&fx.conn, &items).unwrap(), [true; 6]);
+    // 노트 하나를 지우고, 노트 하나와 파일 하나를 옮기고, 파일 하나를 뺀다.
+    let (Item::Note(note), Item::File(file)) = (items[1], items[3]) else {
+        panic!("{items:?}")
+    };
+    remove_note(&mut fx.conn, note, a).unwrap();
+    move_items(&mut fx.conn, &[items[2], items[4]], Some(a), Some(b)).unwrap();
+    remove_file(&mut fx.conn, a, file).unwrap();
+    assert_eq!(
+        items_in(&fx.conn, &items, Some(a)).unwrap(),
+        [true, false, false, false, false, true]
+    );
+    assert_eq!(
+        items_anywhere(&fx.conn, &items).unwrap(),
+        [true, false, true, false, true, true]
+    );
+    move_items(&mut fx.conn, &items[..1], Some(a), None).unwrap();
+    assert_eq!(items_in(&fx.conn, &items[..1], None).unwrap(), [true]);
+}
+
+#[test]
+fn moved_folder_takes_everything_inside() {
+    let mut fx = Fixture::new();
+    let (top, other) = tree(&mut fx);
+    let parent = |fx: &Fixture, id| {
+        let all = folders(&fx.conn).unwrap();
+        all.iter().find(|f| f.id == id).unwrap().parent_id
+    };
+    let all = folders(&fx.conn).unwrap();
+    let middle = all.iter().find(|f| f.parent_id == Some(top)).unwrap().id;
+    let bottom = all.iter().find(|f| f.parent_id == Some(middle)).unwrap().id;
+    let rest = |fx: &Fixture| -> Vec<String> {
+        let rows = fx.dump().into_iter();
+        rows.filter(|r| !r.starts_with("folders ")).collect()
+    };
+    let (before, size) = (rest(&fx), folder_size(&fx.conn, middle).unwrap());
+
+    // 다른 폴더로, 맨 위로, 다시 안으로.
+    for (from, to) in [
+        (Some(top), Some(other)),
+        (Some(other), None),
+        (None, Some(top)),
+    ] {
+        let placed = move_items(&mut fx.conn, &[Item::Folder(middle)], from, to).unwrap();
+        assert_eq!(placed.added, counts(1, 0, 0));
+        assert_eq!(
+            (parent(&fx, middle), parent(&fx, bottom)),
+            (to, Some(middle))
+        );
+        assert_eq!(folder_size(&fx.conn, middle).unwrap(), size);
+        assert_eq!(rest(&fx), before);
+    }
+
+    let rows = fx.dump();
+    // 자기 자신과 하위 폴더로는 갈 수 없다. 다른 폴더와 함께 골라도 같다.
+    for to in [top, middle, bottom] {
+        for list in [
+            vec![Item::Folder(top)],
+            vec![Item::Folder(other), Item::Folder(top)],
+        ] {
+            let result = move_items(&mut fx.conn, &list, None, Some(to));
+            assert!(
+                matches!(result, Err(Error::FolderIntoItself)),
+                "{to}: {result:?}"
+            );
+        }
+    }
+    // 그 자리로 옮기면 아무것도 바뀌지 않는다.
+    let same = move_items(&mut fx.conn, &[Item::Folder(middle)], Some(top), Some(top)).unwrap();
+    let same_top = move_items(&mut fx.conn, &[Item::Folder(top)], None, None).unwrap();
+    for placed in [same, same_top] {
+        assert_eq!(placed.added, counts(0, 0, 0));
+        assert_eq!(placed.already, counts(1, 0, 0));
+    }
+    assert_eq!(fx.dump(), rows);
 }
 
 /// 다른 연결이 저장하는 중이면 실패하지 않고 기다렸다가 저장한다.

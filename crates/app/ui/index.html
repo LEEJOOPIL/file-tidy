@@ -26,9 +26,9 @@
       <div id="making">
         <button id="new-folder" type="button" aria-describedby="edit-blocked">+ 새 폴더</button>
         <button id="new-note" type="button" aria-describedby="note-place edit-blocked">+ 새 노트</button>
-        <button id="paste-note" type="button" aria-describedby="clip edit-blocked">붙여넣기</button>
+        <button id="paste" type="button" aria-describedby="clip edit-blocked">붙여넣기</button>
         <p id="note-place"></p>
-        <!-- 복사하거나 잘라낸 노트와 다음에 할 일. 폴더를 옮겨 다녀도 남는다. -->
+        <!-- 복사하거나 잘라낸 것과 다음에 할 일. 폴더를 옮겨 다녀도 남는다. -->
         <p id="clip" role="status"></p>
         <details id="tag-filter">
           <summary>태그로 좁히기</summary>
@@ -81,7 +81,7 @@
         <section id="listing" aria-label="폴더에 든 것">
           <p id="listing-failed" role="alert"></p>
           <p id="empty" tabindex="-1"></p>
-          <table id="items" role="grid" aria-label="폴더, 노트, 파일" hidden>
+          <table id="items" role="grid" aria-multiselectable="true" aria-label="폴더, 노트, 파일" hidden>
             <thead>
               <tr role="row">
                 <th role="columnheader" scope="col">이름</th>
@@ -97,7 +97,7 @@
           <p id="found" role="status"></p>
           <p id="search-failed" role="alert"></p>
           <!-- 좁은 창에서는 표로 그리지 않으므로 표라는 것을 role로도 적는다. -->
-          <table id="files" role="table" aria-label="찾은 파일" hidden>
+          <table id="files" role="grid" aria-multiselectable="true" aria-label="찾은 파일" hidden>
             <thead>
               <tr role="row">
                 <th role="columnheader" scope="col">이름</th>
@@ -118,13 +118,19 @@
           <button id="not-opened-close" type="button">닫기</button>
         </div>
       </div>
-      <!-- 고른 폴더, 노트, 파일 가운데 하나를 보인다. -->
+      <!-- 고른 폴더, 노트, 파일 가운데 하나를 보인다. 여럿을 골랐으면 몇 개인지만 보인다. -->
       <aside id="details" aria-labelledby="details-name" hidden>
         <h2 id="details-name" tabindex="-1"></h2>
         <p id="edit-blocked" role="status"></p>
         <p id="nothing"></p>
+        <div id="many-part" hidden>
+          <button id="copy-many" type="button" aria-describedby="many-help edit-blocked">복사</button>
+          <button id="cut-many" type="button" aria-describedby="many-help edit-blocked">잘라내기</button>
+          <p id="many-help"></p>
+        </div>
         <div id="folder-part" hidden>
           <button id="rename-folder" type="button" aria-describedby="edit-blocked">이름 바꾸기</button>
+          <button id="cut-folder" type="button" aria-describedby="edit-blocked">잘라내기</button>
           <button id="delete-folder" type="button" aria-describedby="edit-blocked">지우기</button>
         </div>
         <div id="note-part" hidden>
@@ -145,8 +151,11 @@
           <p id="details-about"></p>
           <button id="open-this" type="button">열기</button>
           <button id="show-this" type="button">폴더에서 보기</button>
+          <button id="copy-file" type="button" aria-describedby="edit-blocked">복사</button>
+          <button id="cut-file" type="button" aria-describedby="cut-help edit-blocked">잘라내기</button>
           <button id="unlink" type="button" aria-describedby="unlink-help edit-blocked">삭제</button>
           <p id="unlink-help">이 폴더에서만 없어집니다. 원본 파일과 태그, 메모는 그대로 남습니다.</p>
+          <p id="cut-help"></p>
           <h3 id="tags-title">태그</h3>
           <p id="no-tags">아직 태그가 없습니다.</p>
           <ul id="tags" aria-labelledby="tags-title"></ul>
@@ -178,7 +187,7 @@
       <p id="drop-failed" role="alert"></p>
       <p id="disconnected" role="alert" hidden>프로그램에서 답이 없습니다. 앱을 닫고 다시 켜 주세요.</p>
     </div>
-    <!-- 파일을 끄는 동안 어느 폴더에 들어가는지 알린다. 놓은 결과는 아래쪽 알림 줄에 나온다. -->
+    <!-- 끄는 동안 몇 개가 어느 폴더에 들어가는지 알린다. 놓은 결과는 아래쪽 알림 줄에 나온다. -->
     <p id="drop-hint" hidden></p>
     <!-- 새 폴더, 새 노트, 이름 바꾸기가 함께 쓴다. -->
     <dialog id="name-dialog" aria-labelledby="name-heading">

@@ -15,7 +15,8 @@ use file_tidy_core::{
     Connection, Error,
     annotate::{self, TagCount},
     backup::{self, Outcome},
-    db, organize,
+    db,
+    organize::{self, Item},
     platform::FileIds,
     roots::{self, Root},
     scan::{self, Report},
@@ -243,6 +244,22 @@ pub struct TidyContents {
 struct NoteTitle {
     id: i64,
     title: String,
+}
+
+/// 화면에서 고른 항목 하나. 종류와 번호뿐이고 다른 값이 있으면 받지 않는다.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TidyItem {
+    kind: TidyKind,
+    id: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum TidyKind {
+    Folder,
+    Note,
+    File,
 }
 
 /// 노트의 제목과 본문.
@@ -626,28 +643,56 @@ impl AppState {
         })
     }
 
-    /// 노트를 `folder`에도 둔다. 노트는 하나라서 어느 폴더에서 고쳐도 함께 바뀐다.
-    pub fn copy_note(&self, id: i64, folder: i64, epoch: u64) -> Result<&'static str, String> {
-        let added = self.edit(epoch, |conn| organize::copy_note(conn, id, folder))?;
-        Ok(match added {
-            true => message::NOTE_COPIED,
-            false => message::NOTE_ALREADY,
+    /// 노트와 파일을 `folder`에도 두고 결과를 알리는 문장을 돌려준다. 노트와, 파일의 태그와
+    /// 메모는 하나라서 어느 폴더에서 고쳐도 함께 바뀐다. 하나라도 할 수 없으면 아무것도 하지
+    /// 않는다.
+    pub fn copy_items(
+        &self,
+        items: &[TidyItem],
+        folder: i64,
+        epoch: u64,
+    ) -> Result<String, String> {
+        let list = chosen(items)?;
+        let placed = self
+            .edit(epoch, |conn| organize::copy_items(conn, &list, folder))
+            .map_err(|reason| message::nothing_done(false, items.len(), reason))?;
+        Ok(message::copied(&placed))
+    }
+
+    /// 폴더, 노트, 파일을 `from`에서 `folder`로 옮기고 결과를 알리는 문장을 돌려준다. 없는
+    /// 값은 맨 위다. 하나라도 할 수 없으면 아무것도 하지 않는다.
+    pub fn move_items(
+        &self,
+        items: &[TidyItem],
+        from: Option<i64>,
+        folder: Option<i64>,
+        epoch: u64,
+    ) -> Result<String, String> {
+        let list = chosen(items)?;
+        let placed = self
+            .edit(epoch, |conn| {
+                organize::move_items(conn, &list, from, folder)
+            })
+            .map_err(|reason| message::nothing_done(true, items.len(), reason))?;
+        Ok(match from == folder {
+            true => message::ALREADY_HERE.into(),
+            false => message::moved(&placed),
         })
     }
 
-    /// 노트를 `from`에서 `folder`로 옮긴다.
-    pub fn move_note(
+    /// 복사하거나(`cut`이 아니면) 잘라내려고 고른 항목마다 아직 그럴 수 있는지. 잘라낸 것은
+    /// `from`에 그대로 있어야 한다. 지운 번호는 다시 쓰일 수 있어 화면이 옛것을 잊게 한다.
+    pub fn items_left(
         &self,
-        id: i64,
-        from: i64,
-        folder: i64,
+        items: &[TidyItem],
+        from: Option<i64>,
+        cut: bool,
         epoch: u64,
-    ) -> Result<&'static str, String> {
-        let added = self.edit(epoch, |conn| organize::move_note(conn, id, from, folder))?;
-        Ok(match added {
-            true => message::NOTE_MOVED,
-            false if from == folder => message::NOTE_ALREADY,
-            false => message::NOTE_MERGED,
+    ) -> Result<Vec<bool>, String> {
+        let list = chosen(items)?;
+        self.read_tidy(epoch, |conn| match cut {
+            true => organize::items_in(conn, &list, from),
+            false => organize::items_anywhere(conn, &list),
         })
     }
 
@@ -1183,6 +1228,19 @@ fn check_name(name: &str) -> Result<(), &'static str> {
     }
 }
 
+/// 화면에서 고른 항목들. 고른 것이 없으면 거부한다.
+fn chosen(items: &[TidyItem]) -> Result<Vec<Item>, &'static str> {
+    if items.is_empty() {
+        return Err(message::NOTHING_CHOSEN);
+    }
+    let item = |item: &TidyItem| match item.kind {
+        TidyKind::Folder => Item::Folder(item.id),
+        TidyKind::Note => Item::Note(item.id),
+        TidyKind::File => Item::File(item.id),
+    };
+    Ok(items.iter().map(item).collect())
+}
+
 struct JobGuard<'a>(&'a AppState);
 
 impl Drop for JobGuard<'_> {
@@ -1239,7 +1297,10 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use file_tidy_core::annotate::{add_tag, set_memo};
+    use file_tidy_core::{
+        annotate::{add_tag, set_memo},
+        organize::{Counts, Placed},
+    };
     use tauri::ipc::{Channel, InvokeResponseBody};
     use tempfile::TempDir;
 
@@ -3833,6 +3894,27 @@ mod tests {
         notes.into_iter().map(|note| note.title).collect()
     }
 
+    impl TidyItem {
+        fn note(id: i64) -> Self {
+            let kind = TidyKind::Note;
+            Self { kind, id }
+        }
+    }
+
+    const NONE: Counts = Counts {
+        folders: 0,
+        notes: 0,
+        files: 0,
+    };
+
+    fn one_note() -> Counts {
+        Counts { notes: 1, ..NONE }
+    }
+
+    fn copied(added: Counts, already: Counts) -> String {
+        message::copied(&Placed { added, already })
+    }
+
     /// 한 폴더에서 고친 노트는 복사해 둔 다른 폴더에서도 바뀌어 있고, 한 폴더에서 지워도 다른
     /// 폴더에 남는다. 알리는 말은 실제로 한 일과 같다.
     #[test]
@@ -3845,8 +3927,9 @@ mod tests {
         let last = message::delete_note_detail(0);
         assert_eq!(state.note_places(id, a, 0), Ok(last.clone()));
 
-        assert_eq!(state.copy_note(id, b, 0), Ok(message::NOTE_COPIED));
-        assert_eq!(state.copy_note(id, b, 0), Ok(message::NOTE_ALREADY));
+        let item = [TidyItem::note(id)];
+        assert_eq!(state.copy_items(&item, b, 0), Ok(copied(one_note(), NONE)));
+        assert_eq!(state.copy_items(&item, b, 0), Ok(copied(NONE, one_note())));
         let written = note("새 제목", "본문");
         state.save_note(id, 0, &note("메모", ""), &written).unwrap();
         assert_eq!(titles(&state, a), ["새 제목"]);
@@ -3873,19 +3956,25 @@ mod tests {
         let a = state.create_tidy_folder(None, 0, "A").unwrap();
         let b = state.create_tidy_folder(None, 0, "B").unwrap();
         let id = state.create_note(a, 0, "메모").unwrap();
-        assert_eq!(state.move_note(id, a, a, 0), Ok(message::NOTE_ALREADY));
+        let item = [TidyItem::note(id)];
+        let moved = |to| state.move_items(&item, Some(a), Some(to), 0);
+        assert_eq!(moved(a), Ok(message::ALREADY_HERE.into()));
         assert_eq!(titles(&state, a), ["메모"]);
-        assert_eq!(state.move_note(id, a, b, 0), Ok(message::NOTE_MOVED));
+        assert_eq!(moved(b), Ok("노트 1개를 옮겼습니다.".into()));
         assert_eq!((titles(&state, a).len(), titles(&state, b).len()), (0, 1));
         // 옮길 폴더에 이미 있으면 원래 폴더에서만 빠진다.
-        state.copy_note(id, a, 0).unwrap();
-        assert_eq!(state.move_note(id, a, b, 0), Ok(message::NOTE_MERGED));
+        state.copy_items(&item, a, 0).unwrap();
+        let merged = message::moved(&Placed {
+            added: NONE,
+            already: one_note(),
+        });
+        assert_eq!(moved(b), Ok(merged));
         assert_eq!((titles(&state, a).len(), titles(&state, b).len()), (0, 1));
         let gone = message::edit_failed(&Error::NoteNotFound(id)).text;
-        assert_eq!(state.move_note(id, a, b, 0), Err(gone));
+        assert_eq!(moved(b), Err(gone));
 
         // 폴더를 지울 때 밖에도 있는 노트는 남는다고 알린다.
-        state.copy_note(id, a, 0).unwrap();
+        state.copy_items(&item, a, 0).unwrap();
         let size = organize::FolderSize {
             folders: 0,
             files: 0,
@@ -3896,6 +3985,118 @@ mod tests {
         assert_eq!(state.tidy_folder_size(b, 0), Ok(detail));
         state.delete_tidy_folder(b, 0).unwrap();
         assert_eq!(titles(&state, a), ["메모"]);
+    }
+
+    /// 화면이 보내는 모양 그대로 항목을 만든다.
+    fn items(json: serde_json::Value) -> Vec<TidyItem> {
+        serde_json::from_value(json).unwrap()
+    }
+
+    /// 여러 항목을 한 번에 옮긴다. 파일의 태그와 메모는 따라가고 원본은 그대로다.
+    #[test]
+    fn many_items_are_placed_at_once_or_not_at_all() {
+        let data = Data::new();
+        let state = data.start();
+        let files = data.files("문서", &["a.txt", "b.txt", "c.txt"]);
+        let a = state.create_tidy_folder(None, 0, "A").unwrap();
+        let b = state.create_tidy_folder(None, 0, "B").unwrap();
+        let inner = state.create_tidy_folder(Some(a), 0, "안쪽").unwrap();
+        let id = state.create_note(a, 0, "메모").unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            link(&data, a, &files.join(name));
+        }
+        let ids: Vec<_> = contents(&state, a).files.iter().map(|f| f.id).collect();
+        state.add_tag(ids[0], 0, "계약").unwrap();
+        state.save_memo(ids[0], 0, "", "메모").unwrap();
+        let before = files_in(&files);
+
+        let file = |id: i64| serde_json::json!({ "kind": "file", "id": id });
+        let note = serde_json::json!({ "kind": "note", "id": id });
+        let folder = serde_json::json!({ "kind": "folder", "id": inner });
+        let nothing = "아무것도 복사하지 않았습니다. ";
+        let with_folder = items(serde_json::json!([note, folder]));
+        let refused = message::edit_failed(&Error::CannotCopyFolder).text;
+        assert_eq!(
+            state.copy_items(&with_folder, b, 0),
+            Err(format!("{nothing}{refused}"))
+        );
+        let list = items(serde_json::json!([note, file(ids[0]), file(999)]));
+        let gone = message::edit_failed(&Error::FileNotFound(999)).text;
+        assert_eq!(
+            state.copy_items(&list, b, 0),
+            Err(format!("{nothing}{gone}"))
+        );
+        assert_eq!(
+            state.move_items(&list, Some(a), Some(b), 0),
+            Err(format!("아무것도 옮기지 않았습니다. {gone}"))
+        );
+        assert_eq!(contents(&state, b).notes.len(), 0);
+
+        let all = items(serde_json::json!([
+            note,
+            file(ids[0]),
+            file(ids[1]),
+            file(ids[2])
+        ]));
+        assert_eq!(
+            state.move_items(&all, Some(a), Some(b), 0),
+            Ok("노트 1개와 파일 3개를 옮겼습니다. 원본 파일은 제자리에 있습니다.".into())
+        );
+        assert_eq!(contents(&state, a).files, []);
+        assert_eq!(contents(&state, b).files.len(), 3);
+        // 다시 복사해 두 폴더에 두어도 태그와 메모는 하나다.
+        state
+            .copy_items(&items(serde_json::json!([file(ids[0])])), a, 0)
+            .unwrap();
+        assert_eq!(contents(&state, a).files[0].id, ids[0]);
+        assert_eq!(tags(&state, ids[0], 0), ["계약"]);
+        assert_eq!(rows(&state)[0], ("a.txt".into(), 1, "메모".into(), false));
+        assert_eq!(files_in(&files), before);
+
+        // 복사할 것은 어디든 있으면 되고, 잘라낸 것은 그 폴더에 있어야 한다.
+        let left = |from, cut| state.items_left(&all, from, cut, 0).unwrap();
+        assert_eq!(left(Some(a), false), [true; 4]);
+        assert_eq!(left(Some(a), true), [false, true, false, false]);
+        assert_eq!(left(Some(b), true), [true; 4]);
+
+        // 폴더는 자기 안으로 갈 수 없고, 맨 위로는 갈 수 있다.
+        let top = items(serde_json::json!([{ "kind": "folder", "id": a }]));
+        let own = message::edit_failed(&Error::FolderIntoItself).text;
+        assert_eq!(state.move_items(&top, None, Some(inner), 0), Err(own));
+        let inner = items(serde_json::json!([folder]));
+        assert_eq!(
+            state.move_items(&inner, Some(a), None, 0),
+            Ok("폴더 1개를 옮겼습니다.".into())
+        );
+        let folders = state.tidy_folders().unwrap().folders;
+        assert!(folders.iter().all(|f| f.parent_id.is_none()));
+    }
+
+    /// 화면은 종류와 번호만 보낼 수 있다. 고른 것이 없으면 아무 일도 하지 않고 알린다.
+    #[test]
+    fn items_are_a_kind_and_a_number() {
+        for bad in [
+            serde_json::json!([{ "kind": "root", "id": 1 }]),
+            serde_json::json!([{ "kind": "File", "id": 1 }]),
+            serde_json::json!([{ "id": 1 }]),
+            serde_json::json!([{ "kind": "file", "id": "1" }]),
+            serde_json::json!([{ "kind": "file", "id": 1, "path": "a.txt" }]),
+        ] {
+            let parsed = serde_json::from_value::<Vec<TidyItem>>(bad.clone());
+            assert!(parsed.is_err(), "{bad}");
+        }
+        let data = Data::new();
+        let state = data.start();
+        let a = state.create_tidy_folder(None, 0, "A").unwrap();
+        let nothing = Err(message::NOTHING_CHOSEN.to_string());
+        assert_eq!(state.copy_items(&[], a, 0), nothing);
+        assert_eq!(state.move_items(&[], Some(a), None, 0), nothing);
+        // 아주 긴 목록도 받는다.
+        let id = state.create_note(a, 0, "메모").unwrap();
+        let mut many: Vec<_> = (0..20_000).map(|_| TidyItem::note(id)).collect();
+        assert!(state.move_items(&many, Some(a), Some(a), 0).is_ok());
+        many.extend((1_000..21_000).map(TidyItem::note));
+        assert!(state.move_items(&many, Some(a), Some(a), 0).is_err());
     }
 
     /// 지우기 전에 함께 지워지는 수를 알리고, 지워도 원본 파일과 태그, 메모는 남는다.
@@ -4109,6 +4310,7 @@ mod tests {
         let id = state.create_note(folder, 0, "메모").unwrap();
         link(&data, folder, &files.join("a.txt"));
         let old = note("메모", "");
+        let item = [TidyItem::note(id)];
         let edits = |epoch: u64| {
             [
                 state.create_tidy_folder(None, epoch, "B").map(drop),
@@ -4120,8 +4322,10 @@ mod tests {
                 state
                     .link_dropped(drop_files(&state, slice::from_ref(&other)), folder, epoch)
                     .map(drop),
-                state.copy_note(id, empty, epoch).map(drop),
-                state.move_note(id, folder, empty, epoch).map(drop),
+                state.copy_items(&item, empty, epoch).map(drop),
+                state
+                    .move_items(&item, Some(folder), Some(empty), epoch)
+                    .map(drop),
                 state.delete_note(id, folder, epoch).map(drop),
                 state.delete_tidy_folder(folder, epoch).map(drop),
             ]
@@ -4141,6 +4345,7 @@ mod tests {
         for read in [
             state.read_note(id, 0).map(drop),
             state.note_places(id, folder, 0).map(drop),
+            state.items_left(&item, Some(folder), true, 0).map(drop),
             state.tidy_folder_size(folder, 0).map(drop),
             state.tidy_contents(folder, 0, look).map(drop),
         ] {
