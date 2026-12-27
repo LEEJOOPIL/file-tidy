@@ -90,5 +90,31 @@
       <button id="open-cancel" type="button" autofocus>취소</button>
       <button id="open-confirm" type="button">열기</button>
     </dialog>
+    <!-- 내용이 길 수 있어 처음 초점을 제목에 두어 위에서부터 읽게 한다. -->
+    <dialog id="backup-dialog" aria-labelledby="backup-title">
+      <h2 id="backup-title" tabindex="-1" autofocus>멈춘 백업을 어떻게 할까요?</h2>
+      <div id="backup-about"></div>
+      <h3>백업으로 되살리기</h3>
+      <div id="restore-way"></div>
+      <button id="restore" type="button" aria-describedby="restore-way">백업으로 되살리기</button>
+      <h3>지금 상태를 백업으로 삼기</h3>
+      <div id="replace-way"></div>
+      <button id="replace" type="button" aria-describedby="replace-way">지금 상태를 백업으로 삼기</button>
+      <h3>나중에 정하기</h3>
+      <p id="backup-later-way"></p>
+      <button id="backup-later" type="button" aria-describedby="backup-later-way">나중에</button>
+    </dialog>
+    <dialog id="restore-dialog" aria-labelledby="restore-title" aria-describedby="restore-detail">
+      <h2 id="restore-title">백업으로 되살릴까요?</h2>
+      <div id="restore-detail"></div>
+      <button id="restore-cancel" type="button" autofocus>취소</button>
+      <button id="restore-confirm" type="button">되살리기</button>
+    </dialog>
+    <dialog id="replace-dialog" aria-labelledby="replace-title" aria-describedby="replace-detail">
+      <h2 id="replace-title">지금 상태를 백업으로 삼을까요?</h2>
+      <div id="replace-detail"></div>
+      <button id="replace-cancel" type="button" autofocus>취소</button>
+      <button id="replace-confirm" type="button">백업으로 삼기</button>
+    </dialog>
   </body>
 </html>

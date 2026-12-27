@@ -9,7 +9,7 @@ use std::{
 use file_tidy_core::{
     Error,
     annotate::{add_tag, remove_tag, set_memo},
-    backup::{Outcome, daily, replace, restore},
+    backup::{Outcome, compare, daily, replace, restorable, restore},
     db::{self, SCHEMA_VERSION},
     text::search_key,
 };
@@ -1035,6 +1035,238 @@ fn failed_restore_changes_nothing() {
         .unwrap();
     restore(&mut new.conn, &old.copy()).unwrap();
     assert_eq!(new.content(), old.content());
+}
+
+/// 폴더 안 모든 파일의 이름과 내용. 지금 DB의 -shm은 읽기만 해도 바뀌어서 뺀다.
+fn folder_content(dir: &TempDir) -> Vec<(String, Vec<u8>)> {
+    let mut files: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| e.file_name() != "meta.db-shm")
+        .map(|e| (e.file_name().into_string().unwrap(), bytes(&e.path())))
+        .collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn comparison_counts_both_sides_and_changes_nothing() {
+    let mut f = Fixture::with_old_copy();
+    let same = compare(&f.conn, &f.copy()).unwrap();
+    assert_eq!((same.saved, same.lost, same.now), (2, 0, 2));
+    assert_eq!(same.day.as_deref(), Some("2000-01-01"));
+
+    set_memo(&f.conn, 1, "메모", "").unwrap();
+    let b = f.file("b");
+    f.tag(b, "하나");
+    f.tag(b, "둘");
+    let before = folder_content(&f.dir);
+    let changed = compare(&f.conn, &f.copy()).unwrap();
+    assert_eq!((changed.saved, changed.lost, changed.now), (2, 1, 3));
+    assert_eq!(restorable(&f.copy()).unwrap(), 2);
+    assert!(folder_content(&f.dir) == before);
+}
+
+/// 표시를 남긴 때의 수가 아니라 지금의 수를 낸다. DB를 옮긴 뒤에는 더 많이 잃었을 수 있다.
+#[test]
+fn comparison_does_not_repeat_the_stored_counts() {
+    let f = Fixture::with_old_copy();
+    f.conn
+        .execute_batch("DELETE FROM file_tags; UPDATE files SET memo = '';")
+        .unwrap();
+    assert_eq!(f.daily(), Outcome::Kept { lost: 2, total: 2 });
+    set_memo(&f.conn, 1, "", "다시 쓴 메모").unwrap();
+    let now = compare(&f.conn, &f.copy()).unwrap();
+    assert_eq!((now.saved, now.lost, now.now), (2, 1, 1));
+}
+
+#[test]
+fn comparison_tells_whose_damage_it_is() {
+    for table in ["files", "roots"] {
+        let f = Fixture::with_old_copy();
+        damage(&f.copy(), table);
+        let result = compare(&f.conn, &f.copy());
+        assert!(matches!(result, Err(Error::DamagedBackup)), "{result:?}");
+        assert!(restorable(&f.copy()).is_err());
+
+        let f = Fixture::with_old_copy();
+        let (db, copy) = (f.db(), f.copy());
+        let Fixture { conn, dir: _dir } = f;
+        conn.close().unwrap();
+        damage(&db, table);
+        let err = compare(&db::open(&db).unwrap(), &copy).unwrap_err();
+        assert!(err.is_damaged_db(), "{table}: {err:?}");
+    }
+    let f = Fixture::with_old_copy();
+    let result = compare(&f.conn, &f.db());
+    assert!(matches!(result, Err(Error::BackupIsDatabase)), "{result:?}");
+}
+
+/// 되살릴 수 있다고 한 사본은 실제로 되살아나야 하고, 확인하는 동안 아무 파일도 바뀌거나
+/// 생기지 않아야 한다.
+#[test]
+fn only_an_intact_copy_is_restorable() {
+    let intact = Fixture::with_old_copy();
+    let good = bytes(&intact.copy());
+    let with = |sql: &str| {
+        put(&intact.copy(), &good);
+        let conn = open_copy(&intact.copy());
+        conn.execute_batch(sql).unwrap();
+        conn.close().unwrap();
+        bytes(&intact.copy())
+    };
+    let newer = format!("PRAGMA user_version = {}", SCHEMA_VERSION + 1);
+    let mut damaged = good.clone();
+    damaged[4096..].fill(0xaa);
+    // 태그와 메모를 읽을 때는 쓰지 않아 검사해야만 드러나는 손상.
+    damage(&intact.copy(), "sqlite_autoindex_roots_1");
+    let hidden = bytes(&intact.copy());
+    let mut cases = vec![
+        ("온전함", good.clone(), Some(2)),
+        ("WAL 설정", with("PRAGMA journal_mode = wal"), Some(2)),
+        (
+            "비었음",
+            with("DELETE FROM file_tags; UPDATE files SET memo = ''"),
+            Some(0),
+        ),
+        ("0바이트", vec![], None),
+        ("1바이트", vec![b'x'], None),
+        ("DB가 아님", vec![b'x'; 9000], None),
+        ("손상", damaged, None),
+        ("숨은 손상", hidden, None),
+        ("더 새 버전", with(&newer), None),
+        ("다른 프로그램", with("PRAGMA application_id = 1"), None),
+        (
+            "없는 태그",
+            with("PRAGMA foreign_keys = OFF; INSERT INTO file_tags VALUES (1, 99)"),
+            None,
+        ),
+    ];
+    cases.extend(BROKEN.map(|sql| (sql, with(sql), None)));
+    for (name, content, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("사본 100%25#.db");
+        put(&copy, &content);
+        assert_eq!(restorable(&copy).ok(), expected, "{name}");
+        let only_copy = [("사본 100%25#.db".to_string(), content)];
+        assert!(folder_content(&dir) == only_copy, "{name}");
+        if let Some(count) = expected {
+            let mut new = Fixture::new();
+            restore(&mut new.conn, &copy).unwrap();
+            assert_eq!(new.content().len(), count, "{name}");
+        }
+    }
+    let missing = intact.dir.path().join("없음.db");
+    let result = restorable(&missing);
+    assert!(matches!(result, Err(Error::NoBackup)), "{result:?}");
+    assert!(!missing.exists());
+}
+
+/// 백업하다 강제 종료된 사본은 옆의 파일까지 봐야 온전하다. 확인하면서 되돌리지 않는다.
+#[test]
+fn half_written_copy_is_not_restorable_and_is_left_alone() {
+    let f = Fixture::with_old_copy();
+    add_many_files(&f);
+    f.daily();
+    f.conn.execute("UPDATE files SET size = 2", []).unwrap();
+    let (dir, copy) = kill_halfway(&f);
+    let before = folder_content(&dir);
+    assert_eq!(before.len(), 2);
+    assert!(restorable(&copy).is_err());
+    assert!(folder_content(&dir) == before);
+
+    // -wal에만 있는 내용을 두고 강제 종료된 사본.
+    let open = open_copy(&f.copy());
+    open.execute_batch("PRAGMA journal_mode = wal; UPDATE backup SET day = '2000-01-02';")
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("copy.db");
+    let mut wal = f.copy().into_os_string();
+    wal.push("-wal");
+    put(&copy, &bytes(&f.copy()));
+    put(&dir.path().join("copy.db-wal"), &bytes(Path::new(&wal)));
+    let before = folder_content(&dir);
+    assert!(!before[1].1.is_empty());
+    assert!(restorable(&copy).is_err());
+    assert!(folder_content(&dir) == before);
+}
+
+/// 다른 프로그램이 잠근 사본도 읽어서 확인할 수 있다.
+#[test]
+fn locked_copy_is_still_compared() {
+    let f = Fixture::with_old_copy();
+    let other = open_copy(&f.copy());
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(compare(&f.conn, &f.copy()).unwrap().saved, 2);
+}
+
+/// 빈 DB 옆의 -wal 자리에 폴더가 있으면 SQLite가 지우지 못해 디스크 오류를 낸다.
+/// Windows는 그 폴더를 없는 것으로 보아 이 방법으로 오류를 낼 수 없다.
+#[cfg(unix)]
+fn put_unremovable_wal(db: &Path) {
+    let mut wal = db.as_os_str().to_owned();
+    wal.push("-wal");
+    std::fs::create_dir(wal).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn disk_error_of_the_copy_is_told_apart_from_the_db() {
+    let f = Fixture::with_old_copy();
+    let empty = f.dir.path().join("empty.db");
+    put_unremovable_wal(&empty);
+    let result = daily(&f.conn, &empty);
+    assert!(matches!(result, Err(Error::BackupIo(_))), "{result:?}");
+
+    let broken = Connection::open(f.dir.path().join("broken.db")).unwrap();
+    put_unremovable_wal(&f.dir.path().join("broken.db"));
+    let result = daily(&broken, &f.dir.path().join("new.db"));
+    assert!(
+        matches!(&result, Err(Error::Sqlite(e))
+            if e.sqlite_error_code() == Some(ErrorCode::SystemIoFailure)),
+        "{result:?}"
+    );
+}
+
+/// 복사하다 난 디스크 오류는 지금 DB를 다시 읽어 보고 구별한다.
+#[cfg(unix)]
+#[test]
+fn disk_error_while_copying_is_told_apart_by_reading_the_db_again() {
+    use std::sync::atomic::AtomicUsize;
+    let mut f = Fixture::with_old_copy();
+    f.conn
+        .execute_batch(
+            "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
+             INSERT INTO roots (path) SELECT 'root ' || i FROM n;",
+        )
+        .unwrap();
+    // 아래 처리기는 복사하기 전의 검사에서 처음 불린다. `limit`번 넘게 불리면 읽기를 멈춘다.
+    let mut run = |name: &str, copy_fails: bool, limit: usize| {
+        let copy = f.dir.path().join(name);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (count, target) = (calls.clone(), copy.clone());
+        let handler = move || {
+            let before = count.fetch_add(1, Ordering::Relaxed);
+            if before == 0 && copy_fails {
+                put_unremovable_wal(&target);
+            }
+            before >= limit
+        };
+        f.conn.progress_handler(1000, Some(handler)).unwrap();
+        (daily(&f.conn, &copy), calls.load(Ordering::Relaxed))
+    };
+    let (made, calls) = run("a.db", false, usize::MAX);
+    assert_eq!(made.unwrap(), Outcome::Made);
+    let (result, more) = run("b.db", true, usize::MAX);
+    assert!(matches!(result, Err(Error::BackupIo(_))), "{result:?}");
+    assert!(more > calls, "지금 DB를 다시 읽지 않았다");
+    // 다시 읽다 실패하면 지금 DB의 오류다.
+    let (result, _) = run("c.db", true, calls);
+    assert!(
+        matches!(&result, Err(Error::Sqlite(e))
+            if e.sqlite_error_code() == Some(ErrorCode::OperationInterrupted)),
+        "{result:?}"
+    );
 }
 
 /// 백업 도중에 강제 종료된 순간의 파일을 새 폴더에 만들고 사본의 경로를 돌려준다.

@@ -35,8 +35,9 @@ pub enum Outcome {
 /// 오늘 만든 사본이 없으면 지금 DB의 내용으로 사본을 만들거나 바꾼다.
 /// 한 번 `Kept`를 내면 사용자가 답할 때까지 백업하지 않는다.
 /// 사본의 내용을 읽을 수 없어 비교하지 못하면 그대로 두고 `DamagedBackup`을 낸다.
-/// 내용을 읽지 못했다는 그 밖의 오류는 지금 DB에서 난 것이다. 잠김, 권한, 디스크처럼 내용과
-/// 상관없는 오류는 어느 파일의 것인지 구별하지 않는다.
+/// 사본의 디스크 오류는 `BackupIo`로 낸다. 내용을 읽지 못했다는 그 밖의 오류와 디스크 오류는
+/// 지금 DB에서 난 것이다. 잠김이나 권한처럼 내용과 상관없는 나머지 오류는 어느 파일의 것인지
+/// 구별하지 않는다.
 /// 복사를 마치기 전에 실패하면 이전 사본이 그대로 남는다. 복사한 뒤 날짜를 쓰거나 저널
 /// 설정을 되돌리다 실패해도 오류를 내지만, 이때 사본은 이미 온전한 새 내용이다.
 pub fn daily(conn: &Connection, copy: &Path) -> Result<Outcome> {
@@ -65,8 +66,80 @@ pub fn daily(conn: &Connection, copy: &Path) -> Result<Outcome> {
     }
     check_content(&from)?;
     // 지금 DB는 바로 위에서 같은 시점의 내용을 검사했다.
-    write(&from, &mut to, &today).map_err(blame_copy)?;
+    if let Err(e) = write(&from, &mut to, &today).map_err(blame_copy) {
+        if matches!(e, Error::BackupIo(_)) {
+            // 복사는 두 파일을 함께 다루어 어느 디스크 오류인지 알려 주지 않는다. 기억해 둔
+            // 내용을 비우고 지금 DB를 다시 읽어, 읽지 못하면 지금 DB의 오류로 낸다.
+            from.execute_batch("PRAGMA shrink_memory")?;
+            check_content(&from)?;
+        }
+        return Err(e);
+    }
     Ok(Outcome::Made)
+}
+
+/// 지금 DB와 사본에 든 태그와 메모의 수를 견준 결과.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Comparison {
+    /// 사본을 만든 날. `2026-01-31`처럼 적는다.
+    pub day: Option<String>,
+    pub saved: usize,
+    /// 사본에 있는 것 중 지금 DB에 없는 것.
+    pub lost: usize,
+    pub now: usize,
+}
+
+/// 답을 기다리는 사본과 지금 DB를 다시 견준다. 두 파일을 바꾸지 않는다. 둘 중 하나라도
+/// 온전하지 않으면 오류를 낸다. 어느 쪽의 오류인지는 `daily`와 똑같이 구별한다.
+pub fn compare(conn: &Connection, copy: &Path) -> Result<Comparison> {
+    refuse_same_file(conn, copy)?;
+    let (day, saved) = peek(copy).map_err(blame_copy)?;
+    check_content(conn)?;
+    let now = annotations(conn)?;
+    Ok(Comparison {
+        day,
+        saved: saved.len(),
+        lost: count_lost(&saved, &now),
+        now: now.len(),
+    })
+}
+
+/// 사본에서 되살릴 수 있는 태그와 메모의 수. 지금 DB를 열 수 없을 때도 쓴다.
+/// 파일을 바꾸거나 만들지 않는다. 온전하다고 확인하지 못하면 오류를 낸다.
+pub fn restorable(copy: &Path) -> Result<usize> {
+    Ok(peek(copy)?.1.len())
+}
+
+/// 사본을 만든 날과 사본의 태그와 메모. 사본 파일만 읽고, 옆에 다른 파일도 만들지 않는다.
+fn peek(copy: &Path) -> Result<(Option<String>, Vec<Annotation>)> {
+    if !db::has_content(copy)? {
+        return Err(Error::NoBackup);
+    }
+    // 이런 파일이 남은 사본은 함께 봐야 온전한데, 함께 열면 SQLite가 사본을 고친다.
+    for suffix in ["-journal", "-wal"] {
+        let mut beside = copy.as_os_str().to_owned();
+        beside.push(suffix);
+        match fs::metadata(beside) {
+            Ok(m) if m.len() > 0 => return Err(Error::DamagedBackup),
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    // 어떤 이름이든 그대로 전달되게 구분자까지 모두 `%XX`로 바꾼다.
+    let path = copy.to_str().ok_or(Error::NonUnicodePath)?;
+    let path: String = path.bytes().map(|b| format!("%{b:02X}")).collect();
+    let uri = format!("file:{path}?mode=ro&immutable=1");
+    let (from, version) = db::connect(Path::new(&uri), OpenFlags::SQLITE_OPEN_URI)?;
+    if version == 0 {
+        return Err(Error::NoBackup);
+    }
+    check_content(&from)?;
+    // 없는 행을 가리키는 행이 있으면 되살릴 때 거부된다.
+    let broken = "SELECT EXISTS (SELECT 1 FROM pragma_foreign_key_check)";
+    if from.query_row(broken, [], |r| r.get(0))? {
+        return Err(Error::DamagedBackup);
+    }
+    Ok((day(&from)?, annotations(&from)?))
 }
 
 /// 사본을 다루다 만난 오류를 지금 쓰는 DB의 손상과 구별한다. 손상된 내용은 표가 없거나
@@ -74,15 +147,15 @@ pub fn daily(conn: &Connection, copy: &Path) -> Result<Outcome> {
 fn blame_copy(e: Error) -> Error {
     match e {
         // 머리말이 깨진 사본은 DB 파일로 보이지 않는다.
-        Error::NotADatabase => Error::DamagedBackup,
+        Error::NotADatabase | Error::DamagedDatabase => Error::DamagedBackup,
         Error::Sqlite(e) => match e.sqlite_error_code() {
+            Some(ErrorCode::SystemIoFailure) => Error::BackupIo(e),
             Some(
                 ErrorCode::PermissionDenied
                 | ErrorCode::DatabaseBusy
                 | ErrorCode::DatabaseLocked
                 | ErrorCode::OutOfMemory
                 | ErrorCode::ReadOnly
-                | ErrorCode::SystemIoFailure
                 | ErrorCode::DiskFull
                 | ErrorCode::CannotOpen
                 | ErrorCode::FileLockingProtocolFailed,

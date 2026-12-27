@@ -2,7 +2,7 @@
 
 use std::{
     fs, io, mem,
-    panic::{AssertUnwindSafe, catch_unwind},
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::{Path, PathBuf},
     sync::{
         Mutex, MutexGuard, PoisonError, TryLockError,
@@ -21,7 +21,7 @@ use file_tidy_core::{
 };
 use serde::Serialize;
 
-use crate::message::{self, Message, NOT_CONTENT, Told};
+use crate::message::{self, Choice, Message, NOT_CONTENT, Told};
 
 /// 화면에 한 번에 더 보이는 파일의 수와, 모두 합쳐 보이는 수의 한도.
 const PAGE: usize = 100;
@@ -38,6 +38,10 @@ enum Job {
     AddFolder,
     RemoveFolder,
     Scan,
+    /// 백업으로 되살린다.
+    Restore,
+    /// 지금 상태를 백업으로 삼는다.
+    Replace,
 }
 
 /// 시작한 뒤의 작업을 마치지 못한 이유.
@@ -58,7 +62,7 @@ enum Phase {
 struct Inner {
     phase: Phase,
     job: Option<Job>,
-    /// 이번에 켜서 백업한 결과. `KeptUnmarked`면 답을 받을 때까지 태그와 메모를 고치게
+    /// 마지막으로 백업한 결과. `KeptUnmarked`면 답을 받을 때까지 태그와 메모를 고치게
     /// 하면 안 되므로 문구로 바꾸지 않고 그대로 둔다.
     backup: Option<Result<Outcome, Message>>,
     /// 백업 사본의 경로.
@@ -67,6 +71,9 @@ struct Inner {
     folders: Vec<Root>,
     /// 검색 결과가 달라질 수 있을 때마다 늘어난다. 화면은 이것이 바뀌면 다시 찾는다.
     list_version: u64,
+    /// 되살릴 때마다 늘어난다. 파일 번호는 같은 `epoch`에서 받은 것만 쓸 수 있다. 되살리면
+    /// 같은 번호가 다른 파일에 붙기 때문이다. `reader`를 잠근 채로만 바꾸고 읽는다.
+    epoch: u64,
     /// 마지막 작업의 결과.
     told: Option<Told>,
     /// 마지막으로 마친 훑기의 결과. 취소하거나 실패한 훑기는 바꾸지 않는다.
@@ -95,7 +102,8 @@ pub struct AppState {
     checked: AtomicU64,
     /// 작업이 쓰는 연결. 작업하는 동안 잠겨 있으므로 작업이 아닌 것은 기다리지 않는다.
     writer: Mutex<Option<Connection>>,
-    /// 작업하는 동안에도 읽을 수 있는 연결.
+    /// 작업하는 동안에도 읽을 수 있는 연결. 백업을 되살리거나 바꾸는 동안만 잠겨 있다.
+    /// `writer`와 함께 잠글 때는 `writer`를 먼저 잠근다.
     reader: Mutex<Option<Connection>>,
 }
 
@@ -114,9 +122,13 @@ pub struct Status {
     told: Option<Told>,
     folders: Vec<Folder>,
     list_version: u64,
+    /// 바뀌면 화면이 가진 폴더와 파일의 번호는 모두 옛것이다.
+    epoch: u64,
     remove_detail: &'static str,
     report: ReportSummary,
     notice: Option<Message>,
+    /// 알림에 [결정하기] 단추를 함께 보일지.
+    can_choose: bool,
     problem: Option<Message>,
 }
 
@@ -153,6 +165,8 @@ pub struct Found {
 #[serde(rename_all = "camelCase")]
 struct FoundFile {
     id: i64,
+    /// 파일을 열 때 번호와 함께 돌려받는다.
+    epoch: u64,
     name: String,
     folder: String,
     size: String,
@@ -172,6 +186,7 @@ impl AppState {
                 copy: PathBuf::new(),
                 folders: Vec::new(),
                 list_version: 0,
+                epoch: 0,
                 told: None,
                 report: ScanReport::default(),
             }),
@@ -193,6 +208,8 @@ impl AppState {
             (Phase::Ready, Some(Job::RemoveFolder)) => ("ready", message::REMOVING),
             (Phase::Ready, Some(Job::Scan)) if cancelled => ("ready", message::CANCELLING),
             (Phase::Ready, Some(Job::Scan)) => ("ready", message::SCANNING),
+            (Phase::Ready, Some(Job::Restore)) => ("ready", message::RESTORING),
+            (Phase::Ready, Some(Job::Replace)) => ("ready", message::REPLACING),
             (Phase::Ready, None) if inner.folders.is_empty() => ("ready", message::NO_FOLDERS),
             (Phase::Ready, None) => ("ready", message::READY),
             (Phase::Blocked(_), _) => ("blocked", ""),
@@ -222,12 +239,14 @@ impl AppState {
             told: inner.told.clone(),
             folders: inner.folders.iter().map(folder).collect(),
             list_version: inner.list_version,
+            epoch: inner.epoch,
             remove_detail: message::REMOVE_DETAIL,
             report: ReportSummary {
                 version: inner.report.version,
                 unseen: message::unseen(inner.report.unseen.len()),
                 unsure: message::unsure(inner.report.unsure.len()),
             },
+            can_choose: notice.is_some() && inner.waits_for_choice(),
             notice,
             problem,
         }
@@ -237,15 +256,18 @@ impl AppState {
         lock(&self.inner).report.clone()
     }
 
-    /// 등록한 폴더의 파일을 찾는다. 검색어가 비었으면 모든 파일이 맞는다. 작업하는 동안에도
-    /// 기다리지 않는다.
+    /// 등록한 폴더의 파일을 찾는다. 검색어가 비었으면 모든 파일이 맞는다. 백업을 되살리거나
+    /// 바꾸는 동안에는 끝나기를 기다리고, 다른 작업은 기다리지 않는다.
     pub fn search(&self, query: &str, limit: usize) -> Result<Found, String> {
         if query.encode_utf16().count() > MAX_QUERY {
             return Err(message::QUERY_TOO_LONG.into());
         }
         let limit = limit.clamp(1, MAX_FILES);
-        let found = self.read(
-            |conn| search::search(conn, query, &[], limit),
+        let (found, epoch) = self.read(
+            |conn| {
+                let epoch = lock(&self.inner).epoch;
+                Ok((search::search(conn, query, &[], limit)?, epoch))
+            },
             message::search_failed,
         )?;
         let (total, shown) = (found.total, found.files.len());
@@ -258,8 +280,9 @@ impl AppState {
             }
             _ => message::found(total, shown),
         };
+        let file = |row| FoundFile::new(row, epoch);
         Ok(Found {
-            files: found.files.into_iter().map(FoundFile::from).collect(),
+            files: found.files.into_iter().map(file).collect(),
             summary,
             hint: query.contains('/').then_some(message::SLASH),
             more: (next > 0).then(|| message::more(next)),
@@ -267,10 +290,117 @@ impl AppState {
         })
     }
 
-    /// 화면이 준 번호로 파일의 경로를 찾는다. 등록한 폴더의 파일만 찾는다.
-    pub fn file_path(&self, id: i64) -> Result<String, String> {
-        let file = self.read(|conn| search::file(conn, id), message::lookup_failed)?;
-        Ok(file.path)
+    /// 화면이 준 번호로 파일의 경로를 찾는다. 등록한 폴더의 파일만 찾는다. 번호를 받은 뒤에
+    /// 백업을 되살렸으면 그 번호가 다른 파일의 것일 수 있어 찾지 않는다.
+    pub fn file_path(&self, id: i64, epoch: u64) -> Result<String, String> {
+        let find = |conn: &Connection| match lock(&self.inner).epoch == epoch {
+            true => search::file(conn, id),
+            false => Err(Error::FileNotFound(id)),
+        };
+        Ok(self.read(find, message::lookup_failed)?.path)
+    }
+
+    /// 멈춘 백업을 어떻게 할지 고르도록 지금과 백업의 차이를 알려 준다. 아무것도 바꾸지
+    /// 않는다.
+    pub fn choice(&self) -> Result<Choice, String> {
+        let copy = {
+            let inner = lock(&self.inner);
+            if !inner.waits_for_choice() {
+                return Err(message::nothing_to_choose().text);
+            }
+            inner.copy.clone()
+        };
+        let found = self.read(|conn| backup::compare(conn, &copy), message::choice_failed)?;
+        Ok(message::choice(&found))
+    }
+
+    /// 멈춘 백업으로 되살린다. 지금 목록에 태그나 메모가 있으면 바꾸지 않는다.
+    pub fn restore_backup(&self) -> Result<(), &'static str> {
+        self.settle(Job::Restore, backup::restore)
+    }
+
+    /// 멈춘 백업을 지금 상태로 바꾼다.
+    pub fn replace_backup(&self) -> Result<(), &'static str> {
+        self.settle(Job::Replace, |conn, copy| backup::replace(conn, copy))
+    }
+
+    /// 답을 기다리는 백업에 `change`를 하고 다시 백업해 본다.
+    fn settle(
+        &self,
+        job: Job,
+        change: impl FnOnce(&mut Connection, &Path) -> file_tidy_core::Result<()>,
+    ) -> Result<(), &'static str> {
+        let (done, failed): (_, fn(&Error) -> Told) = match job {
+            Job::Restore => (message::restored(), message::restore_failed),
+            _ => (message::replaced(), message::replace_failed),
+        };
+        self.work(job, || {
+            let copy = {
+                let inner = lock(&self.inner);
+                if !inner.waits_for_choice() {
+                    return Err(Failure::Told(message::nothing_to_choose()));
+                }
+                inner.copy.clone()
+            };
+            let unusable = |e| self.failure(&e, failed);
+            let result = self
+                .with_writer(|conn| {
+                    // 번호와 목록이 함께 바뀌도록 끝날 때까지 검색과 열기를 기다리게 한다.
+                    let _reader = lock(&self.reader);
+                    let result = catch_unwind(AssertUnwindSafe(|| {
+                        // 손상된 사본이 마지막 사본일 수 있어, 바꾸기도 온전할 때만 한다.
+                        backup::compare(conn, &copy).map_err(unusable)?;
+                        // 이 오류는 어느 파일의 것인지 모르므로 다시 견주어, 지금 DB를 읽지
+                        // 못하면 막는다.
+                        change(conn, &copy).map_err(|e| {
+                            match backup::compare(conn, &copy).map_err(unusable) {
+                                Err(blocked @ Failure::Blocked(_)) => blocked,
+                                _ => Failure::Told(failed(&e)),
+                            }
+                        })
+                    }));
+                    if job == Job::Restore {
+                        let mut inner = lock(&self.inner);
+                        // 되살린 뒤의 마무리에서 실패해도 번호는 이미 바뀌었을 수 있다.
+                        inner.epoch += 1;
+                        inner.list_version += 1;
+                        if matches!(result, Ok(Ok(()))) {
+                            inner.report = ScanReport {
+                                version: inner.report.version + 1,
+                                ..ScanReport::default()
+                            };
+                        }
+                    }
+                    Ok(result)
+                })
+                .map_err(unusable)?;
+            if let Ok(Err(Failure::Blocked(problem))) = result {
+                return Err(Failure::Blocked(problem));
+            }
+
+            // 실패했어도 사본이나 DB의 상태가 달라졌을 수 있다.
+            self.with_writer(|conn| Ok(self.back_up(conn, &copy)))
+                .map_err(unusable)?
+                .map_err(Failure::Blocked)?;
+            if let Err(e) = self.reload_folders() {
+                // 옛 번호로 다른 폴더를 빼지 않게 한다.
+                lock(&self.inner).folders.clear();
+                return Err(self.failure(&e, message::reload_failed));
+            }
+            result.unwrap_or_else(|panic| resume_unwind(panic))?;
+            Ok(Some(done))
+        })
+    }
+
+    /// 하루에 한 번 백업하고 결과를 남긴다. DB를 계속 쓸 수 없으면 전체 화면 안내를 낸다.
+    fn back_up(&self, writer: &Connection, copy: &Path) -> Result<(), Message> {
+        let backup = match backup::daily(writer, copy) {
+            Ok(outcome) => Ok(outcome),
+            Err(e) if can_go_on(&e) => Err(message::backup_failed(&e)),
+            Err(e) => return Err(message::check_failed(&e, has_backup(copy))),
+        };
+        lock(&self.inner).backup = Some(backup);
+        Ok(())
     }
 
     /// 작업과 상관없이 DB를 읽는다. DB를 믿을 수 없는 오류가 나면 막는다.
@@ -415,10 +545,9 @@ impl AppState {
         if !is_db || can_go_on(error) {
             return Failure::Told(told(error));
         }
-        // 이번에 백업하지 못했으면 사본이 쓸 만한지 모르므로 DB를 옮기라고 하지 않는다.
-        let inner = lock(&self.inner);
-        let has_backup = matches!(inner.backup, Some(Ok(_))) && has_backup(&inner.copy);
-        Failure::Blocked(message::db_failed(error, has_backup))
+        // 사본을 확인하는 동안 화면이 상태를 묻는 것을 막지 않는다.
+        let copy = lock(&self.inner).copy.clone();
+        Failure::Blocked(message::db_failed(error, has_backup(&copy)))
     }
 
     /// `folder`의 DB를 열고 하루에 한 번 백업한다. 오래 걸릴 수 있어 화면 스레드에서
@@ -511,14 +640,17 @@ impl AppState {
             false => message::check_failed(&e, has_backup(&copy)),
         })?;
         lock(&self.inner).phase = Phase::Ready;
+        self.back_up(writer, &copy)
+    }
+}
 
-        let backup = match backup::daily(writer, &copy) {
-            Ok(outcome) => Ok(outcome),
-            Err(e) if can_go_on(&e) => Err(message::backup_failed(&e)),
-            Err(e) => return Err(message::check_failed(&e, has_backup(&copy))),
-        };
-        lock(&self.inner).backup = Some(backup);
-        Ok(())
+impl Inner {
+    /// 사용자가 백업을 어떻게 할지 고를 때까지 백업이 멈춰 있는지.
+    fn waits_for_choice(&self) -> bool {
+        matches!(
+            self.backup,
+            Some(Ok(Outcome::Kept { .. } | Outcome::KeptUnmarked { .. }))
+        )
     }
 }
 
@@ -540,10 +672,11 @@ impl ScanReport {
     }
 }
 
-impl From<FileRow> for FoundFile {
-    fn from(file: FileRow) -> Self {
+impl FoundFile {
+    fn new(file: FileRow, epoch: u64) -> Self {
         Self {
             id: file.id,
+            epoch,
             folder: folder_of(&file.path, &file.name).into(),
             size: message::size(file.size),
             modified_ms: file.modified_ms,
@@ -579,9 +712,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// 내용이 있는 백업 파일이 있는지. 백업하지 못하면 빈 파일만 남기도 한다.
+/// 되살릴 태그나 메모가 든 온전한 백업이 있는지. 손상된 DB를 옮겨도 되는 근거다.
 fn has_backup(copy: &Path) -> bool {
-    fs::metadata(copy).is_ok_and(|m| m.is_file() && m.len() > 0)
+    backup::restorable(copy).is_ok_and(|count| count > 0)
 }
 
 /// DB를 다루다 난 오류 가운데 DB의 손상이 아니라서 계속 써도 되는 것.
@@ -589,6 +722,7 @@ fn has_backup(copy: &Path) -> bool {
 fn can_go_on(error: &Error) -> bool {
     match error {
         Error::DamagedBackup
+        | Error::BackupIo(_)
         | Error::Io(_)
         | Error::ForeignDatabase
         | Error::NewerVersion { .. } => true,
@@ -821,7 +955,9 @@ mod tests {
         let state = data.start();
         assert_eq!(notice(&state), None);
         assert_eq!(stored(&state), Some(Outcome::Made));
-        assert!(has_backup(&data.copy()));
+        assert!(data.copy().exists());
+        // 태그도 메모도 없는 백업은 되살릴 것이 없다.
+        assert!(!has_backup(&data.copy()));
         for conn in [&state.writer, &state.reader] {
             let conn = lock(conn);
             let version: i64 = conn
@@ -876,15 +1012,68 @@ mod tests {
     /// 백업이 없으면 손상된 DB가 태그와 메모를 건질 마지막 파일이다.
     #[test]
     fn damaged_db_without_a_backup_is_not_moved() {
-        let data = Data::with_backup();
-        // 백업하지 못하고 남은 빈 파일도 백업이 아니다.
-        put(&data.copy(), b"");
-        Data::damage_after_first_page(&data.db());
-        for _ in 0..2 {
-            let shown = problem(&data.start());
-            assert_eq!(shown, message::open_failed(&Error::DamagedDatabase, false));
-            assert!(shown.steps.is_empty() && !shown.open_folder);
+        let without_annotations = |copy: &Path| {
+            let conn = Connection::open(copy).unwrap();
+            conn.execute_batch("PRAGMA journal_mode = DELETE; UPDATE files SET memo = ''")
+                .unwrap();
+        };
+        // 백업하지 못하고 남은 빈 파일, 태그와 메모가 없는 백업, 손상된 백업.
+        let spoil: [&dyn Fn(&Path); 4] = [
+            &|copy| put(copy, b""),
+            &without_annotations,
+            &Data::damage_after_first_page,
+            &|copy| put(copy, &[0xAA; 8192]),
+        ];
+        // 열 때 드러나는 손상, 폴더 목록을 읽다 드러나는 손상, 백업하다 드러나는 손상.
+        let damage: [&dyn Fn(&Path); 3] = [
+            &|db| put(db, &[0xAA; 8192]),
+            &|db| {
+                let conn = Connection::open(db).unwrap();
+                conn.execute_batch("ALTER TABLE roots RENAME TO gone")
+                    .unwrap();
+            },
+            &Data::damage_after_first_page,
+        ];
+        for (i, spoil) in spoil.iter().enumerate() {
+            for (j, damage) in damage.iter().enumerate() {
+                let data = Data::with_backup();
+                spoil(&data.copy());
+                damage(&data.db());
+                let before = files_in(&data.folder());
+                for _ in 0..2 {
+                    let shown = problem(&data.start());
+                    assert!(shown.steps.is_empty(), "{i} {j}: {shown:?}");
+                    assert!(!shown.open_folder, "{i} {j}");
+                    let text = shown.body.concat();
+                    assert!(text.contains("옮기거나 지우지 말고"), "{i} {j}: {text}");
+                }
+                // 확인하면서 사본을 바꾸거나 그 옆에 파일을 만들지 않는다.
+                let copies = |files: &[(String, Vec<u8>)]| -> Vec<_> {
+                    let mut files = files.to_vec();
+                    files.retain(|(name, _)| name.starts_with("meta-backup"));
+                    files
+                };
+                assert!(
+                    copies(&files_in(&data.folder())) == copies(&before),
+                    "{i} {j}"
+                );
+            }
         }
+    }
+
+    /// 폴더 안 파일의 이름과 내용.
+    #[allow(clippy::disallowed_methods)]
+    fn files_in(folder: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<_> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .map(|entry| {
+                let name = entry.file_name().into_string().unwrap();
+                (name, bytes(&entry.path()))
+            })
+            .collect();
+        files.sort();
+        files
     }
 
     /// 안내한 순서대로 하면 백업에 태그와 메모가 있다고 알린다.
@@ -1072,7 +1261,6 @@ mod tests {
             (cant_open.into(), CANT_OPEN),
             (full, FULL),
             (read_only, READ_ONLY),
-            (Error::Sqlite(std::io::Error::other("").into()), IO),
         ] {
             assert_eq!(message::sqlite_code(&error), Some(code), "{error:?}");
             assert!(can_go_on(&error), "{error:?}");
@@ -1081,8 +1269,11 @@ mod tests {
         for code in [PERMISSION, LOCKED, NO_MEMORY, PROTOCOL] {
             assert!(NOT_CONTENT.contains(&code), "{code}");
         }
+        let disk_error = Error::Sqlite(std::io::Error::other("").into());
+        assert_eq!(message::sqlite_code(&disk_error), Some(IO));
         for error in [
             Error::DamagedBackup,
+            Error::BackupIo(std::io::Error::other("").into()),
             Error::Io(std::io::Error::other("")),
             Error::ForeignDatabase,
             Error::NewerVersion {
@@ -1097,6 +1288,8 @@ mod tests {
             Error::DamagedDatabase,
             Error::NotADatabase,
             Error::BackupIsDatabase,
+            // 사본의 것이 아니면 지금 DB를 읽지 못한 것이다.
+            disk_error,
             fail("SELECT * FROM no_such_table"),
             wrong_type.unwrap_err().into(),
         ] {
@@ -1443,7 +1636,7 @@ mod tests {
         assert_eq!(file.missing, None);
         let path = folder.join("안쪽").join("&lt;b&gt;.txt");
         assert_eq!(
-            state.file_path(file.id).as_deref(),
+            state.file_path(file.id, file.epoch).as_deref(),
             Ok(path.to_str().unwrap())
         );
 
@@ -1456,7 +1649,7 @@ mod tests {
         state.remove_folder(1).unwrap();
         assert_eq!(found_names(&state, ""), [""; 0]);
         for id in [id, 99] {
-            assert_eq!(state.file_path(id), Err(message::LIST_CHANGED.into()));
+            assert_eq!(state.file_path(id, 0), Err(message::LIST_CHANGED.into()));
         }
     }
 
@@ -1572,7 +1765,7 @@ mod tests {
         in_the_middle_of_a_scan(&state, || {
             assert!(state.writer.try_lock().is_err());
             assert_eq!(in_time(&state, |s| found_names(s, "txt")), ["a.txt"]);
-            assert!(in_time(&state, |s| s.file_path(1)).is_ok());
+            assert!(in_time(&state, |s| s.file_path(1, 0)).is_ok());
             let empty = in_time(&state, |s| s.search("", PAGE));
             assert_eq!(empty.unwrap().files.len(), 1);
             // 이 검색이 막히지 않아야 훑는 동안의 안내가 맞다.
@@ -1599,9 +1792,7 @@ mod tests {
     fn damaged_while_running(data: &Data) -> (Arc<AppState>, [Vec<u8>; 3]) {
         let state = data.start();
         add(&state, &data.files("문서", &["a.txt"])).unwrap();
-        state
-            .with_writer(|conn| Ok(conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?))
-            .unwrap();
+        back_up_with_memo(data, &state);
         drop(state);
         let state = data.start();
         state
@@ -1616,6 +1807,17 @@ mod tests {
         (Arc::new(state), files)
     }
 
+    /// 첫 파일에 메모를 달고 백업한다. -wal에는 남기지 않는다.
+    fn back_up_with_memo(data: &Data, state: &AppState) {
+        state
+            .with_writer(|conn| {
+                set_memo(conn, 1, "", "메모")?;
+                backup::replace(conn, &data.copy())?;
+                Ok(conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?)
+            })
+            .unwrap();
+    }
+
     fn files_of(data: &Data) -> [Vec<u8>; 3] {
         let wal = data.folder().join("meta.db-wal");
         [data.db(), wal, data.copy()].map(|path| bytes(&path))
@@ -1625,7 +1827,7 @@ mod tests {
     fn damage_found_by_a_search_blocks() {
         for read in [
             (|state: &AppState| state.search("a", PAGE).map(drop)) as fn(&AppState) -> _,
-            |state| state.file_path(1).map(drop),
+            |state| state.file_path(1, 0).map(drop),
         ] {
             let data = Data::new();
             let (state, before) = damaged_while_running(&data);
@@ -1717,7 +1919,7 @@ mod tests {
     fn search_waits_for_the_db() {
         let state = AppState::new();
         assert_eq!(state.search("", PAGE), Err(message::NOT_READY.into()));
-        assert_eq!(state.file_path(1), Err(message::NOT_READY.into()));
+        assert_eq!(state.file_path(1, 0), Err(message::NOT_READY.into()));
     }
 
     #[test]
@@ -1859,9 +2061,7 @@ mod tests {
             let data = Data::new();
             let state = data.start();
             add(&state, &data.files("문서", &["a.txt"])).unwrap();
-            state
-                .with_writer(|conn| Ok(conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?))
-                .unwrap();
+            back_up_with_memo(&data, &state);
             drop(state);
             if !has_backup {
                 Data::damage_after_first_page(&data.copy());
@@ -1981,6 +2181,421 @@ mod tests {
         }
     }
 
+    /// DB를 잃고 백업만 남은 뒤, 새 DB에 다른 폴더를 추가해 같은 번호가 다른 폴더와 파일에
+    /// 붙은 상태. 잃은 DB의 내용과, 지금 `file_path`에 쓸 수 있는 번호를 함께 돌려준다.
+    struct Lost {
+        old: Data,
+        data: Data,
+        rows: Vec<(String, i64, String, bool)>,
+        folders: Vec<String>,
+    }
+
+    impl Lost {
+        fn new() -> Self {
+            let old = Data::new();
+            let state = old.start();
+            add(&state, &old.files("문서", &["a.txt", "b.txt"])).unwrap();
+            add(&state, &old.files("사진", &["c.jpg"])).unwrap();
+            state
+                .with_writer(|conn| {
+                    set_memo(conn, 1, "", "첫 메모")?;
+                    add_tag(conn, 1, "중요")?;
+                    add_tag(conn, 1, "계약")?;
+                    add_tag(conn, 3, "중요")?;
+                    backup::replace(conn, &old.copy())
+                })
+                .unwrap();
+            let (rows, folders) = (rows(&state), folder_paths(&state));
+            assert_eq!(rows.iter().map(|row| row.1).sum::<i64>(), 3);
+
+            let data = Data::new();
+            fs::create_dir_all(data.folder()).unwrap();
+            put(&data.copy(), &bytes(&old.copy()));
+            Self {
+                old,
+                data,
+                rows,
+                folders,
+            }
+        }
+
+        /// 다시 켜고, 훑은 결과에 알릴 곳이 있게 한다.
+        fn start(&self) -> AppState {
+            let state = self.data.start();
+            assert_eq!(stored(&state), Some(Outcome::Kept { lost: 4, total: 4 }));
+            let other = self.data.files("새 폴더", &["x.txt", "y.txt"]);
+            add(&state, &other).unwrap();
+            let gone = self.data.files("사라질 폴더", &[]);
+            add(&state, &gone).unwrap();
+            remove_folder_with_files(&gone);
+            state.start_scan().unwrap();
+            assert_eq!(state.scan_report().unseen.len(), 1);
+            state
+        }
+
+        /// 다시 켜도 백업한 때의 내용이고 더 묻지 않는다.
+        fn assert_restored(&self, state: AppState) {
+            assert_eq!(rows(&state), self.rows);
+            assert_eq!(folder_paths(&state), self.folders);
+            assert_eq!(notice(&state), None);
+            assert!(!state.status().can_choose);
+            drop(state);
+            let state = self.data.start();
+            assert_eq!(notice(&state), None);
+            assert_eq!((rows(&state), folder_paths(&state)), {
+                (self.rows.clone(), self.folders.clone())
+            });
+            // 되살린 태그와 메모는 다시 훑어도 남는다.
+            state.start_scan().unwrap();
+            assert_eq!(rows(&state), self.rows);
+            assert!(self.old.db().exists());
+        }
+    }
+
+    #[test]
+    fn restore_brings_back_tags_memos_and_folders() {
+        let lost = Lost::new();
+        let state = lost.start();
+        assert!(state.status().can_choose);
+        let (before, report) = (state.status(), state.scan_report());
+
+        assert_eq!(state.restore_backup(), Ok(()));
+        assert_eq!(told(&state), Some(message::restored()));
+        let after = state.status();
+        assert!(after.list_version > before.list_version);
+        assert!(after.epoch > before.epoch);
+        // 되살리기 전에 훑은 결과는 이제 없는 폴더의 것이다.
+        assert!(after.report.version > report.version);
+        assert_eq!((after.report.unseen, after.report.unsure), (None, None));
+        assert!(state.scan_report().unseen.is_empty());
+        lost.assert_restored(state);
+    }
+
+    /// 되살리면 같은 번호가 다른 파일에 붙는다. 전에 찾은 번호로는 열지 않는다.
+    #[test]
+    fn old_numbers_open_nothing_after_a_restore() {
+        let lost = Lost::new();
+        let state = lost.start();
+        let find = |id: i64| {
+            let files = state.search("", PAGE).unwrap().files;
+            files.into_iter().find(|file| file.id == id).unwrap()
+        };
+        let old = find(1);
+        assert!(state.file_path(1, old.epoch).unwrap().contains("새 폴더"));
+
+        state.restore_backup().unwrap();
+        let new = find(1);
+        assert_ne!(new.name, old.name);
+        let changed = Err(message::LIST_CHANGED.to_string());
+        assert_eq!(state.file_path(1, old.epoch), changed);
+        let path = state.file_path(1, new.epoch).unwrap();
+        assert!(path.ends_with(&new.name), "{path}");
+    }
+
+    /// 사용자가 스스로 지워서 멈춘 백업을 지금 상태로 바꾼다.
+    #[test]
+    fn replace_makes_the_current_list_the_backup() {
+        let data = Data::with_backup();
+        let conn = data.open();
+        for id in 1..=3 {
+            set_memo(&conn, id, "메모", "").unwrap();
+        }
+        conn.close().unwrap();
+        let state = data.start();
+        assert_eq!(stored(&state), Some(Outcome::Kept { lost: 3, total: 4 }));
+        let (before, status) = (rows(&state), state.status());
+
+        assert_eq!(state.replace_backup(), Ok(()));
+        assert_eq!(told(&state), Some(message::replaced()));
+        assert_eq!(notice(&state), None);
+        assert!(!state.status().can_choose);
+        assert_eq!(rows(&state), before);
+        assert_eq!(backup::restorable(&data.copy()).unwrap(), 1);
+        // 목록은 바뀌지 않아 찾은 번호도 그대로 쓴다.
+        assert_eq!(state.status().epoch, status.epoch);
+        drop(state);
+        let state = data.start();
+        assert_eq!(notice(&state), None);
+        assert_eq!(rows(&state), before);
+    }
+
+    /// 지금 있는 태그와 메모를 지우면서 되살리지 않는다.
+    #[test]
+    fn restore_is_refused_when_the_list_has_annotations() {
+        let lost = Lost::new();
+        let state = lost.start();
+        state
+            .with_writer(|conn| set_memo(conn, 1, "", "새 메모"))
+            .unwrap();
+        let (before, copy) = (rows(&state), bytes(&lost.data.copy()));
+
+        let choice = serde_json::to_value(state.choice().unwrap()).unwrap();
+        assert!(choice["restore"]["confirm"].is_null(), "{choice}");
+        assert!(choice["replace"]["confirm"].is_array(), "{choice}");
+        // 화면이 막지 못해도 바꾸지 않는다.
+        assert_eq!(state.restore_backup(), Ok(()));
+        let expected = message::restore_failed(&Error::HasAnnotations);
+        assert_eq!(told(&state), Some(expected));
+        assert_eq!(rows(&state), before);
+        assert!(bytes(&lost.data.copy()) == copy);
+        assert!(state.status().can_choose);
+    }
+
+    /// [나중에]는 아무 명령도 부르지 않는다. 물어보기만 한 것으로는 아무것도 바뀌지 않는다.
+    #[test]
+    fn asking_and_leaving_it_changes_nothing() {
+        let lost = Lost::new();
+        let state = lost.start();
+        let before = rows(&state);
+        let copy = bytes(&lost.data.copy());
+        let first = state.choice().unwrap();
+        assert_eq!(state.choice().unwrap(), first);
+        assert_eq!(rows(&state), before);
+        drop(state);
+        for _ in 0..2 {
+            let state = lost.data.start();
+            assert!(state.status().can_choose);
+            assert_eq!(state.choice().unwrap(), first);
+            assert!(bytes(&lost.data.copy()) == copy);
+        }
+    }
+
+    /// 답을 기다린다고 사본에 적지 못했어도 다시 켜면 또 묻고, 그 뒤에 고를 수 있다.
+    #[test]
+    fn unmarked_backup_is_asked_again_and_can_be_restored() {
+        let lost = Lost::new();
+        let copy = lost.data.copy();
+        let unmarked = Some(Outcome::KeptUnmarked { lost: 4, total: 4 });
+        for _ in 0..2 {
+            set_read_only(&copy, true);
+            let state = lost.data.start();
+            assert!(state.choice().is_ok());
+            state.replace_backup().unwrap();
+            let failed = told(&state).unwrap();
+            // Windows에서는 읽기 전용 파일이 있으면 임시 폴더를 지울 수 없다.
+            set_read_only(&copy, false);
+            assert!(failed.failed, "{failed:?}");
+            assert_eq!(stored(&state), unmarked);
+            assert!(state.status().can_choose);
+            assert_eq!(backup::restorable(&copy).unwrap(), 4);
+        }
+        set_read_only(&copy, true);
+        let state = lost.data.start();
+        assert_eq!(stored(&state), unmarked);
+        state.restore_backup().unwrap();
+        let result = told(&state);
+        set_read_only(&copy, false);
+        assert_eq!(result, Some(message::restored()));
+        lost.assert_restored(state);
+    }
+
+    #[test]
+    fn restore_is_refused_during_a_scan() {
+        let lost = Lost::new();
+        let state = Arc::new(lost.start());
+        let copy = bytes(&lost.data.copy());
+        in_the_middle_of_a_scan(&state, || {
+            let refused = Err(message::WORKING);
+            assert_eq!(in_time(&state, AppState::restore_backup), refused);
+            assert_eq!(in_time(&state, AppState::replace_backup), refused);
+            // 차이는 훑는 동안에도 볼 수 있다.
+            assert!(in_time(&state, AppState::choice).is_ok());
+        });
+        assert_eq!(told(&state), Some(message::scan_done(false)));
+        assert_eq!(names(&state), ["x.txt", "y.txt"]);
+        assert!(bytes(&lost.data.copy()) == copy);
+        assert!(state.status().can_choose);
+    }
+
+    #[test]
+    fn nothing_is_changed_without_a_kept_backup() {
+        let data = Data::with_backup();
+        let state = data.start();
+        let conn = data.open();
+        conn.execute("UPDATE files SET memo = ''", []).unwrap();
+        let copy = bytes(&data.copy());
+        for call in [AppState::restore_backup, AppState::replace_backup] {
+            assert_eq!(call(&state), Ok(()));
+            assert_eq!(told(&state), Some(message::nothing_to_choose()));
+            assert!(bytes(&data.copy()) == copy);
+        }
+        assert_eq!(state.choice(), Err(message::nothing_to_choose().text));
+        assert_eq!(AppState::new().restore_backup(), Err(message::NOT_READY));
+    }
+
+    /// 바꾸는 동안 검색과 열기는 옛 목록과 새 목록을 섞어 보지 않게 기다린다.
+    #[test]
+    fn readers_wait_while_the_backup_is_settled() {
+        let lost = Lost::new();
+        let state = lost.start();
+        for (job, progress) in [
+            (Job::Restore, message::RESTORING),
+            (Job::Replace, message::REPLACING),
+        ] {
+            let mut seen = None;
+            let change = |_: &mut Connection, _: &Path| {
+                let status = state.status();
+                assert!(status.busy && !status.can_cancel && status.count.is_none());
+                assert_eq!(status.progress, progress);
+                assert!(status.progress.contains("취소할 수 없습니다"));
+                assert_eq!(state.start_scan(), Err(message::WORKING));
+                seen = Some(matches!(
+                    state.reader.try_lock(),
+                    Err(TryLockError::WouldBlock)
+                ));
+                Ok(())
+            };
+            state.settle(job, change).unwrap();
+            assert_eq!(seen, Some(true));
+            assert!(!told(&state).unwrap().failed);
+        }
+    }
+
+    /// 실패하거나 패닉해도 DB와 사본은 그대로고, 다시 고를 수 있다.
+    #[test]
+    fn failed_or_panicked_change_keeps_both_sides() {
+        let lost = Lost::new();
+        let state = lost.start();
+        let (before, copy) = (rows(&state), bytes(&lost.data.copy()));
+        let folders = folder_paths(&state);
+        for job in [Job::Restore, Job::Replace] {
+            for panics in [false, true] {
+                let change = |conn: &mut Connection, _: &Path| {
+                    let tx = conn.transaction()?;
+                    tx.execute("DELETE FROM files", [])?;
+                    assert!(!panics, "테스트가 낸 패닉");
+                    Err(Error::NoBackup)
+                };
+                assert_eq!(state.settle(job, change), Ok(()));
+                let shown = told(&state).unwrap();
+                assert!(shown.failed, "{shown:?}");
+                assert_eq!(shown == message::job_crashed(), panics, "{shown:?}");
+                assert_eq!(rows(&state), before);
+                assert_eq!(folder_paths(&state), folders);
+                assert_eq!(state.scan_report().unseen.len(), 1);
+                assert!(bytes(&lost.data.copy()) == copy);
+                assert!(state.status().can_choose);
+            }
+        }
+        // 되살렸는지 알 수 없는 실패면 옛 번호를 쓰지 않는다.
+        assert_eq!(state.status().epoch, 2);
+        state.restore_backup().unwrap();
+        assert_eq!(told(&state), Some(message::restored()));
+        lost.assert_restored(state);
+    }
+
+    /// 다른 프로그램이 사본을 쓰고 있으면 어느 쪽도 바꾸지 않는다.
+    #[test]
+    fn locked_copy_is_not_replaced() {
+        let lost = Lost::new();
+        let state = lost.start();
+        let (before, copy) = (rows(&state), bytes(&lost.data.copy()));
+        let other = Connection::open(lost.data.copy()).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(state.choice().is_ok());
+        state.replace_backup().unwrap();
+        let failed = told(&state).unwrap();
+        assert!(failed.failed, "{failed:?}");
+        assert!(failed.text.contains("다른 프로그램이"), "{failed:?}");
+        other.execute_batch("ROLLBACK").unwrap();
+        drop(other);
+        assert_eq!(rows(&state), before);
+        assert!(bytes(&lost.data.copy()) == copy);
+        assert!(state.status().can_choose);
+        state.restore_backup().unwrap();
+        lost.assert_restored(state);
+    }
+
+    /// 묻는 사이에 사본이 손상되면 고를 수 없고, 손상된 사본도 덮어쓰지 않는다.
+    #[test]
+    fn damaged_copy_is_neither_restored_nor_replaced() {
+        for (call, failed) in [
+            (
+                AppState::restore_backup as fn(&AppState) -> _,
+                message::restore_failed as fn(&Error) -> Told,
+            ),
+            (AppState::replace_backup, message::replace_failed),
+        ] {
+            let lost = Lost::new();
+            let state = lost.start();
+            let before = rows(&state);
+            Data::damage_after_first_page(&lost.data.copy());
+            let copy = bytes(&lost.data.copy());
+            let refused = message::choice_failed(&Error::DamagedBackup).text;
+            assert_eq!(state.choice(), Err(refused));
+
+            assert_eq!(call(&state), Ok(()));
+            assert_eq!(told(&state), Some(failed(&Error::DamagedBackup)));
+            assert_eq!(rows(&state), before);
+            assert!(bytes(&lost.data.copy()) == copy);
+            // 이제 알림은 손상된 사본을 어떻게 할지 알려 준다.
+            let expected = message::backup_failed(&Error::DamagedBackup);
+            assert_eq!(notice(&state), Some(expected));
+            assert!(!state.status().can_choose);
+        }
+    }
+
+    /// 고르는 사이에 지금 DB가 손상된 것을 알면 막고, 사본을 덮어쓰지 않는다.
+    #[test]
+    fn damaged_db_does_not_replace_the_copy() {
+        for call in [
+            (|state: &AppState| state.replace_backup().map_err(String::from))
+                as fn(&AppState) -> Result<(), String>,
+            |state| state.restore_backup().map_err(String::from),
+            |state| state.choice().map(drop).or(Ok(())),
+        ] {
+            let lost = Lost::new();
+            // 켜고 끄면 -wal이 DB에 합쳐진다.
+            drop(lost.start());
+            let state = lost.data.start();
+            Data::damage_after_first_page(&lost.data.db());
+            let before = (bytes(&lost.data.db()), bytes(&lost.data.copy()));
+            assert_eq!(call(&state), Ok(()));
+            let expected = message::open_failed(&Error::DamagedDatabase, true);
+            assert_eq!(problem(&state), expected);
+            assert!(!state.status().can_choose && !state.status().busy);
+            assert!(lock(&state.reader).is_none() && lock(&state.writer).is_none());
+            drop(state);
+            assert!((bytes(&lost.data.db()), bytes(&lost.data.copy())) == before);
+        }
+    }
+
+    /// 바꾸다 난 오류가 지금 DB의 손상 때문이면 알리기만 하고 계속 쓰게 두지 않는다.
+    #[test]
+    fn db_damaged_during_the_change_blocks() {
+        for job in [Job::Restore, Job::Replace] {
+            let lost = Lost::new();
+            drop(lost.start());
+            let state = lost.data.start();
+            let copy = bytes(&lost.data.copy());
+            let change = |conn: &mut Connection, _: &Path| {
+                conn.execute_batch("PRAGMA shrink_memory")?;
+                Data::damage_after_first_page(&lost.data.db());
+                Err(Error::NoBackup)
+            };
+            assert_eq!(state.settle(job, change), Ok(()));
+            let expected = message::open_failed(&Error::DamagedDatabase, true);
+            assert_eq!(problem(&state), expected);
+            assert!(bytes(&lost.data.copy()) == copy);
+        }
+    }
+
+    /// 화면이 읽는 이름이 바뀌면 app.js도 함께 고쳐야 한다.
+    #[test]
+    fn choice_has_the_fields_the_page_reads() {
+        let lost = Lost::new();
+        let choice = serde_json::to_value(lost.start().choice().unwrap()).unwrap();
+        let keys = |value: &serde_json::Value| -> Vec<String> {
+            value.as_object().unwrap().keys().cloned().collect()
+        };
+        assert_eq!(keys(&choice), ["about", "later", "replace", "restore"]);
+        for way in ["restore", "replace"] {
+            let way = &choice[way];
+            assert_eq!(keys(way), ["body", "confirm", "openFolder", "steps"]);
+            assert!(way["confirm"].is_array() && way["openFolder"] == false);
+        }
+    }
+
     /// 화면이 읽는 이름이 바뀌면 app.js도 함께 고쳐야 한다.
     #[test]
     fn status_has_the_fields_the_page_reads() {
@@ -1999,6 +2614,8 @@ mod tests {
                 "told": null,
                 "folders": [],
                 "listVersion": 0,
+                "epoch": 0,
+                "canChoose": false,
                 "removeDetail": message::REMOVE_DETAIL,
                 "report": { "version": 0, "unseen": null, "unsure": null },
                 "notice": null,
@@ -2040,6 +2657,7 @@ mod tests {
             serde_json::json!({
                 "files": [{
                     "id": 1,
+                    "epoch": 0,
                     "name": "<i>.txt",
                     "folder": gone.join("a.txt"),
                     "size": "0바이트",
