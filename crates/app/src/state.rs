@@ -3141,6 +3141,17 @@ mod tests {
         assert_eq!(tags(&state, 1, new), ["계약", "새 태그", "중요"]);
     }
 
+    /// 창을 닫기 전에 물을지는 화면이 마지막으로 알린 값으로 정한다.
+    #[test]
+    fn unsaved_text_is_remembered_until_told_otherwise() {
+        let state = AppState::new();
+        assert!(!state.has_unsaved());
+        state.set_unsaved(true);
+        assert!(state.has_unsaved());
+        state.set_unsaved(false);
+        assert!(!state.has_unsaved());
+    }
+
     #[test]
     fn memo_is_saved_as_written() {
         let data = Data::new();
