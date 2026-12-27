@@ -75,3 +75,77 @@ fn identifier_is_fixed() {
     let mutex = format!(r#"w!(r"Local\{identifier}")"#);
     assert!(include_str!("../src/native.rs").contains(&mutex));
 }
+
+// `;`로 시작하는 주석과 빈 줄을 뺀 줄.
+fn installer_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with(';'))
+        .collect()
+}
+
+// SPEC-20261227-windows-installer AC-6
+#[test]
+fn installer_settings_are_the_agreed_ones() {
+    let bundle = &config()["bundle"];
+    assert_eq!(bundle["active"], false);
+    assert_eq!(bundle["publisher"], "LEEJOOPIL");
+    assert_eq!(
+        bundle["windows"],
+        json!({
+            "webviewInstallMode": { "type": "embedBootstrapper" },
+            "allowDowngrades": false,
+            "nsis": {
+                "installMode": "currentUser",
+                "languages": ["Korean"],
+                "installerHooks": "installer/hooks.nsh",
+                "customLanguageFiles": { "Korean": "installer/Korean.nsh" }
+            }
+        })
+    );
+}
+
+// SPEC-20261227-windows-installer AC-6
+// 이 한 줄이 없으면 제거할 때 태그와 메모가 지워질 수 있다.
+#[test]
+fn uninstaller_never_deletes_app_data() {
+    assert_eq!(
+        installer_lines(include_str!("../installer/hooks.nsh")),
+        [
+            "!macro NSIS_HOOK_PREUNINSTALL",
+            "StrCpy $DeleteAppDataCheckboxState 0",
+            "!macroend"
+        ]
+    );
+}
+
+// SPEC-20261227-windows-installer AC-6
+#[test]
+fn installer_tells_what_happens_to_memos() {
+    let config = config();
+    let name = config["productName"].as_str().unwrap();
+    let lines = installer_lines(include_str!("../installer/Korean.nsh"));
+    assert!(lines.iter().all(|line| !line.contains(name)));
+    let text = |key: &str| {
+        let start = format!("LangString {key} ${{LANG_KOREAN}} ");
+        let found: Vec<_> = lines
+            .iter()
+            .filter_map(|line| line.strip_prefix(&start))
+            .collect();
+        assert_eq!(found.len(), 1, "{key}");
+        found[0]
+    };
+    assert_eq!(
+        text("deleteAppData"),
+        r#""태그와 메모는 지우지 않습니다(선택해도 PC에 남음)""#
+    );
+    let running = text("appRunningOkKill");
+    for part in [
+        "{{product_name}}",
+        "'확인'을 누르면",
+        "저장하지 않은 메모는 사라집니다",
+        "'취소'를 누르",
+    ] {
+        assert!(running.contains(part), "{part}: {running}");
+    }
+}
