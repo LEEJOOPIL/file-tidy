@@ -61,7 +61,50 @@ fn no_remote_address() {
 
 /// 화면에서 값을 받는 명령과, 화면이 넘기는 모양, 명령이 받는 값. 경로는 어디에도 없다.
 /// 파일을 여는 명령은 확인 여부도 그대로 적어, 묻지 않고 확인했다고 하는 것이 드러나게 한다.
-const WITH_VALUES: [(&str, &[&str], &[&str]); 11] = [
+const WITH_VALUES: [(&str, &[&str], &[&str]); 21] = [
+    (
+        "tidy_contents",
+        &["{ id, epoch }"],
+        &["id: i64", "epoch: u64"],
+    ),
+    // `parent`가 없으면 맨 위에 만든다.
+    (
+        "create_tidy_folder",
+        &["{ parent, epoch, name }"],
+        &["parent: Option<i64>", "epoch: u64", "name: String"],
+    ),
+    (
+        "rename_tidy_folder",
+        &["{ id, epoch, name }"],
+        &["id: i64", "epoch: u64", "name: String"],
+    ),
+    (
+        "tidy_folder_size",
+        &["{ id, epoch }"],
+        &["id: i64", "epoch: u64"],
+    ),
+    (
+        "delete_tidy_folder",
+        &["{ id, epoch }"],
+        &["id: i64", "epoch: u64"],
+    ),
+    (
+        "create_note",
+        &["{ folder, epoch, title }"],
+        &["folder: i64", "epoch: u64", "title: String"],
+    ),
+    ("read_note", &["{ id, epoch }"], &["id: i64", "epoch: u64"]),
+    // `old`와 `text`는 제목과 본문이다.
+    (
+        "save_note",
+        &["{ id, epoch, old, text }"],
+        &["id: i64", "epoch: u64", "old: NoteText", "text: NoteText"],
+    ),
+    (
+        "delete_note",
+        &["{ id, epoch }"],
+        &["id: i64", "epoch: u64"],
+    ),
     (
         "file_details",
         &["{ id, epoch }"],
@@ -102,6 +145,11 @@ const WITH_VALUES: [(&str, &[&str], &[&str]); 11] = [
             "{ id, epoch, confirmed: true }",
         ],
         &["id: i64", "epoch: u64", "confirmed: bool"],
+    ),
+    (
+        "unlink_file",
+        &["{ folder, id, epoch }"],
+        &["folder: i64", "id: i64", "epoch: u64"],
     ),
     (
         "show_in_folder",
@@ -193,6 +241,33 @@ fn only_the_dialogs_settle_the_backup() {
     assert!(action.contains("work(() => run(seen));"), "{action}");
 }
 
+/// 폴더와 노트를 지우는 명령은 무엇이 지워지는지 알리는 확인 창의 단추만 부른다.
+#[test]
+fn only_the_dialogs_delete_folders_and_notes() {
+    for (name, command) in [
+        ("delete-folder", "delete_tidy_folder"),
+        ("delete-note", "delete_note"),
+    ] {
+        assert_eq!(APP_JS.matches(command).count(), 1, "{name}");
+        let start = format!(r#"onPress(byId("{name}-confirm"), () => {{"#);
+        let (_, after) = APP_JS.split_once(&start).unwrap();
+        let (action, _) = after.split_once("\n});").unwrap();
+        assert!(action.contains(command), "{action}");
+        // 처음 초점은 취소에 있다.
+        let cancel = format!(r#"<button id="{name}-cancel" type="button" autofocus>취소"#);
+        assert!(INDEX_HTML.contains(&cancel), "{name}");
+    }
+}
+
+/// 검색어도 고른 태그도 없으면 폴더 목록을 보이고 찾지 않는다.
+#[test]
+fn search_needs_a_query_or_a_tag() {
+    assert_eq!(APP_JS.matches(r#"invoke("search""#).count(), 1);
+    let (_, body) = APP_JS.split_once("async function searchNow() {").unwrap();
+    let (before, _) = body.split_once(r#"invoke("search""#).unwrap();
+    assert!(before.contains("if (!isSearching()) {"), "{before}");
+}
+
 /// 명령이 화면에서 받는 값은 정해 둔 것뿐이다. 나머지 인자는 Tauri가 채우고 화면의 값을
 /// 받지 않는 타입이어야 한다.
 #[test]
@@ -227,10 +302,10 @@ fn commands_take_only_the_agreed_values() {
     }
 }
 
-/// 폭과 검색어의 길이는 두 곳에 적혀 있다.
+/// 검색어의 길이와 한 번에 보이는 수는 두 곳에 적혀 있다. 폭은 style.css에만 있다.
 #[test]
 fn numbers_written_twice_are_the_same() {
-    assert!(APP_JS.contains(r#"matchMedia("(min-width: 801px)")"#));
+    assert!(!APP_JS.contains("matchMedia"));
     assert!(FILES[2].1.contains("@media (max-width: 800px)"));
     assert!(INDEX_HTML.contains(r#"maxlength="200""#));
     assert!(include_str!("../src/state.rs").contains("const MAX_QUERY: usize = 200;"));
@@ -238,10 +313,17 @@ fn numbers_written_twice_are_the_same() {
     assert!(include_str!("../src/state.rs").contains("const PAGE: usize = 100;"));
 }
 
-/// 한도를 넘은 태그와 메모를 말없이 자르지 않는다. 프로그램이 거부하고 이유를 알린다.
+/// 한도를 넘은 태그, 메모, 이름, 노트를 말없이 자르지 않는다. 프로그램이 거부하고 이유를
+/// 알린다.
 #[test]
 fn long_text_is_not_cut() {
-    for start in [r#"<input id="tag-name""#, r#"<textarea id="memo""#] {
+    for start in [
+        r#"<input id="tag-name""#,
+        r#"<textarea id="memo""#,
+        r#"<input id="name-box""#,
+        r#"<input id="note-title""#,
+        r#"<textarea id="note-body""#,
+    ] {
         let (_, input) = INDEX_HTML.split_once(start).unwrap();
         let (input, _) = input.split_once('>').unwrap();
         assert!(!input.contains("maxlength"), "{input}");

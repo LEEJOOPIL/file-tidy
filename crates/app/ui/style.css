@@ -9,6 +9,7 @@
   --notice-line: #9a6700;
   --button-back: #f6f8fa;
   --button-line: #6e7781;
+  --chosen: #dbeafe;
   --focus: #0b5cad;
 }
 
@@ -22,6 +23,7 @@
     --notice-line: #d9a93a;
     --button-back: #2b3037;
     --button-line: #8b949e;
+    --chosen: #1f3a5f;
     --focus: #7db8ff;
   }
 }
@@ -30,41 +32,58 @@
   box-sizing: border-box;
 }
 
+/* 아래에서 display를 정한 것도 감출 수 있게 한다. */
+[hidden] {
+  display: none !important;
+}
+
 body {
   margin: 0;
   background: var(--back);
   color: var(--text);
-  font: 16px/1.6 "Malgun Gothic", "Apple SD Gothic Neo", system-ui, sans-serif;
+  font: 15px/1.5 "Malgun Gothic", "Apple SD Gothic Neo", system-ui, sans-serif;
   /* 띄어쓰기에서 줄을 바꾸고, 긴 경로는 중간에서도 끊는다. */
   word-break: keep-all;
   overflow-wrap: anywhere;
 }
 
-header {
-  padding: 12px 24px;
-  border-bottom: 1px solid var(--line);
+/* 창을 꽉 채우고, 세 칸이 각각 안에서 스크롤한다. */
+.ready {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
 }
 
-h1 {
+/* 화면 낭독기만 읽는다. */
+.for-reader {
+  position: absolute;
+  width: 1px;
+  height: 1px;
   margin: 0;
-  font-size: 1.125rem;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 h2 {
   margin: 0 0 8px;
-  font-size: 1.25rem;
+  font-size: 1.125rem;
   line-height: 1.4;
 }
 
 h3 {
-  margin: 16px 0 4px;
-  padding-top: 16px;
+  margin: 12px 0 4px;
+  padding-top: 12px;
   border-top: 1px solid var(--line);
   font-size: 1rem;
 }
 
 p {
   margin: 0 0 8px;
+}
+
+p:empty {
+  margin: 0;
 }
 
 ol {
@@ -76,453 +95,19 @@ li {
   margin-bottom: 4px;
 }
 
-main {
-  max-width: 720px;
-  padding: 24px;
-}
-
-/* 넓으면 폴더를 왼쪽에 두고, 나머지는 오른쪽에 위에서부터 쌓는다. 마지막 줄이 남는 높이를
-   모두 가져가 폴더가 많아도 검색칸과 결과 사이가 벌어지지 않는다. */
-.with-folders main {
-  display: grid;
-  grid-template-columns: minmax(0, 220px) minmax(0, 1100px);
-  grid-template-rows: auto auto 1fr;
-  gap: 8px 32px;
-  max-width: none;
-}
-
-.with-folders #folder-pane {
-  grid-row: 1 / span 3;
-  grid-column: 1;
-}
-
-.with-folders main > :not(#folder-pane) {
-  grid-column: 2;
-}
-
-#folder-pane h2,
-#report h2 {
-  font-size: 1rem;
-}
-
 summary {
-  margin-bottom: 8px;
   cursor: pointer;
 }
 
 summary h2 {
   display: inline;
-}
-
-/* 파일 정보를 보는 동안에는 폴더 대신 오른쪽에 파일 정보를 둔다. 표가 좁아지므로 파일
-   정보에 있는 크기와 날짜는 표에서 뺀다. */
-.with-details main {
-  grid-template-columns: minmax(0, 1fr) 340px;
-}
-
-.with-details #folder-pane,
-.with-details #files :is(th, td):is(:nth-child(3), :nth-child(4)) {
-  display: none;
-}
-
-.with-details main > :not(#folder-pane) {
-  grid-column: 1;
-}
-
-.with-details main > #details {
-  position: sticky;
-  top: 16px;
-  grid-row: 1 / span 3;
-  grid-column: 2;
-  align-self: start;
-  max-height: calc(100vh - 32px);
-  padding: 16px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  overflow-y: auto;
-}
-
-#details-head,
-#new-tag {
-  display: flex;
-  gap: 8px;
-  align-items: start;
-  justify-content: space-between;
-}
-
-#details-head h2 {
-  font-size: 1.125rem;
-}
-
-#details button {
-  flex: none;
-  margin: 0;
-  padding: 4px 12px;
-}
-
-#details-folder,
-#details-about,
-#tag-help,
-#memo-help,
-#move-help {
-  color: var(--quiet);
-  font-size: 0.875rem;
-}
-
-#move-help {
-  margin-top: 16px;
-  padding-top: 16px;
-  border-top: 1px solid var(--line);
-}
-
-#tags {
-  margin: 0 0 8px;
-  padding: 0;
-  list-style: none;
-}
-
-#tags li {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  justify-content: space-between;
-}
-
-#tag-name,
-#memo {
-  flex: 1;
-  width: 100%;
-  min-width: 0;
-  margin-bottom: 4px;
-  padding: 4px 10px;
-  border: 1px solid var(--button-line);
-  border-radius: 6px;
-  background: var(--back);
-  color: var(--text);
-  font: inherit;
-}
-
-#memo {
-  display: block;
-  resize: vertical;
-}
-
-/* 더는 저장할 수 없는 글은 복사만 할 수 있다. */
-#tag-name:read-only,
-#memo:read-only {
-  border-style: dashed;
-}
-
-#memo-help {
-  margin-top: 4px;
-}
-
-/* 태그가 많아도 검색 결과가 밀려나지 않게 안에서 스크롤한다. 안쪽 여백은 초점 테두리가 잘리지
-   않게 한다. */
-#filter-tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 16px;
-  max-height: 30vh;
-  margin-bottom: 8px;
-  padding: 6px;
-  overflow-y: auto;
-}
-
-#filter-tags input {
-  margin: 0 6px 0 0;
-}
-
-#picked {
-  display: flex;
-  gap: 12px;
-  align-items: start;
-}
-
-#picked[hidden] {
-  display: none;
-}
-
-#picked p {
-  margin: 0;
-}
-
-#picked button {
-  flex: none;
-  padding: 0 10px;
-}
-
-#query {
-  width: 100%;
-  margin-bottom: 8px;
-  padding: 10px 14px;
-  border: 2px solid var(--button-line);
-  border-radius: 8px;
-  background: var(--back);
-  color: var(--text);
-  font: inherit;
-  font-size: 1.125rem;
-}
-
-#query::placeholder {
-  color: var(--quiet);
-  opacity: 1;
-}
-
-#query-help,
-#filter-help {
-  color: var(--quiet);
-  font-size: 0.875rem;
-}
-
-#files {
-  width: 100%;
-  margin-bottom: 16px;
-  border-collapse: collapse;
-  table-layout: fixed;
-}
-
-#files th,
-#files td {
-  padding: 8px;
-  border-bottom: 1px solid var(--line);
-  text-align: start;
-  vertical-align: top;
-}
-
-#files thead th {
-  border-bottom-color: var(--button-line);
-  color: var(--quiet);
-  font-size: 0.875rem;
-}
-
-#files thead th:nth-child(3) {
-  width: 92px;
-}
-
-#files thead th:nth-child(4) {
-  width: 112px;
-}
-
-#files thead th:nth-child(5) {
-  width: 132px;
-}
-
-#files .folder,
-#files .size,
-#files .day {
-  color: var(--quiet);
-  font-size: 0.875rem;
-}
-
-#files button {
-  margin: 0 6px 4px 0;
-  padding: 2px 10px;
-  font-size: 0.875rem;
-}
-
-.mark {
-  display: inline-block;
-  padding: 0 6px;
-  border: 1px solid var(--notice-line);
-  border-radius: 4px;
-  background: var(--notice-back);
-  font-size: 0.8125rem;
-  font-weight: normal;
-}
-
-#not-opened {
-  display: flex;
-  position: sticky;
-  bottom: 0;
-  gap: 12px;
-  align-items: start;
-  justify-content: space-between;
-  padding: 12px;
-  border: 1px solid var(--button-line);
-  border-left: 6px solid var(--notice-line);
-  background: var(--notice-back);
-}
-
-#not-opened[hidden] {
-  display: none;
-}
-
-#not-opened p {
-  margin: 0;
-}
-
-#not-opened bdi {
-  font-weight: bold;
-}
-
-#not-opened button {
-  flex: none;
-  margin: 0;
-  padding: 4px 12px;
-}
-
-#folders,
-.places {
-  margin: 0 0 16px;
-  padding: 0;
-  list-style: none;
-}
-
-/* 좁으면 검색칸 아래에 폴더를 접어 둔다. 폴더가 많아도 아래의 진행과 [취소]가 밀려나지
-   않게 폴더 목록 안에서 스크롤한다. 안쪽 여백은 단추의 초점 테두리가 잘리지 않게 한다.
-   폭은 app.js와 같아야 한다. */
-@media (max-width: 800px) {
-  .with-folders main {
-    display: block;
-    padding: 16px;
-  }
-
-  .with-details #search,
-  .with-details #results {
-    display: none;
-  }
-
-  .with-details main > #details {
-    position: static;
-    max-height: none;
-  }
-
-  #folder-pane {
-    margin-bottom: 8px;
-  }
-
-  #folders {
-    max-height: 30vh;
-    margin: 0 -6px;
-    padding: 0 6px;
-    border-bottom: 1px solid var(--button-line);
-    overflow-y: auto;
-  }
-}
-
-/* 더 좁으면 표 대신 파일마다 이름, 위치, 크기와 날짜, 단추를 위에서부터 쌓는다. */
-@media (max-width: 640px) {
-  #files,
-  #files tbody,
-  #files tr,
-  #files .name,
-  #files .folder,
-  #files .actions {
-    display: block;
-  }
-
-  /* 이름표는 화면 낭독기만 읽게 남긴다. */
-  #files thead {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-  }
-
-  #files tr {
-    padding: 8px 0;
-    border-bottom: 1px solid var(--line);
-  }
-
-  #files tbody th,
-  #files td {
-    padding: 0;
-    border: 0;
-  }
-
-  #files .size,
-  #files .day {
-    display: inline-block;
-    margin-inline-end: 12px;
-  }
-
-  #files .actions {
-    margin-top: 4px;
-  }
-}
-
-#folders li,
-.places li {
-  padding: 8px 0;
-  border-bottom: 1px solid var(--line);
-}
-
-#folders li {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  justify-content: space-between;
-}
-
-#folders button {
-  flex: none;
-  margin: 0;
-  padding: 4px 12px;
-}
-
-.places p {
-  margin: 0;
-  color: var(--quiet);
-}
-
-#progress,
-#count {
-  color: var(--quiet);
-}
-
-p:empty {
-  margin: 0;
-}
-
-#failed:not(:empty),
-#search-failed:not(:empty),
-#edit-blocked:not(:empty),
-#tag-failed:not(:empty),
-#memo-failed:not(:empty) {
-  padding: 8px 12px;
-  border-left: 6px solid var(--notice-line);
-  background: var(--notice-back);
-}
-
-#report {
-  margin-top: 16px;
-}
-
-dialog {
-  width: min(480px, calc(100% - 32px));
-  max-height: calc(100% - 32px);
-  padding: 24px;
-  border: 1px solid var(--button-line);
-  border-radius: 6px;
-  background: var(--back);
-  color: var(--text);
-}
-
-#backup-dialog {
-  width: min(600px, calc(100% - 32px));
-}
-
-#notice:not(:empty) {
-  padding: 16px 24px;
-  border-bottom: 1px solid var(--line);
-  border-left: 6px solid var(--notice-line);
-  background: var(--notice-back);
-}
-
-#notice h2 {
-  font-size: 1rem;
-}
-
-#notice > * {
-  max-width: 720px;
+  font-size: 0.9375rem;
 }
 
 button {
   max-width: 100%;
-  margin-bottom: 8px;
-  padding: 8px 16px;
+  margin: 0 4px 8px 0;
+  padding: 4px 12px;
   border: 1px solid var(--button-line);
   border-radius: 6px;
   background: var(--button-back);
@@ -546,4 +131,710 @@ button[aria-disabled="true"] {
 :focus-visible {
   outline: 3px solid var(--focus);
   outline-offset: 2px;
+}
+
+input:not([type="checkbox"]),
+textarea {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  margin-bottom: 8px;
+  padding: 4px 10px;
+  border: 1px solid var(--button-line);
+  border-radius: 6px;
+  background: var(--back);
+  color: var(--text);
+  font: inherit;
+}
+
+textarea {
+  resize: vertical;
+}
+
+/* 더는 저장할 수 없는 글은 복사만 할 수 있다. */
+input:read-only:not([type="checkbox"]),
+textarea:read-only {
+  border-style: dashed;
+}
+
+/* 위쪽: 이동, 현재 위치, 검색, 만들기. */
+#bar {
+  flex: none;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+#moving,
+#making {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  align-items: center;
+}
+
+#bar button {
+  flex: none;
+  margin: 0;
+}
+
+#place {
+  flex: 1 1 200px;
+  min-width: 0;
+  max-height: 20vh;
+  /* 안쪽 여백은 초점 테두리가 잘리지 않게 한다. */
+  padding: 5px;
+  overflow-y: auto;
+}
+
+#path {
+  display: flex;
+  flex-wrap: wrap;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+#path li {
+  margin: 0;
+}
+
+#path li + li::before {
+  color: var(--quiet);
+  content: ">";
+}
+
+#path button {
+  padding: 0 6px;
+  border-color: transparent;
+  background: none;
+  text-align: start;
+}
+
+#path button:hover {
+  border-color: var(--button-line);
+}
+
+#path [aria-current] {
+  font-weight: bold;
+}
+
+#search {
+  flex: 0 1 270px;
+}
+
+#query {
+  margin: 0;
+}
+
+#query::placeholder {
+  color: var(--quiet);
+  opacity: 1;
+}
+
+#making {
+  margin-top: 6px;
+}
+
+#note-place {
+  margin: 0;
+  color: var(--quiet);
+  font-size: 0.875rem;
+}
+
+#tag-filter {
+  margin-inline-start: auto;
+}
+
+/* 펼치면 한 줄을 모두 쓴다. */
+#tag-filter[open] {
+  flex-basis: 100%;
+}
+
+#filter-help,
+#filter-none {
+  margin: 0;
+  color: var(--quiet);
+  font-size: 0.875rem;
+}
+
+/* 태그가 많아도 아래의 목록이 밀려나지 않게 안에서 스크롤한다. */
+#filter-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  max-height: 20vh;
+  padding: 6px;
+  overflow-y: auto;
+}
+
+#filter-tags input {
+  margin: 0 6px 0 0;
+}
+
+#picked {
+  display: flex;
+  gap: 12px;
+  align-items: start;
+  margin-top: 6px;
+}
+
+#picked p {
+  margin: 0;
+}
+
+#picked button {
+  padding: 0 10px;
+}
+
+#query-hint:not(:empty) {
+  margin: 6px 0 0;
+}
+
+/* 세 칸. */
+.ready main {
+  display: grid;
+  flex: 1;
+  grid-template-columns: 220px minmax(0, 1fr) 300px;
+  grid-template-rows: minmax(0, 1fr);
+  min-height: 0;
+}
+
+#side,
+#middle,
+#details {
+  min-width: 0;
+  overflow-y: auto;
+}
+
+#side {
+  display: flex;
+  flex-direction: column;
+  border-inline-end: 1px solid var(--line);
+}
+
+#middle {
+  padding: 8px;
+}
+
+#details {
+  padding: 12px;
+}
+
+.ready #details {
+  border-inline-start: 1px solid var(--line);
+}
+
+/* 폴더 트리. */
+#tree {
+  flex: 1 0 auto;
+  margin: 0;
+  padding: 8px 6px;
+  list-style: none;
+}
+
+#tree li {
+  margin: 0;
+}
+
+#tree ul {
+  margin: 0;
+  padding-inline-start: 14px;
+  list-style: none;
+}
+
+/* 아주 깊은 폴더도 이름이 보이게 더는 들여 쓰지 않는다. */
+#tree ul ul ul ul ul ul ul ul {
+  padding-inline-start: 0;
+}
+
+.row {
+  display: flex;
+  gap: 4px;
+  align-items: start;
+  padding: 3px 4px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.row bdi {
+  min-width: 0;
+}
+
+.row:hover {
+  background: var(--button-back);
+}
+
+[aria-selected="true"] > .row {
+  background: var(--chosen);
+  /* 색만으로 나타내지 않는다. */
+  font-weight: bold;
+}
+
+#tree li:focus-visible {
+  outline: none;
+}
+
+#tree li:focus-visible > .row {
+  outline: 3px solid var(--focus);
+  outline-offset: -1px;
+}
+
+.toggle {
+  flex: none;
+  width: 18px;
+  height: 22px;
+  color: var(--quiet);
+  text-align: center;
+}
+
+[aria-expanded="false"] > .row > .toggle::before {
+  content: "▸";
+}
+
+[aria-expanded="true"] > .row > .toggle::before {
+  content: "▾";
+}
+
+/* 폴더, 노트, 파일의 그림. 이름 앞의 글자와 같은 높이다. */
+.icon {
+  display: inline-block;
+  position: relative;
+  flex: none;
+  width: 16px;
+  height: 12px;
+  margin: 6px 2px 0 0;
+  border: 1.5px solid var(--quiet);
+  border-radius: 2px;
+}
+
+.icon.folder {
+  border-color: var(--notice-line);
+  background: var(--notice-back);
+}
+
+.icon.folder::before {
+  position: absolute;
+  top: -4px;
+  left: -1.5px;
+  width: 7px;
+  height: 3px;
+  border-radius: 2px 2px 0 0;
+  background: var(--notice-line);
+  content: "";
+}
+
+.icon.note,
+.icon.file {
+  width: 12px;
+  height: 15px;
+  margin: 0 4px 0 2px;
+}
+
+.icon.note {
+  border-color: var(--focus);
+}
+
+.icon.note::before {
+  position: absolute;
+  inset: 2px 1.5px auto;
+  height: 6px;
+  border-block: 1.5px solid var(--focus);
+  content: "";
+}
+
+/* 가운데의 두 표. */
+#empty {
+  padding: 8px;
+  color: var(--quiet);
+}
+
+#empty:empty {
+  padding: 0;
+}
+
+table {
+  width: 100%;
+  margin-bottom: 8px;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+th,
+td {
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--line);
+  text-align: start;
+  vertical-align: top;
+}
+
+thead th {
+  border-bottom-color: var(--button-line);
+  color: var(--quiet);
+  font-size: 0.8125rem;
+}
+
+tbody th {
+  font-weight: normal;
+}
+
+#items .icon {
+  vertical-align: -2px;
+}
+
+#items .icon.folder {
+  margin-top: 0;
+  vertical-align: -1px;
+}
+
+#items thead th:nth-child(2) {
+  width: 112px;
+}
+
+#items thead th:nth-child(3) {
+  width: 84px;
+}
+
+#items tbody tr,
+#files tbody tr {
+  cursor: default;
+}
+
+tbody tr:hover {
+  background: var(--button-back);
+}
+
+#items tr[aria-selected="true"] {
+  background: var(--chosen);
+  box-shadow: inset 3px 0 var(--focus);
+}
+
+#items tr:focus-visible {
+  outline-offset: -3px;
+}
+
+.folder:not(.icon),
+.size,
+.day {
+  color: var(--quiet);
+  font-size: 0.875rem;
+}
+
+#files .name {
+  font-weight: bold;
+}
+
+#files thead th:nth-child(3) {
+  width: 84px;
+}
+
+#files thead th:nth-child(4) {
+  width: 112px;
+}
+
+#files thead th:nth-child(5) {
+  width: 124px;
+}
+
+#files button {
+  margin: 0 4px 4px 0;
+  padding: 1px 8px;
+  font-size: 0.875rem;
+}
+
+.mark {
+  display: inline-block;
+  padding: 0 6px;
+  border: 1px solid var(--notice-line);
+  border-radius: 4px;
+  background: var(--notice-back);
+  font-size: 0.8125rem;
+  font-weight: normal;
+}
+
+#not-opened {
+  display: flex;
+  position: sticky;
+  bottom: 0;
+  gap: 12px;
+  align-items: start;
+  justify-content: space-between;
+  padding: 8px 12px;
+  border: 1px solid var(--button-line);
+  border-left: 6px solid var(--notice-line);
+  background: var(--notice-back);
+}
+
+#not-opened p {
+  margin: 0;
+}
+
+#not-opened bdi {
+  font-weight: bold;
+}
+
+#not-opened button {
+  flex: none;
+  margin: 0;
+}
+
+/* 오른쪽. */
+#nothing,
+#details-folder,
+#details-about,
+#tag-help,
+#memo-help,
+#note-help,
+#move-help {
+  color: var(--quiet);
+  font-size: 0.875rem;
+}
+
+#move-help {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+#tags {
+  margin: 0 0 8px;
+  padding: 0;
+  list-style: none;
+}
+
+#tags li,
+#new-tag {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+#new-tag {
+  align-items: start;
+}
+
+#tags button,
+#new-tag button {
+  flex: none;
+  margin: 0;
+}
+
+/* 원본 폴더 훑기. 트리 아래에 붙인다. */
+#folder-pane {
+  flex: none;
+  padding: 8px;
+  border-top: 1px solid var(--line);
+  font-size: 0.875rem;
+}
+
+#folder-pane[open] summary {
+  margin-bottom: 8px;
+}
+
+#scan-about,
+#count {
+  color: var(--quiet);
+}
+
+#folders,
+.places {
+  margin: 0 0 8px;
+  padding: 0;
+  list-style: none;
+}
+
+#folders li,
+.places li {
+  padding: 4px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+#folders li {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+#folders button {
+  flex: none;
+  margin: 0;
+  padding: 2px 8px;
+}
+
+.places p {
+  margin: 0;
+  color: var(--quiet);
+}
+
+#report h2 {
+  margin-top: 8px;
+  font-size: 0.9375rem;
+}
+
+/* 아래쪽의 진행과 결과. 알릴 것이 없으면 자리를 차지하지 않는다. */
+#foot {
+  flex: none;
+}
+
+#foot p {
+  margin: 0;
+}
+
+#foot p:not(:empty) {
+  padding: 4px 12px;
+  border-top: 1px solid var(--line);
+}
+
+#progress {
+  color: var(--quiet);
+}
+
+#failed:not(:empty),
+#tree-failed:not(:empty),
+#listing-failed:not(:empty),
+#search-failed:not(:empty),
+#edit-blocked:not(:empty),
+#tag-failed:not(:empty),
+#memo-failed:not(:empty),
+#note-failed:not(:empty),
+#name-failed:not(:empty) {
+  padding: 6px 10px;
+  border-left: 6px solid var(--notice-line);
+  background: var(--notice-back);
+}
+
+#problem:not(:empty) {
+  max-width: 720px;
+  padding: 24px;
+}
+
+dialog {
+  width: min(480px, calc(100% - 32px));
+  max-height: calc(100% - 32px);
+  padding: 20px;
+  border: 1px solid var(--button-line);
+  border-radius: 6px;
+  background: var(--back);
+  color: var(--text);
+}
+
+dialog button {
+  margin: 8px 4px 0 0;
+}
+
+#backup-dialog {
+  width: min(600px, calc(100% - 32px));
+}
+
+/* 안내가 길어도 아래의 세 칸이 남게 안에서 스크롤한다. */
+#notice:not(:empty) {
+  flex: none;
+  max-height: 40vh;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+  border-left: 6px solid var(--notice-line);
+  background: var(--notice-back);
+  font-size: 0.875rem;
+  overflow-y: auto;
+}
+
+#notice h2 {
+  margin-bottom: 4px;
+  font-size: 0.9375rem;
+}
+
+#notice p {
+  margin-bottom: 4px;
+}
+
+/* 표가 좁으면 오른쪽에 있는 크기와 날짜를 찾은 결과의 표에서 뺀다. */
+@media (max-width: 1100px) {
+  #files :is(th, td):is(:nth-child(3), :nth-child(4)) {
+    display: none;
+  }
+}
+
+/* 좁으면 한 단으로 쌓고 창 전체가 스크롤한다. 트리와 목록이 길어도 아래의 고른 것이 멀어지지
+   않게 각각 안에서 스크롤한다. */
+@media (max-width: 800px) {
+  .ready,
+  .ready main {
+    display: block;
+    height: auto;
+  }
+
+  #search {
+    flex: 1 1 100%;
+  }
+
+  #tree {
+    max-height: 30vh;
+    overflow-y: auto;
+  }
+
+  #side {
+    border-inline-end: 0;
+    border-bottom: 1px solid var(--line);
+    overflow-y: visible;
+  }
+
+  #middle {
+    overflow-y: visible;
+  }
+
+  #listing {
+    max-height: 45vh;
+    overflow-y: auto;
+  }
+
+  .ready #details {
+    border-inline-start: 0;
+    border-top: 1px solid var(--line);
+    overflow-y: visible;
+  }
+
+  #items thead th:nth-child(2) {
+    width: 104px;
+  }
+
+  #items thead th:nth-child(3) {
+    width: 72px;
+  }
+}
+
+/* 더 좁으면 표 대신 찾은 파일마다 이름, 위치, 단추를 위에서부터 쌓는다. */
+@media (max-width: 640px) {
+  #files,
+  #files tbody,
+  #files tr,
+  #files .name,
+  #files .folder,
+  #files .actions {
+    display: block;
+  }
+
+  /* 이름표는 화면 낭독기만 읽게 남긴다. */
+  #files thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  #files tr {
+    padding: 6px 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  #files tbody th,
+  #files td {
+    padding: 0;
+    border: 0;
+  }
+
+  #files .actions {
+    margin-top: 4px;
+  }
 }

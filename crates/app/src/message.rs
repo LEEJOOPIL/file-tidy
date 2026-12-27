@@ -9,25 +9,29 @@ use std::{
 use file_tidy_core::{
     Error,
     backup::{Comparison, Outcome},
+    organize::FolderSize,
 };
 use serde::Serialize;
+
+/// '정리한 내용'이라고 부르는 것. 백업에서는 하나씩 센다.
+const TIDIED: &str = "태그, 메모, 폴더, 노트, 폴더에 넣은 파일";
 
 pub const ALREADY_RUNNING: &str =
     "이 프로그램이 이미 켜져 있습니다. 작업 표시줄에서 창을 선택하세요.";
 pub const OPENING: &str = "파일 목록을 여는 중입니다…";
-pub const CHECKING_BACKUP: &str = "태그와 메모의 백업을 확인하는 중입니다…";
-pub const READY: &str = "마지막으로 훑은 목록에서 찾습니다. 그 뒤에 바뀐 파일은 [다시 훑기]를 눌러야 목록에 반영됩니다.";
-pub const NO_FOLDERS: &str = "아직 등록한 폴더가 없습니다. [폴더 추가]를 눌러 정리할 폴더를 고르세요. 파일은 옮기거나 고치지 않고, 내용도 읽지 않습니다.";
-pub const ADDING: &str = "폴더를 추가하는 중입니다…";
-pub const REMOVING: &str = "폴더를 목록에서 빼는 중입니다…";
-pub const SCANNING: &str = "폴더를 훑는 중입니다… 그동안에도 검색할 수 있습니다.";
+pub const CHECKING_BACKUP: &str = "정리한 내용의 백업을 확인하는 중입니다…";
+pub const READY: &str = "여기에 등록한 폴더의 파일은 마지막으로 훑은 목록에서 찾습니다. 그 뒤에 바뀐 파일은 [다시 훑기]를 눌러야 목록에 반영됩니다.";
+pub const NO_FOLDERS: &str = "등록하지 않아도 [내 정리]의 폴더와 노트를 쓸 수 있습니다. 원본 폴더를 등록하면 그 안의 모든 파일을 이름으로 찾을 수 있습니다. 파일은 옮기거나 고치지 않고, 내용도 읽지 않습니다.";
+pub const ADDING: &str = "원본 폴더를 추가하는 중입니다…";
+pub const REMOVING: &str = "원본 폴더를 목록에서 빼는 중입니다…";
+pub const SCANNING: &str = "원본 폴더를 훑는 중입니다… 그동안에도 검색할 수 있습니다.";
 pub const RESTORING: &str =
     "백업에서 되살리는 중입니다… 취소할 수 없습니다. 끝날 때까지 기다려 주세요.";
 pub const REPLACING: &str =
     "지금 상태를 백업으로 저장하는 중입니다… 취소할 수 없습니다. 끝날 때까지 기다려 주세요.";
 /// 훑은 것을 목록에 반영하는 동안에는 취소되지 않는다. 그때인지 화면은 알 수 없다.
 pub const CANCELLING: &str = "취소하는 중입니다. 느린 드라이브에서는 시간이 걸릴 수 있습니다. 이미 목록에 반영하고 있으면 취소되지 않고 훑기를 마칩니다.";
-pub const REMOVE_DETAIL: &str = "파일은 지워지지 않고 태그와 메모도 남습니다. 같은 위치에서 다시 추가하면 이어서 쓸 수 있습니다.";
+pub const REMOVE_DETAIL: &str = "원본 파일은 지워지지 않고 태그와 메모도 남습니다. [내 정리]의 폴더에 넣은 파일은 거기에 그대로 있습니다. 같은 위치에서 다시 추가하면 이어서 쓸 수 있습니다.";
 
 // 명령을 거부한 이유.
 pub const WORKING: &str = "다른 작업을 하고 있습니다. 끝난 뒤에 다시 해 주세요.";
@@ -38,7 +42,9 @@ pub const QUERY_TOO_LONG: &str = "검색어는 200자까지 쓸 수 있습니다
 pub const SLASH: &str = "폴더를 구분할 때는 / 대신 \\(₩)를 쓰세요.";
 pub const CAPPED: &str = "1,000개까지만 보여 줍니다. 검색어를 더 입력해 범위를 좁혀 주세요.";
 pub const FILE_GONE: &str = "마지막으로 훑을 때 없었음";
-const NO_FILES: &str = "등록한 폴더에서 찾은 파일이 없습니다. [다시 훑기]를 눌러 보세요.";
+/// 정리용 폴더에 넣은 파일의 원본이 지금 그 자리에 없다는 표시.
+pub const NO_ORIGINAL: &str = "원본을 찾을 수 없음";
+const NO_FILES: &str = "등록한 원본 폴더와 [내 정리]의 폴더에 파일이 없습니다.";
 const NO_FILES_YET: &str = "아직 목록에 파일이 없습니다. 훑기를 마치면 여기에 나옵니다.";
 
 // 태그와 메모 고치기.
@@ -47,19 +53,30 @@ pub const TAG_ALREADY: &str = "이미 달려 있는 태그입니다.";
 pub const TAG_TOO_LONG: &str = "태그는 100자까지 쓸 수 있습니다.";
 const BAD_TAG: &str = "태그를 한 글자 이상 입력하세요. 줄바꿈은 쓸 수 없습니다.";
 const EDIT_BUSY: &str = "목록을 고치는 중이거나 다른 프로그램이 쓰고 있어서 저장하지 못했습니다. 잠시 뒤에 다시 해 주세요.";
-const MEMO_CHANGED: &str = "저장된 메모가 그사이 바뀌어 덮어쓰지 않았습니다. 쓴 글을 복사해 둔 뒤 이 파일을 닫았다가 다시 여세요.";
-// 태그와 메모를 고칠 수 없는 이유.
-pub const EDIT_CHECKING: &str = "백업을 확인한 뒤에 태그와 메모를 고칠 수 있습니다.";
-pub const EDIT_UNDECIDED: &str = "백업을 어떻게 할지 정한 뒤에 태그와 메모를 고칠 수 있습니다. 위쪽 알림의 [결정하기]를 눌러 주세요.";
-pub const EDIT_NO_BACKUP: &str = "백업하지 못해서 태그와 메모를 고칠 수 없습니다. 위쪽 알림을 확인한 뒤 [다시 백업하기]를 눌러 주세요.";
+const MEMO_CHANGED: &str = "저장된 메모가 그사이 바뀌어 덮어쓰지 않았습니다. 쓴 글을 복사해 둔 뒤 다른 항목을 골랐다가 이 파일을 다시 고르세요.";
+// 정리한 내용을 고칠 수 없는 이유.
+pub const EDIT_CHECKING: &str = "백업을 확인한 뒤에 태그, 메모, 폴더, 노트를 고칠 수 있습니다.";
+pub const EDIT_UNDECIDED: &str = "백업을 어떻게 할지 정한 뒤에 태그, 메모, 폴더, 노트를 고칠 수 있습니다. 위쪽 알림의 [결정하기]를 눌러 주세요.";
+pub const EDIT_NO_BACKUP: &str = "백업하지 못해서 태그, 메모, 폴더, 노트를 고칠 수 없습니다. 위쪽 알림을 확인한 뒤 [다시 백업하기]를 눌러 주세요.";
+
+// 정리용 폴더와 노트.
+pub const NAME_TOO_LONG: &str = "이름과 제목은 100자까지 쓸 수 있습니다.";
+pub const RENAMED: &str = "이름을 바꿨습니다.";
+pub const FOLDER_DELETED: &str = "폴더를 지웠습니다. 원본 파일은 그대로입니다.";
+pub const NOTE_DELETED: &str = "노트를 지웠습니다.";
+pub const UNLINKED: &str = "폴더에서 뺐습니다. 원본 파일과 그 파일에 단 태그, 메모는 그대로입니다.";
+const BAD_NAME: &str = "이름이나 제목을 한 글자 이상 입력하세요. 줄바꿈은 쓸 수 없습니다.";
+const FOLDER_GONE: &str = "이 폴더가 목록에 없습니다. 목록에서 다시 골라 주세요.";
+const NOTE_GONE: &str = "이 노트가 목록에 없습니다. 쓴 글이 있으면 복사해 두세요.";
+const NOTE_CHANGED: &str = "저장된 노트가 그사이 바뀌어 덮어쓰지 않았습니다. 쓴 글을 복사해 둔 뒤 다른 항목을 골랐다가 이 노트를 다시 고르세요.";
 /// 창을 닫을 때 [예], [아니요]로 묻는 말.
 pub const CLOSE_UNSAVED: &str =
     "저장하지 않은 글이 있습니다. 지금 닫으면 그 글은 사라집니다.\n\n닫을까요?";
 
 // 파일 열기와 폴더에서 보기.
 pub const ONLY_WINDOWS: &str = "파일 열기와 폴더에서 보기는 Windows에서만 됩니다.";
-pub const LIST_CHANGED: &str = "목록이 바뀌었습니다. 다시 검색해 주세요.";
-pub const FILE_MISSING: &str = "파일을 찾을 수 없습니다. 옮겼거나 지웠거나 드라이브가 빠졌을 수 있습니다. 드라이브를 확인하고 [다시 훑기]를 눌러 주세요.";
+pub const LIST_CHANGED: &str = "목록이 바뀌었습니다. 목록에서 다시 골라 주세요.";
+pub const FILE_MISSING: &str = "파일을 찾을 수 없습니다. 옮겼거나 지웠거나 드라이브가 빠졌을 수 있습니다. 드라이브를 확인하세요. 등록한 원본 폴더의 파일이면 [다시 훑기]를 눌러 주세요.";
 pub const ONLINE_ONLY: &str = "이 파일은 PC가 아니라 온라인에 있습니다. 열면 OneDrive 같은 프로그램이 인터넷에서 내려받습니다.";
 pub const PROGRAM: &str = "프로그램을 실행할 수 있는 파일이나 바로 가기라서 여기서는 열지 않습니다. 필요하면 [폴더에서 보기]로 찾아 직접 여세요.";
 /// 문서나 데이터 파일일 수도 있어 프로그램이라고 하지 않는다.
@@ -75,7 +92,7 @@ const FILE_FORBIDDEN: &str = "이 파일이나 폴더를 열 권한이 없습니
 const OPEN_FOLDER_STEP: &str = "[데이터 폴더 열기]를 누릅니다.";
 const CLOSE_STEP: &str =
     "닫으면 이 안내가 보이지 않으니 아래 순서를 적어 두거나 사진을 찍은 뒤 이 앱을 닫습니다.";
-/// 되살릴 태그나 메모가 백업에 있는 것을 확인했을 때만 안내한다.
+/// 되살릴 내용이 백업에 있는 것을 확인했을 때만 안내한다.
 const MOVE_DB_STEPS: [&str; 4] = [
     OPEN_FOLDER_STEP,
     CLOSE_STEP,
@@ -126,10 +143,10 @@ impl Told {
 pub fn open_failed(error: &Error, has_backup: bool) -> Message {
     if error.is_damaged_db() {
         return move_db(
-            "태그와 메모가 든 파일이 손상되었습니다",
-            vec![
-                "손상된 파일에 더 쓰지 않으려고 멈췄습니다. 정리하는 파일들은 그대로입니다.".into(),
-            ],
+            "정리한 내용이 든 파일이 손상되었습니다",
+            vec![format!(
+                "손상된 파일에 더 쓰지 않으려고 멈췄습니다. 이 파일에는 {TIDIED}의 기록이 들어 있습니다. 원본 파일들은 그대로입니다."
+            )],
             has_backup,
         );
     }
@@ -176,7 +193,7 @@ pub fn db_failed(error: &Error, has_backup: bool) -> Message {
         title: "파일 목록을 쓰다가 멈췄습니다",
         body: vec![
             format!(
-                "태그와 메모가 든 파일에 문제가 있을 수 있어 멈췄습니다. 정리하는 파일들은 그대로입니다. {}",
+                "정리한 내용이 든 파일에 문제가 있을 수 있어 멈췄습니다. 원본 파일들은 그대로입니다. {}",
                 reason(error)
             ),
             "데이터 폴더의 파일은 옮기거나 지우지 마세요. 앱을 닫고 다시 켜 주세요.".into(),
@@ -194,7 +211,7 @@ pub fn check_failed(error: &Error, has_backup: bool) -> Message {
     }
     let mut body = vec![
         format!(
-            "태그와 메모를 확인하다 멈췄습니다. 정리하는 파일들은 그대로입니다. {}",
+            "정리한 내용({TIDIED})을 확인하다 멈췄습니다. 원본 파일들은 그대로입니다. {}",
             reason(error)
         ),
         "먼저 이 앱을 닫았다가 다시 켜 보세요.".into(),
@@ -203,20 +220,20 @@ pub fn check_failed(error: &Error, has_backup: bool) -> Message {
         body.push("다시 켜도 이 화면이 나오면 아래 순서대로 하세요.".into());
     }
     move_db(
-        "태그와 메모가 든 파일이 손상되었을 수 있습니다",
+        "정리한 내용이 든 파일이 손상되었을 수 있습니다",
         body,
         has_backup,
     )
 }
 
-/// 되살릴 수 있는 백업이 있을 때만 DB를 옮기는 순서를 안내한다. 없으면 그 DB가 태그와
-/// 메모를 건질 마지막 파일일 수 있다.
+/// 되살릴 수 있는 백업이 있을 때만 DB를 옮기는 순서를 안내한다. 없으면 그 DB가 정리한
+/// 내용을 건질 마지막 파일일 수 있다.
 fn move_db(title: &'static str, mut body: Vec<String>, has_backup: bool) -> Message {
     let steps = if has_backup {
         MOVE_DB_STEPS.into()
     } else {
         body.push(
-            "되살릴 태그나 메모가 든 백업을 확인하지 못했습니다. 데이터 폴더의 파일을 옮기거나 지우지 말고 그대로 두세요."
+            "되살릴 내용이 든 백업을 확인하지 못했습니다. 데이터 폴더의 파일을 옮기거나 지우지 말고 그대로 두세요."
                 .into(),
         );
         vec![]
@@ -257,11 +274,11 @@ pub fn backup_outcome(outcome: Outcome) -> Option<Message> {
     };
     let mut body = vec![
         format!(
-            "백업에 있던 태그와 메모 {}개 중 {}개가 목록에 없어서, 이전 백업을 덮어쓰지 않으려고 백업을 멈췄습니다. 직접 지웠을 때도 이 안내가 나옵니다.",
+            "백업에 있던 정리한 내용({TIDIED}) {}개 중 {}개가 지금은 없어서, 이전 백업을 덮어쓰지 않으려고 백업을 멈췄습니다. 폴더 하나를 직접 지웠을 때도 이 안내가 나올 수 있습니다.",
             number(total as u64),
             number(lost as u64)
         ),
-        "[결정하기]를 눌러 백업으로 되살릴지, 지금 상태를 백업으로 삼을지 고르세요. 그때까지 백업하지 않습니다. 데이터 폴더의 meta-backup.db를 지우지 마세요."
+        "직접 지웠다면 [결정하기]를 누르고 [지금 상태를 백업으로 삼기]를 고르세요. 지우지 않았는데 없어졌다면 [결정하기]에서 되살리는 방법을 확인하세요. 정할 때까지 백업하지 않고, 정리한 내용도 고칠 수 없습니다. 데이터 폴더의 meta-backup.db를 지우지 마세요."
             .into(),
     ];
     if !marked {
@@ -307,15 +324,15 @@ pub fn choice(found: &Comparison) -> Choice {
         None => "백업".into(),
     };
     let about = vec![
-        format!("{made}에는 태그와 메모가 모두 {saved}개 있습니다."),
+        format!("{made}에는 정리한 내용이 모두 {saved}개 있습니다. {TIDIED}을 하나씩 센 수입니다."),
         match found.now {
-            0 => "지금 목록에는 태그와 메모가 없습니다.".into(),
-            _ => format!("지금 목록에는 태그와 메모가 {now}개 있습니다."),
+            0 => "지금은 정리한 내용이 없습니다.".into(),
+            _ => format!("지금은 정리한 내용이 {now}개 있습니다."),
         },
         match found.lost {
-            0 => "백업에 있는 것 중 지금 목록에서 없어진 것은 없습니다. 메모는 내용이 다를 수 있습니다.".into(),
+            0 => "백업에 있는 것 중 지금 없어진 것은 없습니다. 폴더 이름이나 메모, 노트의 내용이 다를 수 있습니다.".into(),
             _ => format!(
-                "백업에 있는 것 중 {lost}개가 지금 목록에 없습니다. 직접 지웠거나, 목록이 새로 만들어지면서 없어졌을 수 있습니다."
+                "백업에 있는 것 중 {lost}개가 지금은 없습니다. 직접 지웠거나, 목록이 새로 만들어지면서 없어졌을 수 있습니다. 직접 지웠다면 [지금 상태를 백업으로 삼기]를 고르면 됩니다."
             ),
         },
     ];
@@ -339,7 +356,7 @@ fn restore_way(found: &Comparison) -> Way {
     if found.lost == 0 {
         return blocked(
             vec![
-                "없어진 태그나 메모가 없어서 되살리지 않습니다. 메모를 고쳤다면 백업에는 고치기 전의 메모가 있지만, 여기서는 그 메모만 골라 되살릴 수 없습니다.".into(),
+                "없어진 것이 없어서 되살리지 않습니다. 메모나 노트, 폴더 이름을 고쳤다면 백업에는 고치기 전의 것이 있지만, 여기서는 그것만 골라 되살릴 수 없습니다.".into(),
             ],
             &[],
         );
@@ -349,10 +366,10 @@ fn restore_way(found: &Comparison) -> Way {
         return blocked(
             vec![
                 format!(
-                    "지금 목록에 태그와 메모가 {now}개 있어서 여기서는 되살릴 수 없습니다. 되살리면 지금 있는 것이 없어지기 때문입니다."
+                    "지금 정리한 내용이 {now}개 있어서 여기서는 되살릴 수 없습니다. 되살리면 지금 있는 것이 없어지기 때문입니다."
                 ),
                 format!(
-                    "그래도 백업한 날의 상태로 돌아가려면 아래 순서대로 하세요. 지금 있는 태그와 메모 {now}개는 목록에서 사라지고 옮겨 둔 파일에만 남습니다."
+                    "그래도 백업한 날의 상태로 돌아가려면 아래 순서대로 하세요. 지금 정리한 내용 {now}개는 앱에서 사라지고 옮겨 둔 파일에만 남습니다."
                 ),
             ],
             &MOVE_DB_STEPS,
@@ -360,13 +377,13 @@ fn restore_way(found: &Comparison) -> Way {
     }
     Way {
         body: vec![format!(
-            "백업에 있는 태그와 메모 {saved}개를 되살립니다. 폴더와 파일 목록도 백업한 날의 것으로 바뀝니다."
+            "백업에 있는 정리한 내용({TIDIED}) {saved}개를 되살립니다. 등록한 원본 폴더와 파일 목록도 백업한 날의 것으로 바뀝니다."
         )],
         steps: vec![],
         open_folder: false,
         confirm: Some(vec![
-            format!("백업에 있는 태그와 메모 {saved}개가 돌아옵니다. 지금 목록에는 태그와 메모가 없으므로 사라지는 태그나 메모는 없습니다."),
-            "폴더와 파일 목록은 백업한 날의 것으로 바뀝니다. 그 뒤에 추가한 폴더는 목록에서 빠지므로 다시 추가해야 하고, 그 뒤에 뺀 폴더는 다시 나옵니다. 정리하는 파일들은 그대로입니다.".into(),
+            format!("백업에 있는 정리한 내용 {saved}개가 돌아옵니다. 태그와 메모, 폴더와 노트도 백업한 날의 것으로 돌아옵니다. 지금은 정리한 내용이 없으므로 사라지는 것은 없습니다."),
+            "등록한 원본 폴더와 파일 목록은 백업한 날의 것으로 바뀝니다. 그 뒤에 추가한 원본 폴더는 목록에서 빠지므로 다시 추가해야 하고, 그 뒤에 뺀 원본 폴더는 다시 나옵니다. 원본 파일들은 그대로입니다.".into(),
             CANNOT_STOP.into(),
         ]),
     }
@@ -374,22 +391,26 @@ fn restore_way(found: &Comparison) -> Way {
 
 fn replace_way(found: &Comparison) -> Way {
     let (lost, now) = (number(found.lost as u64), number(found.now as u64));
-    let mut body = vec!["지금 목록의 태그와 메모를 새 백업으로 저장합니다.".into()];
+    let mut body = vec![format!(
+        "지금 정리한 내용({TIDIED})을 새 백업으로 저장합니다."
+    )];
     let mut confirm = vec!["이전 백업을 지금 상태로 덮어씁니다.".into()];
     if found.lost > 0 {
         body.push(format!(
-            "백업에만 있는 태그와 메모 {lost}개는 되살릴 수 없게 됩니다."
+            "직접 지웠다면 이것을 고르세요. 백업에만 있는 {lost}개는 되살릴 수 없게 됩니다."
         ));
         confirm.push(format!(
-            "백업에만 있는 태그와 메모 {lost}개는 사라지고 다시 되살릴 수 없습니다."
+            "백업에만 있는 정리한 내용({TIDIED}) {lost}개는 사라지고 다시 되살릴 수 없습니다."
         ));
     }
     if found.lost < found.saved {
-        confirm.push("메모를 고친 파일은 백업에 있던 고치기 전의 메모도 사라집니다.".into());
+        confirm.push(
+            "메모나 노트, 폴더 이름을 고쳤다면 백업에 있던 고치기 전의 것도 사라집니다.".into(),
+        );
     }
     confirm.push(match found.now {
-        0 => "지금 목록에는 태그와 메모가 없어서 새 백업에도 없습니다.".into(),
-        _ => format!("지금 목록에 있는 태그와 메모 {now}개는 그대로입니다."),
+        0 => "지금은 정리한 내용이 없어서 새 백업에도 없습니다.".into(),
+        _ => format!("지금 정리한 내용 {now}개는 그대로입니다."),
     });
     confirm.push(CANNOT_STOP.into());
     Way {
@@ -424,13 +445,15 @@ pub fn choice_changed() -> Told {
 }
 
 pub fn restored() -> Told {
-    Told::done("백업에서 되살렸습니다. [다시 훑기]를 눌러 목록을 새로 맞추세요.")
+    Told::done(
+        "백업에서 되살렸습니다. 등록한 원본 폴더가 있으면 [다시 훑기]를 눌러 목록을 새로 맞추세요.",
+    )
 }
 
 pub fn restore_failed(error: &Error) -> Told {
     Told::failed(match error {
         Error::HasAnnotations => {
-            "지금 목록에 태그나 메모가 있어서 되살리지 않았습니다. 지금 목록과 백업은 그대로입니다."
+            "지금 태그, 메모, 폴더, 노트 가운데 하나라도 있어서 되살리지 않았습니다. 지금 있는 것과 백업은 그대로입니다."
                 .into()
         }
         // 되살린 다음의 마무리에서 실패했을 수도 있어, 되살리지 못했다고 하지 않는다.
@@ -456,7 +479,7 @@ pub fn replace_failed(error: &Error) -> Told {
 /// 백업은 못 했지만 계속 써도 되는 오류.
 pub fn backup_failed(error: &Error) -> Message {
     let retry = fix_first(error);
-    // 사본에서 멈춰 지금 DB는 확인하지 않았으므로 태그와 메모가 멀쩡하다고 말하지 않는다.
+    // 사본에서 멈춰 지금 DB는 확인하지 않았으므로 정리한 내용이 멀쩡하다고 말하지 않는다.
     let (title, body) = match error {
         Error::DamagedBackup => (
             "백업 파일이 손상되었습니다",
@@ -525,7 +548,7 @@ pub fn scan_done(cancelled_late: bool) -> Told {
 }
 
 pub fn folder_removed() -> Told {
-    Told::done("폴더를 목록에서 뺐습니다.")
+    Told::done("원본 폴더를 목록에서 뺐습니다.")
 }
 
 /// 폴더를 고르거나 등록하지 못했을 때.
@@ -545,7 +568,7 @@ pub fn add_failed(error: &Error) -> Told {
 /// 폴더 선택 창을 띄우지 못했을 때. 고른 폴더나 파일 시스템의 문제가 아니다.
 pub fn pick_failed(error: &io::Error) -> Told {
     Told::failed(match error.kind() {
-        ErrorKind::Unsupported => "폴더 추가는 Windows에서만 됩니다.".into(),
+        ErrorKind::Unsupported => "원본 폴더 추가는 Windows에서만 됩니다.".into(),
         _ => format!("폴더 선택 창을 열지 못했습니다.{}", code_text(error)),
     })
 }
@@ -658,11 +681,56 @@ pub fn memo_too_long(length: usize) -> String {
     )
 }
 
-/// 태그나 메모를 저장하지 못했을 때.
+/// 노트의 본문이 한도를 넘었을 때. 세는 방법은 메모와 같다.
+pub fn note_too_long(length: usize) -> String {
+    format!(
+        "노트는 100,000자까지 쓸 수 있어 저장하지 않았습니다. 지금은 {}자입니다.",
+        number(length as u64)
+    )
+}
+
+/// 정리용 폴더를 지우기 전에 함께 지워지는 것과 남는 것을 알리는 말.
+pub fn delete_folder_detail(size: FolderSize) -> Vec<String> {
+    let parts: Vec<_> = [
+        ("하위 폴더", size.folders),
+        ("노트", size.notes),
+        ("파일 연결", size.files),
+    ]
+    .into_iter()
+    .filter(|(_, count)| *count > 0)
+    .map(|(name, count)| format!("{name} {}개", number(count.into())))
+    .collect();
+    vec![
+        match parts.is_empty() {
+            true => "이 폴더는 비어 있습니다.".into(),
+            false => format!("이 폴더에 든 {}도 함께 지워집니다.", parts.join(", ")),
+        },
+        "원본 파일은 지워지지 않고, 그 파일에 단 태그와 메모도 남습니다.".into(),
+        "지운 폴더와 노트는 여기서 되돌릴 수 없습니다.".into(),
+    ]
+}
+
+/// 정리용 폴더나 노트를 읽지 못했을 때.
+pub fn tidy_failed(error: &Error) -> Told {
+    match error {
+        Error::FolderNotFound(_) => Told::failed(FOLDER_GONE),
+        Error::NoteNotFound(_) => Told::failed(NOTE_GONE),
+        _ => Told::failed(format!(
+            "폴더와 노트를 읽지 못했습니다. ({})",
+            reason(error)
+        )),
+    }
+}
+
+/// 태그, 메모, 정리용 폴더, 노트를 저장하지 못했을 때.
 pub fn edit_failed(error: &Error) -> Told {
     match error {
         Error::InvalidTagName => Told::failed(BAD_TAG),
         Error::MemoChanged => Told::failed(MEMO_CHANGED),
+        Error::InvalidName => Told::failed(BAD_NAME),
+        Error::NoteChanged => Told::failed(NOTE_CHANGED),
+        Error::FolderNotFound(_) => Told::failed(FOLDER_GONE),
+        Error::NoteNotFound(_) => Told::failed(NOTE_GONE),
         Error::FileNotFound(_) => Told::failed(LIST_CHANGED),
         _ if matches!(sqlite_code(error), Some(BUSY | LOCKED | PROTOCOL)) => {
             Told::failed(EDIT_BUSY)
@@ -1101,6 +1169,7 @@ mod tests {
                 lookup_failed(&error),
                 details_failed(&error),
                 edit_failed(&error),
+                tidy_failed(&error),
                 tags_failed(&error),
                 retry_failed(&error),
                 choice_failed(&error),
@@ -1211,11 +1280,11 @@ mod tests {
         assert!(none_tagged(" ").starts_with("고른 태그가 모두"));
     }
 
-    /// 메모도 태그와 똑같이 막히므로 이유에 둘 다 적는다.
+    /// 메모, 폴더, 노트도 태그와 똑같이 막히므로 이유에 모두 적는다.
     #[test]
-    fn edit_refusals_name_tags_and_memos() {
+    fn edit_refusals_name_everything_that_is_blocked() {
         for text in [EDIT_CHECKING, EDIT_UNDECIDED, EDIT_NO_BACKUP] {
-            assert!(text.contains("태그와 메모를 고칠 수"), "{text}");
+            assert!(text.contains("태그, 메모, 폴더, 노트를 고칠 수"), "{text}");
         }
         let changed = edit_failed(&Error::MemoChanged).text;
         assert!(changed.contains("덮어쓰지 않았습니다"), "{changed}");
@@ -1262,6 +1331,48 @@ mod tests {
         assert!(unsure(1_000).unwrap().contains(" 1,000개"));
     }
 
+    #[test]
+    fn deleting_a_folder_tells_what_goes_and_what_stays() {
+        let detail = |folders, files, notes| {
+            delete_folder_detail(FolderSize {
+                folders,
+                files,
+                notes,
+            })
+        };
+        assert_eq!(
+            detail(1_234, 3, 2)[0],
+            "이 폴더에 든 하위 폴더 1,234개, 노트 2개, 파일 연결 3개도 함께 지워집니다."
+        );
+        assert_eq!(
+            detail(0, 0, 1)[0],
+            "이 폴더에 든 노트 1개도 함께 지워집니다."
+        );
+        assert_eq!(detail(0, 0, 0)[0], "이 폴더는 비어 있습니다.");
+        for lines in [detail(1, 1, 1), detail(0, 0, 0)] {
+            let text = lines.join(" ");
+            for part in ["원본 파일은 지워지지 않고", "태그와 메모도 남습니다"]
+            {
+                assert!(text.contains(part), "{part}: {text}");
+            }
+        }
+        let changed = edit_failed(&Error::NoteChanged).text;
+        assert!(changed.contains("덮어쓰지 않았습니다"), "{changed}");
+        assert!(changed.contains("복사"), "{changed}");
+    }
+
+    /// 원본 폴더를 등록하지 않아도 쓸 수 있으므로 등록부터 하라고 하지 않는다.
+    #[test]
+    fn registering_a_folder_is_optional() {
+        assert!(NO_FOLDERS.contains("등록하지 않아도"), "{NO_FOLDERS}");
+        assert!(!NO_FOLDERS.contains("고르세요"), "{NO_FOLDERS}");
+        // 태그나 메모가 없어도 폴더가 있으면 되살리지 않는다.
+        let refused = restore_failed(&Error::HasAnnotations).text;
+        for part in ["태그", "메모", "폴더", "노트"] {
+            assert!(refused.contains(part), "{part}: {refused}");
+        }
+    }
+
     /// 사본에서 멈춰 DB는 확인하지 않았다.
     #[test]
     fn damaged_backup_says_nothing_about_the_db() {
@@ -1291,8 +1402,9 @@ mod tests {
         let confirm = empty.confirm.unwrap().join(" ");
         for part in [
             "1,234개가 돌아옵니다",
-            "사라지는 태그나 메모는 없습니다",
-            "추가한 폴더는 목록에서 빠지므로",
+            "폴더와 노트도 백업한 날의 것으로 돌아옵니다",
+            "사라지는 것은 없습니다",
+            "추가한 원본 폴더는 목록에서 빠지므로",
             "취소할 수 없습니다",
         ] {
             assert!(confirm.contains(part), "{part}: {confirm}");
@@ -1309,10 +1421,11 @@ mod tests {
         let same = compared(4, 0, 4);
         assert_eq!(same.restore.confirm, None);
         assert!(same.restore.steps.is_empty() && !same.restore.open_folder);
-        // 메모의 내용만 다른 것은 잃은 것으로 세지 않으므로, 모두 있다고 하지 않는다.
+        // 메모나 노트의 내용, 폴더의 이름만 다른 것은 잃은 것으로 세지 않으므로, 모두 있다고
+        // 하지 않는다.
         let text = same.restore.body.concat();
-        assert!(text.contains("없어진 태그나 메모가 없어서"), "{text}");
-        assert!(text.contains("고치기 전의 메모가 있지만"), "{text}");
+        assert!(text.contains("없어진 것이 없어서"), "{text}");
+        assert!(text.contains("고치기 전의 것이 있지만"), "{text}");
         let about = same.about.concat();
         assert!(about.contains("내용이 다를 수 있습니다"), "{about}");
         for text in [&text, &about] {
@@ -1337,7 +1450,7 @@ mod tests {
         let confirm = choice.replace.confirm.unwrap().join(" ");
         for part in [
             "3개는 사라지고 다시 되살릴 수 없습니다",
-            "고치기 전의 메모도 사라집니다",
+            "고치기 전의 것도 사라집니다",
             "2개는 그대로입니다",
             "취소할 수 없습니다",
         ] {
@@ -1364,6 +1477,11 @@ mod tests {
         for text in [&about, &banner] {
             assert!(!text.contains("기능은 아직 없습니다"), "{text}");
             assert!(!text.contains("손상"), "{text}");
+            // 무엇을 센 수인지, 직접 지웠다면 무엇을 고르면 되는지 함께 알린다.
+            assert!(text.contains(TIDIED), "{text}");
+            assert!(text.contains("[지금 상태를 백업으로 삼기]"), "{text}");
+            // 묶음마다 따로 보므로 합계로는 절반이 안 될 수 있다.
+            assert!(!text.contains("절반"), "{text}");
         }
         let unknown = choice(&Comparison {
             day: None,

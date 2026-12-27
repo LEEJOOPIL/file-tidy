@@ -1,4 +1,4 @@
-//! 창을 띄우고, 뒤에서 태그와 메모가 든 DB를 열어 백업한다. 켤 때는 폴더를 훑지 않는다.
+//! 창을 띄우고, 뒤에서 태그와 메모, 정리용 폴더와 노트가 든 DB를 열어 백업한다. 켤 때는 폴더를 훑지 않는다.
 //!
 //! 창 제목에 버전이 붙으면 준비가 끝난 것이다. 측정과 설치 확인 스크립트가 이것을 기다린다.
 //! 앱 이름은 `tauri.conf.json`의 `productName`에서만 온다.
@@ -42,6 +42,17 @@ fn main() -> tauri::Result<()> {
             commands::save_memo,
             commands::set_unsaved,
             commands::all_tags,
+            commands::tidy_folders,
+            commands::tidy_contents,
+            commands::create_tidy_folder,
+            commands::rename_tidy_folder,
+            commands::tidy_folder_size,
+            commands::delete_tidy_folder,
+            commands::unlink_file,
+            commands::create_note,
+            commands::read_note,
+            commands::save_note,
+            commands::delete_note,
             commands::retry_backup,
             commands::backup_choice,
             commands::restore_backup,
