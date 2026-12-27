@@ -1,11 +1,13 @@
-//! 화면이 부르는 명령. 화면에서 받는 값은 폴더나 파일의 번호, 검색어, 보일 수, 확인 여부
-//! 뿐이고 경로는 받지 않는다. `async`여야 화면 스레드가 아닌 곳에서 실행된다.
+//! 화면이 부르는 명령. 화면에서 받는 값은 폴더나 파일의 번호와 그 번호를 준 때, 검색어,
+//! 보일 수, 확인 여부, 확인한 내용의 지문뿐이고 경로는 받지 않는다. `async`여야 화면
+//! 스레드가 아닌 곳에서 실행된다.
 
 use file_tidy_core::platform::online_only;
 use tauri::{AppHandle, Manager, State, WebviewWindow, async_runtime::spawn_blocking};
 
 use crate::{
-    message, native, open,
+    message::{self, Choice},
+    native, open,
     state::{AppState, Found, ScanReport, Status},
 };
 
@@ -33,8 +35,8 @@ pub async fn add_folder(app: AppHandle, window: WebviewWindow) -> Result<(), Str
 }
 
 #[tauri::command]
-pub async fn remove_folder(app: AppHandle, id: i64) -> Result<(), String> {
-    wait_for(app, move |state| state.remove_folder(id)).await
+pub async fn remove_folder(app: AppHandle, id: i64, epoch: u64) -> Result<(), String> {
+    wait_for(app, move |state| state.remove_folder(id, epoch)).await
 }
 
 #[tauri::command]
@@ -47,14 +49,32 @@ pub async fn search(app: AppHandle, query: String, limit: usize) -> Result<Found
     wait_for(app, move |state| state.search(&query, limit)).await
 }
 
+/// 멈춘 백업을 어떻게 할지 고르는 창의 내용.
+#[tauri::command]
+pub async fn backup_choice(app: AppHandle) -> Result<Choice, String> {
+    wait_for(app, AppState::choice).await
+}
+
+/// `seen`은 화면이 보여 준 `Choice`의 지문이다.
+#[tauri::command]
+pub async fn restore_backup(app: AppHandle, seen: String) -> Result<(), String> {
+    wait_for(app, move |state| state.restore_backup(&seen)).await
+}
+
+#[tauri::command]
+pub async fn replace_backup(app: AppHandle, seen: String) -> Result<(), String> {
+    wait_for(app, move |state| state.replace_backup(&seen)).await
+}
+
 /// 온라인 전용이라 먼저 물어야 하면 열지 않고 물을 말을 돌려준다.
 #[tauri::command]
 pub async fn open_file(
     app: AppHandle,
     id: i64,
+    epoch: u64,
     confirmed: bool,
 ) -> Result<Option<&'static str>, String> {
-    with_file(app, id, move |path| {
+    with_file(app, id, epoch, move |path| {
         open::open(
             path,
             confirmed,
@@ -67,8 +87,8 @@ pub async fn open_file(
 }
 
 #[tauri::command]
-pub async fn show_in_folder(app: AppHandle, id: i64) -> Result<(), String> {
-    with_file(app, id, |path| {
+pub async fn show_in_folder(app: AppHandle, id: i64, epoch: u64) -> Result<(), String> {
+    with_file(app, id, epoch, |path| {
         open::show_in_folder(path, online_only, native::show_in_folder)
     })
     .await
@@ -79,10 +99,11 @@ pub async fn show_in_folder(app: AppHandle, id: i64) -> Result<(), String> {
 async fn with_file<T: Send + 'static>(
     app: AppHandle,
     id: i64,
+    epoch: u64,
     work: impl FnOnce(&str) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     wait_for(app, move |state| {
-        let path = state.file_path(id)?;
+        let path = state.file_path(id, epoch)?;
         if cfg!(not(windows)) {
             return Err(message::ONLY_WINDOWS.into());
         }

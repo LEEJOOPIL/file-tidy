@@ -55,6 +55,20 @@ function folderButton() {
   return [button, failure];
 }
 
+/** 안내의 문단, 할 일의 순서, [데이터 폴더 열기]. */
+function contents({ body, steps, openFolder }) {
+  const made = body.map((line) => element("p", line));
+  if (steps.length > 0) {
+    const list = document.createElement("ol");
+    list.append(...steps.map((step) => element("li", step)));
+    made.push(list);
+  }
+  if (openFolder) {
+    made.push(...folderButton());
+  }
+  return made;
+}
+
 const shown = new Map();
 
 /** 안내를 채운다. 바뀐 것이 없으면 다시 그리지 않고 false를 돌려준다. */
@@ -66,16 +80,7 @@ function fill(box, message) {
   shown.set(box, key);
   box.replaceChildren();
   if (message) {
-    box.append(element("h2", message.title));
-    box.append(...message.body.map((line) => element("p", line)));
-    if (message.steps.length > 0) {
-      const steps = document.createElement("ol");
-      steps.append(...message.steps.map((step) => element("li", step)));
-      box.append(steps);
-    }
-    if (message.openFolder) {
-      box.append(...folderButton());
-    }
+    box.append(element("h2", message.title), ...contents(message));
   }
   return true;
 }
@@ -105,6 +110,10 @@ function focusOrSearch(target) {
   }
 }
 
+function dialogIsOpen() {
+  return document.querySelector("dialog[open]") !== null;
+}
+
 // 단추. 못 쓰는 동안에도 초점을 잃지 않게 disabled 대신 aria-disabled를 쓴다.
 // 못 쓰는 이유는 진행 문구에 보인다.
 
@@ -128,6 +137,8 @@ function onPress(button, action) {
 let working = false;
 /** 프로그램이 작업을 거부했거나 답하지 않은 이유. */
 let refused = "";
+/** 이미 보아서 지운 지난 작업의 실패. 새 작업의 실패는 글이 같아도 보인다. */
+let cleared = null;
 const NO_ANSWER = byId("disconnected").textContent;
 
 async function work(call) {
@@ -136,6 +147,7 @@ async function work(call) {
   }
   working = true;
   refused = "";
+  cleared = null;
   const done = call();
   refresh();
   try {
@@ -176,9 +188,14 @@ wide.addEventListener("change", fitFolders);
 const removeDialog = byId("remove-dialog");
 let removingId = null;
 
+/** 백업을 되살리면 같은 번호가 다른 폴더에 붙을 수 있어 경로도 함께 본다. */
+function folderKey({ id, path }) {
+  return `${id} ${path}`;
+}
+
 function folderRow({ id, path }) {
   const row = document.createElement("li");
-  row.dataset.id = id;
+  row.dataset.key = folderKey({ id, path });
   const button = element("button", "빼기");
   button.type = "button";
   button.setAttribute("aria-label", `${path} 빼기`);
@@ -196,24 +213,25 @@ function folderRow({ id, path }) {
 
 onPress(byId("remove-cancel"), () => removeDialog.close());
 onPress(byId("remove-confirm"), () => {
+  // 폴더의 번호를 받은 때가 바뀌면 이 창은 닫히므로 `epoch`는 이 번호의 것이다.
   const id = removingId;
   removeDialog.close();
-  work(() => invoke("remove_folder", { id }));
+  work(() => invoke("remove_folder", { id, epoch }));
 });
 
 /** 바뀐 줄만 넣고 뺀다. 남는 줄은 건드리지 않아 초점이 그대로다. */
 function showFolders(folders) {
-  const ids = new Set(folders.map((folder) => String(folder.id)));
+  const keys = new Set(folders.map(folderKey));
   const before = [...folderList.children];
   const focused = before.findIndex((row) => row.contains(document.activeElement));
   for (const row of before) {
-    if (!ids.has(row.dataset.id)) {
+    if (!keys.has(row.dataset.key)) {
       row.remove();
     }
   }
   folders.forEach((folder, index) => {
     const row = folderList.children[index];
-    if (row?.dataset.id !== String(folder.id)) {
+    if (row?.dataset.key !== folderKey(folder)) {
       folderList.insertBefore(folderRow(folder), row ?? null);
     }
   });
@@ -223,6 +241,113 @@ function showFolders(folders) {
     (next?.querySelector("button") ?? addFolder).focus();
   }
 }
+
+// 멈춘 백업을 어떻게 할지 고르는 창. 문구와 고를 수 있는지는 프로그램이 정한다.
+
+const backupDialog = byId("backup-dialog");
+const decide = element("button", "결정하기");
+decide.type = "button";
+decide.setAttribute("aria-describedby", "progress");
+
+function showNotice(notice, canChoose) {
+  const box = byId("notice");
+  const focused = box.contains(document.activeElement);
+  if (fill(box, notice)) {
+    if (canChoose) {
+      box.append(decide);
+    }
+    if (focused) {
+      focusOrSearch(canChoose ? decide : null);
+    }
+  }
+}
+
+/**
+ * `name`은 화면의 id다. `run`은 확인 창에서 고른 뒤에만, 그 창에 보인 내용의 지문을 넘겨
+ * 부른다.
+ */
+function choice(name, run) {
+  const button = byId(name);
+  const dialog = byId(`${name}-dialog`);
+  let seen = "";
+  onPress(button, () => {
+    // 확인 창을 닫으면 이 단추로 초점이 돌아온다.
+    button.focus();
+    dialog.showModal();
+  });
+  onPress(byId(`${name}-cancel`), () => dialog.close());
+  onPress(byId(`${name}-confirm`), () => {
+    dialog.close();
+    backupDialog.close();
+    work(() => run(seen));
+  });
+  return (way, stamp) => {
+    seen = stamp;
+    byId(`${name}-way`).replaceChildren(...contents(way));
+    byId(`${name}-detail`).replaceChildren(...(way.confirm ?? []).map((line) => element("p", line)));
+    allow(button, way.confirm !== null);
+  };
+}
+
+const showRestore = choice("restore", (seen) => invoke("restore_backup", { seen }));
+const showReplace = choice("replace", (seen) => invoke("replace_backup", { seen }));
+
+const comparing = byId("comparing");
+const COMPARING = "백업을 지금 목록과 견주는 중입니다… 끝나면 고르는 창이 열립니다.";
+/** 창이 열리기를 기다리는 [결정하기]의 요청. 그동안 다른 작업을 시작하지 않게 한다. */
+let deciding = null;
+/** 창에 보일 내용. 다른 창이 열려 있으면 닫힌 뒤에 보인다. */
+let found = null;
+
+function stopDeciding() {
+  deciding = null;
+  found = null;
+  setText(comparing, "");
+}
+
+onPress(decide, async () => {
+  const request = invoke("backup_choice");
+  deciding = request;
+  refused = "";
+  cleared = JSON.stringify(latest.told);
+  setText(comparing, COMPARING);
+  showTold(latest.told);
+  allowWork();
+  let answer = null;
+  let failure = "";
+  try {
+    answer = await request;
+  } catch (text) {
+    failure = text;
+  }
+  // 기다리는 사이에 막혔거나 목록이 통째로 바뀌었으면 옛 답이다.
+  if (deciding !== request) {
+    return;
+  }
+  if (answer) {
+    found = answer;
+    askNext();
+  } else {
+    stopDeciding();
+    // DB의 문제로 막혔을 수 있다.
+    refused = failure;
+    refresh();
+  }
+});
+
+function showChoice() {
+  const { about, restore, replace, later, stamp } = found;
+  stopDeciding();
+  allowWork();
+  byId("backup-about").replaceChildren(...about.map((line) => element("p", line)));
+  showRestore(restore, stamp);
+  showReplace(replace, stamp);
+  byId("backup-later-way").textContent = later;
+  // 창을 닫으면 이 단추로 초점이 돌아온다.
+  decide.focus();
+  backupDialog.showModal();
+}
+onPress(byId("backup-later"), () => backupDialog.close());
 
 // 훑은 결과에서 알릴 곳의 목록. 길 수 있어 펼칠 때 받아 100개씩 보인다.
 
@@ -368,36 +493,71 @@ async function handOver(key, name, call) {
   }
 }
 
+/** 열기 전에 물을 것. 다른 창이 열려 있으면 닫힌 뒤에 차례로 묻는다. */
+let questions = [];
 let asking = null;
 
-async function openFile({ id, name }) {
-  const question = await handOver(`open-${id}`, name, () =>
-    invoke("open_file", { id, confirmed: false }),
+function askNext() {
+  if (phase !== "ready" || dialogIsOpen()) {
+    return;
+  }
+  if (found) {
+    showChoice();
+    return;
+  }
+  if (questions.length === 0) {
+    return;
+  }
+  asking = questions.shift();
+  byId("open-name").textContent = asking.file.name;
+  byId("open-detail").textContent = asking.question;
+  openDialog.showModal();
+}
+
+/** 번호는 다시 쓰일 수 있어 그 번호를 받은 때(`epoch`)를 함께 보낸다. */
+function fileKey(action, { id, epoch }) {
+  return `${action}-${epoch}-${id}`;
+}
+
+async function openFile(file) {
+  const { id, epoch, name } = file;
+  const question = await handOver(fileKey("open", file), name, () =>
+    invoke("open_file", { id, epoch, confirmed: false }),
   );
-  if (question && phase === "ready" && !document.querySelector("dialog[open]")) {
-    asking = { id, name };
-    byId("open-name").textContent = name;
-    byId("open-detail").textContent = question;
-    openDialog.showModal();
+  if (question) {
+    questions.push({ file, question });
+    askNext();
   }
 }
 
 onPress(byId("open-cancel"), () => openDialog.close());
 onPress(byId("open-confirm"), () => {
-  const { id, name } = asking;
+  const { file } = asking;
+  const { id, epoch, name } = file;
   openDialog.close();
-  handOver(`open-${id}`, name, () => invoke("open_file", { id, confirmed: true }));
+  handOver(fileKey("open", file), name, () => invoke("open_file", { id, epoch, confirmed: true }));
 });
 
-function showInFolder({ id, name }) {
-  handOver(`show-${id}`, name, () => invoke("show_in_folder", { id }));
+function showInFolder(file) {
+  const { id, epoch, name } = file;
+  handOver(fileKey("show", file), name, () => invoke("show_in_folder", { id, epoch }));
+}
+
+for (const dialog of document.querySelectorAll("dialog")) {
+  dialog.addEventListener("close", () => {
+    // 창을 연 단추가 그사이 사라졌으면 초점이 갈 곳이 없다.
+    if (phase === "ready" && document.activeElement === document.body) {
+      searchBox.focus();
+    }
+    askNext();
+  });
 }
 
 function fileButton(text, file, key, action) {
   const button = element("button", text);
   button.type = "button";
   button.tabIndex = -1;
-  button.dataset.key = `${key}-${file.id}`;
+  button.dataset.key = fileKey(key, file);
   button.setAttribute("aria-label", `${file.name} ${text}`);
   allow(button, !handing.has(button.dataset.key));
   onPress(button, () => {
@@ -519,10 +679,13 @@ let searchAgain = false;
 let composing = false;
 /** 보이는 목록을 찾은 때의 버전. */
 let listVersion = null;
+let emptyTimer = 0;
 
-function showFound(found, failure) {
-  // 글자를 만드는 중에는 잠시 맞는 파일이 없을 수 있다. 다 만들면 다시 찾는다.
-  if (composing && found?.files.length === 0) {
+function showFound(found, failure, waited = false) {
+  clearTimeout(emptyTimer);
+  // 글자를 만드는 중에는 잠시 맞는 파일이 없을 수 있다. 입력을 멈추면 그대로 알린다.
+  if (composing && !waited && found?.files.length === 0) {
+    emptyTimer = setTimeout(() => showFound(found, failure, true), 800);
     return;
   }
   setText(byId("search-failed"), failure);
@@ -569,6 +732,7 @@ async function searchNow() {
 }
 
 function searchSoon() {
+  clearTimeout(emptyTimer);
   clearTimeout(searchTimer);
   searchTimer = setTimeout(searchNow, 200);
 }
@@ -608,7 +772,7 @@ document.addEventListener("keydown", (event) => {
   const isFind = event.code === "KeyF" && (event.ctrlKey || event.metaKey);
   if (isFind && !event.altKey && !event.shiftKey && phase === "ready") {
     event.preventDefault();
-    if (!document.querySelector("dialog[open]")) {
+    if (!dialogIsOpen()) {
       searchBox.focus();
       searchBox.select();
     }
@@ -620,6 +784,9 @@ function showTold(told) {
   const failed = byId("failed");
   const ok = told && !told.failed;
   setText(done, ok ? told.text : "");
+  if (told?.failed && JSON.stringify(told) === cleared) {
+    told = null;
+  }
   const key = JSON.stringify([told, refused]);
   if (shown.get(failed) !== key) {
     shown.set(failed, key);
@@ -635,16 +802,36 @@ function showTold(told) {
   }
 }
 
+/** 화면이 가진 폴더와 파일의 번호를 받은 때. */
+let epoch = null;
+/** 마지막으로 받은 상태. */
+let latest = null;
+
+/** 다른 작업을 하는 동안에는 작업을 시작하는 단추를 못 쓰게 한다. */
+function allowWork() {
+  const idle = phase === "ready" && !latest.busy && !working && !deciding;
+  allow(decide, idle);
+  allow(addFolder, idle);
+  allow(startScan, idle && latest.folders.length > 0);
+  for (const button of folderList.querySelectorAll("button")) {
+    allow(button, idle);
+  }
+}
+
 function showWork(status) {
+  latest = status;
   const ready = phase === "ready";
-  const idle = ready && !status.busy && !working;
   const appeared = ready && folderPane.hidden;
   for (const part of [folderPane, byId("search"), byId("results")]) {
     part.hidden = !ready;
   }
   document.body.classList.toggle("with-folders", ready);
-  for (const dialog of [removeDialog, openDialog]) {
-    if (!ready && dialog.open) {
+  if (!ready || status.epoch !== epoch) {
+    // 열린 창과 물을 것은 이제 다른 것을 가리킬 수 있는 옛 번호를 갖고 있다.
+    epoch = status.epoch;
+    questions = [];
+    stopDeciding();
+    for (const dialog of document.querySelectorAll("dialog[open]")) {
       dialog.close();
     }
   }
@@ -653,11 +840,7 @@ function showWork(status) {
   if (appeared) {
     fitFolders();
   }
-  allow(addFolder, idle);
-  allow(startScan, idle && status.folders.length > 0);
-  for (const button of folderList.querySelectorAll("button")) {
-    allow(button, idle);
-  }
+  allowWork();
 
   const count = byId("count");
   count.hidden = status.count === null;
@@ -675,7 +858,7 @@ function showWork(status) {
 function show(status) {
   phase = status.phase;
   setText(byId("progress"), status.progress);
-  fill(byId("notice"), status.notice);
+  showNotice(status.notice, status.canChoose);
   showWork(status);
   const problem = byId("problem");
   if (fill(problem, status.problem) && status.problem) {

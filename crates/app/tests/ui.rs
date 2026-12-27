@@ -61,8 +61,14 @@ fn no_remote_address() {
 
 /// 화면에서 값을 받는 명령과, 화면이 넘기는 모양, 명령이 받는 값. 경로는 어디에도 없다.
 /// 파일을 여는 명령은 확인 여부도 그대로 적어, 묻지 않고 확인했다고 하는 것이 드러나게 한다.
-const WITH_VALUES: [(&str, &[&str], &[&str]); 4] = [
-    ("remove_folder", &["{ id }"], &["id: i64"]),
+const WITH_VALUES: [(&str, &[&str], &[&str]); 6] = [
+    (
+        "remove_folder",
+        &["{ id, epoch }"],
+        &["id: i64", "epoch: u64"],
+    ),
+    ("restore_backup", &["{ seen }"], &["seen: String"]),
+    ("replace_backup", &["{ seen }"], &["seen: String"]),
     (
         "search",
         &["{ query, limit }"],
@@ -70,10 +76,17 @@ const WITH_VALUES: [(&str, &[&str], &[&str]); 4] = [
     ),
     (
         "open_file",
-        &["{ id, confirmed: false }", "{ id, confirmed: true }"],
-        &["id: i64", "confirmed: bool"],
+        &[
+            "{ id, epoch, confirmed: false }",
+            "{ id, epoch, confirmed: true }",
+        ],
+        &["id: i64", "epoch: u64", "confirmed: bool"],
     ),
-    ("show_in_folder", &["{ id }"], &["id: i64"]),
+    (
+        "show_in_folder",
+        &["{ id, epoch }"],
+        &["id: i64", "epoch: u64"],
+    ),
 ];
 
 fn values_of(command: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
@@ -135,6 +148,28 @@ fn only_the_dialog_confirms_opening() {
     assert!(action.contains("confirmed: true"), "{action}");
     // 처음 초점은 취소에 있다.
     assert!(INDEX_HTML.contains(r#"<button id="open-cancel" type="button" autofocus>"#));
+}
+
+/// 백업을 되살리거나 덮어쓰는 명령은 무엇을 잃는지 알리는 확인 창의 단추만 부른다.
+#[test]
+fn only_the_dialogs_settle_the_backup() {
+    for name in ["restore", "replace"] {
+        let command = format!("{name}_backup");
+        assert_eq!(APP_JS.matches(&command).count(), 1, "{name}");
+        let passed = format!(r#"choice("{name}", (seen) => invoke("{command}", {{ seen }}));"#);
+        assert!(APP_JS.contains(&passed), "{name}");
+        // 처음 초점은 취소에 있다.
+        let cancel = format!(r#"<button id="{name}-cancel" type="button" autofocus>취소"#);
+        assert!(INDEX_HTML.contains(&cancel), "{name}");
+    }
+    let (_, body) = APP_JS.split_once("function choice(name, run) {").unwrap();
+    let (body, _) = body.split_once("\n}").unwrap();
+    assert_eq!(body.matches("run").count(), 1, "{body}");
+    let (_, after) = body
+        .split_once("onPress(byId(`${name}-confirm`), () => {")
+        .unwrap();
+    let (action, _) = after.split_once("\n  });").unwrap();
+    assert!(action.contains("work(() => run(seen));"), "{action}");
 }
 
 /// 명령이 화면에서 받는 값은 정해 둔 것뿐이다. 나머지 인자는 Tauri가 채우고 화면의 값을

@@ -1,11 +1,18 @@
 //! 태그와 메모의 백업. 둘은 DB 하나에만 있으므로 하루에 한 번 사본을 남긴다.
 
-use std::{collections::HashSet, fs, io::ErrorKind, path::Path};
+use std::{
+    collections::HashSet,
+    fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    io::ErrorKind,
+    path::Path,
+};
 
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior,
     backup::{Backup, StepResult},
     ffi,
+    types::ValueRef,
 };
 
 use crate::{Error, Result, db};
@@ -35,8 +42,9 @@ pub enum Outcome {
 /// 오늘 만든 사본이 없으면 지금 DB의 내용으로 사본을 만들거나 바꾼다.
 /// 한 번 `Kept`를 내면 사용자가 답할 때까지 백업하지 않는다.
 /// 사본의 내용을 읽을 수 없어 비교하지 못하면 그대로 두고 `DamagedBackup`을 낸다.
-/// 내용을 읽지 못했다는 그 밖의 오류는 지금 DB에서 난 것이다. 잠김, 권한, 디스크처럼 내용과
-/// 상관없는 오류는 어느 파일의 것인지 구별하지 않는다.
+/// 사본의 디스크 오류는 `BackupIo`로 낸다. 내용을 읽지 못했다는 그 밖의 오류와 디스크 오류는
+/// 지금 DB에서 난 것이다. 잠김이나 권한처럼 내용과 상관없는 나머지 오류는 어느 파일의 것인지
+/// 구별하지 않는다.
 /// 복사를 마치기 전에 실패하면 이전 사본이 그대로 남는다. 복사한 뒤 날짜를 쓰거나 저널
 /// 설정을 되돌리다 실패해도 오류를 내지만, 이때 사본은 이미 온전한 새 내용이다.
 pub fn daily(conn: &Connection, copy: &Path) -> Result<Outcome> {
@@ -63,10 +71,116 @@ pub fn daily(conn: &Connection, copy: &Path) -> Result<Outcome> {
             return Ok(Outcome::AlreadyMade);
         }
     }
-    check_content(&from)?;
+    // 되살릴 수 없는 내용으로 온전한 사본을 덮어쓰지 않는다.
+    check_usable(&from)?;
     // 지금 DB는 바로 위에서 같은 시점의 내용을 검사했다.
-    write(&from, &mut to, &today).map_err(blame_copy)?;
+    if let Err(e) = write(&from, &mut to, &today).map_err(blame_copy) {
+        if matches!(e, Error::BackupIo(_)) {
+            // 복사는 두 파일을 함께 다루어 어느 디스크 오류인지 알려 주지 않는다. 기억해 둔
+            // 내용을 비우고 지금 DB를 다시 읽어, 읽지 못하면 지금 DB의 오류로 낸다.
+            from.execute_batch("PRAGMA shrink_memory")?;
+            check_content(&from)?;
+        }
+        return Err(e);
+    }
     Ok(Outcome::Made)
+}
+
+/// 지금 DB와 사본에 든 태그와 메모의 수를 견준 결과.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Comparison {
+    /// 사본을 만든 날. `2026-01-31`처럼 적는다.
+    pub day: Option<String>,
+    pub saved: usize,
+    /// 사본에 있는 것 중 지금 DB에 없는 것.
+    pub lost: usize,
+    pub now: usize,
+    /// 두 파일에서 읽은 폴더, 파일, 태그, 메모의 지문. 같은 실행에서 견준 결과끼리 이것이
+    /// 같으면 그사이 어느 쪽도 바뀌지 않았다.
+    pub stamp: String,
+}
+
+/// 답을 기다리는 사본과 지금 DB를 다시 견준다. 두 파일을 바꾸지 않는다. 둘 중 하나라도
+/// 온전하지 않으면 오류를 낸다. 어느 쪽의 오류인지는 `daily`와 똑같이 구별한다.
+pub fn compare(conn: &Connection, copy: &Path) -> Result<Comparison> {
+    refuse_same_file(conn, copy)?;
+    let (day, saved, before) = peek(copy).map_err(blame_copy)?;
+    let after = check_usable(conn)?;
+    let now = annotations(conn)?;
+    Ok(Comparison {
+        saved: saved.len(),
+        lost: count_lost(&saved, &now),
+        now: now.len(),
+        stamp: format!(
+            "{} {before:016x} {after:016x}",
+            day.as_deref().unwrap_or("")
+        ),
+        day,
+    })
+}
+
+/// 사본에서 되살릴 수 있는 태그와 메모의 수. 지금 DB를 열 수 없을 때도 쓴다.
+/// 파일을 바꾸거나 만들지 않는다. 온전하다고 확인하지 못하면 오류를 낸다.
+pub fn restorable(copy: &Path) -> Result<usize> {
+    Ok(peek(copy)?.1.len())
+}
+
+/// 사본을 만든 날과 사본의 태그와 메모, `check_usable`의 지문. 사본 파일만 읽고, 옆에 다른
+/// 파일도 만들지 않는다.
+fn peek(copy: &Path) -> Result<(Option<String>, Vec<Annotation>, u64)> {
+    if !db::has_content(copy)? {
+        return Err(Error::NoBackup);
+    }
+    // 어떤 이름이든 그대로 전달되게 구분자까지 모두 `%XX`로 바꾼다.
+    let path = copy.to_str().ok_or(Error::NonUnicodePath)?;
+    let path: String = path.bytes().map(|b| format!("%{b:02X}")).collect();
+    let uri = format!("file:{path}?mode=ro");
+    // 이런 파일이 남은 사본은 함께 봐야 온전한데, 함께 열면 SQLite가 사본을 고친다.
+    if has_content_beside(copy, "-wal")?
+        || has_content_beside(copy, "-journal")? && needs_rollback(&uri)?
+    {
+        return Err(Error::DamagedBackup);
+    }
+    let uri = uri + "&immutable=1";
+    let (from, version) = db::connect(Path::new(&uri), OpenFlags::SQLITE_OPEN_URI)?;
+    if version == 0 {
+        return Err(Error::NoBackup);
+    }
+    let stamp = check_usable(&from)?;
+    // 손상된 표시는 `daily`가 읽지 못해 사용자에게 묻지 못한다.
+    kept(&from)?;
+    Ok((day(&from)?, annotations(&from)?, stamp))
+}
+
+fn has_content_beside(copy: &Path, suffix: &str) -> Result<bool> {
+    let mut beside = copy.as_os_str().to_owned();
+    beside.push(suffix);
+    match fs::metadata(beside) {
+        Ok(m) => Ok(m.len() > 0),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// 사본 옆의 -journal이 사본을 되돌리는 데 필요한지. 쓰기 전에 강제 종료되면 첫 바이트가
+/// 0인 저널이 남는데, SQLite는 이것을 무시하고 지우지도 않는다. 판단은 SQLite에 맡긴다.
+/// 읽기 전용이면 필요한 저널을 보고도 되돌리지 않고 오류를 낸다. `nolock`이면 WAL로 설정된
+/// 사본이어도 -wal과 -shm을 만들지 않는다.
+fn needs_rollback(uri: &str) -> Result<bool> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
+    let conn = Connection::open_with_flags(format!("{uri}&nolock=1"), flags)?;
+    let Err(e) = conn.query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0)) else {
+        return Ok(false);
+    };
+    match e.sqlite_error_code() {
+        Some(ErrorCode::ReadOnly) => Ok(true),
+        // 저널을 본 다음에 난 오류다. WAL로 설정된 사본은 `nolock`으로 열지 못하고, 손상된
+        // 내용은 다음 검사가 찾는다.
+        Some(ErrorCode::CannotOpen | ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => {
+            Ok(false)
+        }
+        _ => Err(e.into()),
+    }
 }
 
 /// 사본을 다루다 만난 오류를 지금 쓰는 DB의 손상과 구별한다. 손상된 내용은 표가 없거나
@@ -74,15 +188,15 @@ pub fn daily(conn: &Connection, copy: &Path) -> Result<Outcome> {
 fn blame_copy(e: Error) -> Error {
     match e {
         // 머리말이 깨진 사본은 DB 파일로 보이지 않는다.
-        Error::NotADatabase => Error::DamagedBackup,
+        Error::NotADatabase | Error::DamagedDatabase => Error::DamagedBackup,
         Error::Sqlite(e) => match e.sqlite_error_code() {
+            Some(ErrorCode::SystemIoFailure) => Error::BackupIo(e),
             Some(
                 ErrorCode::PermissionDenied
                 | ErrorCode::DatabaseBusy
                 | ErrorCode::DatabaseLocked
                 | ErrorCode::OutOfMemory
                 | ErrorCode::ReadOnly
-                | ErrorCode::SystemIoFailure
                 | ErrorCode::DiskFull
                 | ErrorCode::CannotOpen
                 | ErrorCode::FileLockingProtocolFailed,
@@ -99,7 +213,7 @@ pub fn replace(conn: &Connection, copy: &Path) -> Result<()> {
     let (mut to, _) = open_copy(conn, copy)?;
     let today = today(conn)?;
     let from = conn.unchecked_transaction()?;
-    check_content(&from)?;
+    check_usable(&from)?;
     write(&from, &mut to, &today)
 }
 
@@ -118,7 +232,7 @@ pub fn restore(conn: &mut Connection, copy: &Path) -> Result<()> {
     if version == 0 {
         return Err(Error::NoBackup);
     }
-    check_content(&from)?;
+    check_usable(&from)?;
     drop(from);
 
     conn.execute("ATTACH ?1 AS copy", [path])?;
@@ -271,7 +385,7 @@ fn has_table(copy: &Connection, name: &str) -> Result<bool> {
     Ok(copy.query_row(sql, [name], |r| r.get(0))?)
 }
 
-/// `check_content`로 검사한 `from`의 내용을 사본에 쓴다.
+/// `check_usable`로 검사한 `from`의 내용을 사본에 쓴다.
 fn write(from: &Connection, to: &mut Connection, today: &str) -> Result<()> {
     // 사본에 바로 쓰지만 한 트랜잭션이라, 실패하거나 강제 종료되면 이전 내용으로 돌아간다.
     if Backup::new(from, to)?.step(-1)? != StepResult::Done {
@@ -290,6 +404,42 @@ fn write(from: &Connection, to: &mut Connection, today: &str) -> Result<()> {
     // DB의 WAL 설정까지 복사된다. 사본은 파일 하나로 끝나야 하므로 되돌린다.
     to.pragma_update(None, "journal_mode", "delete")?;
     Ok(())
+}
+
+/// 되살린 뒤 앱이 쓸 수 있는 내용인지 확인하고, 읽은 내용의 지문을 돌려준다.
+fn check_usable(conn: &Connection) -> Result<u64> {
+    check_content(conn)?;
+    // 없는 행을 가리키는 행이 있으면 되살릴 때 거부된다.
+    let broken = "SELECT EXISTS (SELECT 1 FROM pragma_foreign_key_check)";
+    if conn.query_row(broken, [], |r| r.get(0))? {
+        return Err(Error::DamagedDatabase);
+    }
+    // SQLite는 깨진 글자를 손상으로 보지 않으므로 앱이 읽는 글자를 모두 읽어 본다. 읽지
+    // 못하면 이 DB로는 계속 쓸 수 없어 손상된 것으로 다룬다.
+    let mut stamp = DefaultHasher::new();
+    for sql in [
+        "SELECT id, path, active FROM roots",
+        "SELECT id, path, name, name_key, path_key, memo FROM files",
+        "SELECT id, name, name_key FROM tags",
+        "SELECT file_id, tag_id FROM file_tags",
+    ] {
+        sql.hash(&mut stamp);
+        let mut stmt = conn.prepare(sql)?;
+        let columns = stmt.column_count();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            for i in 0..columns {
+                match row.get_ref(i)? {
+                    ValueRef::Integer(value) => value.hash(&mut stamp),
+                    value => value
+                        .as_str()
+                        .map_err(|_| Error::DamagedDatabase)?
+                        .hash(&mut stamp),
+                }
+            }
+        }
+    }
+    Ok(stamp.finish())
 }
 
 fn check_content(conn: &Connection) -> Result<()> {

@@ -56,6 +56,13 @@ h2 {
   line-height: 1.4;
 }
 
+h3 {
+  margin: 16px 0 4px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+  font-size: 1rem;
+}
+
 p {
   margin: 0 0 8px;
 }
@@ -339,6 +346,10 @@ dialog {
   border-radius: 6px;
   background: var(--back);
   color: var(--text);
+}
+
+#backup-dialog {
+  width: min(600px, calc(100% - 32px));
 }
 
 #notice:not(:empty) {

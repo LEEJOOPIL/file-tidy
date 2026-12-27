@@ -6,7 +6,10 @@ use std::{
     path::Path,
 };
 
-use file_tidy_core::{Error, backup::Outcome};
+use file_tidy_core::{
+    Error,
+    backup::{Comparison, Outcome},
+};
 use serde::Serialize;
 
 pub const ALREADY_RUNNING: &str =
@@ -18,6 +21,10 @@ pub const NO_FOLDERS: &str = "아직 등록한 폴더가 없습니다. [폴더 �
 pub const ADDING: &str = "폴더를 추가하는 중입니다…";
 pub const REMOVING: &str = "폴더를 목록에서 빼는 중입니다…";
 pub const SCANNING: &str = "폴더를 훑는 중입니다… 그동안에도 검색할 수 있습니다.";
+pub const RESTORING: &str =
+    "백업에서 되살리는 중입니다… 취소할 수 없습니다. 끝날 때까지 기다려 주세요.";
+pub const REPLACING: &str =
+    "지금 상태를 백업으로 저장하는 중입니다… 취소할 수 없습니다. 끝날 때까지 기다려 주세요.";
 /// 훑은 것을 목록에 반영하는 동안에는 취소되지 않는다. 그때인지 화면은 알 수 없다.
 pub const CANCELLING: &str = "취소하는 중입니다. 느린 드라이브에서는 시간이 걸릴 수 있습니다. 이미 목록에 반영하고 있으면 취소되지 않고 훑기를 마칩니다.";
 pub const REMOVE_DETAIL: &str = "파일은 지워지지 않고 태그와 메모도 남습니다. 같은 위치에서 다시 추가하면 이어서 쓸 수 있습니다.";
@@ -40,6 +47,8 @@ pub const LIST_CHANGED: &str = "목록이 바뀌었습니다. 다시 검색해 �
 pub const FILE_MISSING: &str = "파일을 찾을 수 없습니다. 옮겼거나 지웠거나 드라이브가 빠졌을 수 있습니다. 드라이브를 확인하고 [다시 훑기]를 눌러 주세요.";
 pub const ONLINE_ONLY: &str = "이 파일은 PC가 아니라 온라인에 있습니다. 열면 OneDrive 같은 프로그램이 인터넷에서 내려받습니다.";
 pub const PROGRAM: &str = "프로그램을 실행할 수 있는 파일이나 바로 가기라서 여기서는 열지 않습니다. 필요하면 [폴더에서 보기]로 찾아 직접 여세요.";
+/// 문서나 데이터 파일일 수도 있어 프로그램이라고 하지 않는다.
+pub const DANGEROUS: &str = "Windows가 위험할 수 있다고 보는 종류의 파일이라서 여기서는 열지 않습니다. 필요하면 [폴더에서 보기]로 찾아 직접 여세요.";
 pub const NO_PROGRAM: &str =
     "이 파일을 열 프로그램이 정해져 있지 않습니다. [폴더에서 보기]에서 프로그램을 골라 여세요.";
 pub const ENDS_WITH_DOT_OR_SPACE: &str = "파일이나 폴더의 이름이 점이나 공백으로 끝나 Windows가 다른 파일로 착각할 수 있어 열지 않았습니다.";
@@ -51,6 +60,13 @@ const FILE_FORBIDDEN: &str = "이 파일이나 폴더를 열 권한이 없습니
 const OPEN_FOLDER_STEP: &str = "[데이터 폴더 열기]를 누릅니다.";
 const CLOSE_STEP: &str =
     "닫으면 이 안내가 보이지 않으니 아래 순서를 적어 두거나 사진을 찍은 뒤 이 앱을 닫습니다.";
+/// 되살릴 태그나 메모가 백업에 있는 것을 확인했을 때만 안내한다.
+const MOVE_DB_STEPS: [&str; 4] = [
+    OPEN_FOLDER_STEP,
+    CLOSE_STEP,
+    "meta.db, meta.db-wal, meta.db-shm 중 있는 것을 모두 함께 새 폴더로 옮깁니다. 지우지 마세요.",
+    "앱을 다시 켭니다. 위쪽 알림에서 [결정하기]를 눌러 백업으로 되살립니다.",
+];
 
 /// 전체 화면 안내나 알림 띠에 보일 내용.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -157,8 +173,9 @@ pub fn db_failed(error: &Error, has_backup: bool) -> Message {
 
 /// `backup::daily`가 계속 써도 된다고 볼 수 없는 오류를 냈을 때.
 pub fn check_failed(error: &Error, has_backup: bool) -> Message {
-    if error.is_damaged_db() {
-        return open_failed(error, has_backup);
+    // 디스크 오류는 파일이 손상되었다는 뜻이 아니므로 DB를 옮기라고 하지 않는다.
+    if error.is_damaged_db() || sqlite_code(error) == Some(IO) {
+        return db_failed(error, has_backup);
     }
     let mut body = vec![
         format!(
@@ -177,19 +194,14 @@ pub fn check_failed(error: &Error, has_backup: bool) -> Message {
     )
 }
 
-/// 백업이 있을 때만 DB를 옮기는 순서를 안내한다. 없으면 그 DB가 태그와 메모를 건질
-/// 마지막 파일일 수 있다.
+/// 되살릴 수 있는 백업이 있을 때만 DB를 옮기는 순서를 안내한다. 없으면 그 DB가 태그와
+/// 메모를 건질 마지막 파일일 수 있다.
 fn move_db(title: &'static str, mut body: Vec<String>, has_backup: bool) -> Message {
     let steps = if has_backup {
-        vec![
-            OPEN_FOLDER_STEP,
-            CLOSE_STEP,
-            "meta.db, meta.db-wal, meta.db-shm 중 있는 것을 모두 함께 새 폴더로 옮깁니다. 지우지 마세요.",
-            "앱을 다시 켭니다. 백업에 태그나 메모가 있으면 알려 줍니다.",
-        ]
+        MOVE_DB_STEPS.into()
     } else {
         body.push(
-            "쓸 수 있는 백업 파일을 확인하지 못했습니다. 데이터 폴더의 파일을 옮기거나 지우지 말고 그대로 두세요."
+            "되살릴 태그나 메모가 든 백업을 확인하지 못했습니다. 데이터 폴더의 파일을 옮기거나 지우지 말고 그대로 두세요."
                 .into(),
         );
         vec![]
@@ -230,9 +242,11 @@ pub fn backup_outcome(outcome: Outcome) -> Option<Message> {
     };
     let mut body = vec![
         format!(
-            "백업에 있던 태그와 메모 {total}개 중 {lost}개가 지금 목록에 없습니다. 이전 백업을 덮어쓰지 않으려고 백업을 멈췄습니다."
+            "백업에 있던 태그와 메모 {}개 중 {}개가 목록에 없어서, 이전 백업을 덮어쓰지 않으려고 백업을 멈췄습니다. 직접 지웠을 때도 이 안내가 나옵니다.",
+            number(total as u64),
+            number(lost as u64)
         ),
-        "백업에서 되살리는 기능은 아직 없습니다. 데이터 폴더의 meta-backup.db를 지우지 마세요."
+        "[결정하기]를 눌러 백업으로 되살릴지, 지금 상태를 백업으로 삼을지 고르세요. 그때까지 백업하지 않습니다. 데이터 폴더의 meta-backup.db를 지우지 마세요."
             .into(),
     ];
     if !marked {
@@ -244,6 +258,184 @@ pub fn backup_outcome(outcome: Outcome) -> Option<Message> {
         steps: vec![],
         open_folder: !marked,
     })
+}
+
+/// 멈춘 백업을 어떻게 할지 고르는 창에 보일 내용.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Choice {
+    /// 지금과 백업의 차이.
+    about: Vec<String>,
+    restore: Way,
+    replace: Way,
+    later: &'static str,
+    /// 이 내용이 나온 때의 지문. 고르면 함께 돌려받아, 그 뒤에 바뀌었는지 본다.
+    pub stamp: String,
+}
+
+/// 고를 수 있는 일 하나.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Way {
+    body: Vec<String>,
+    /// 여기서 할 수 없을 때 대신 할 일.
+    steps: Vec<&'static str>,
+    open_folder: bool,
+    /// 고르면 잃는 것. 확인 창에 보인다. 고를 수 없으면 없다.
+    confirm: Option<Vec<String>>,
+}
+
+pub fn choice(found: &Comparison) -> Choice {
+    let count = |value: usize| number(value as u64);
+    let (saved, lost, now) = (count(found.saved), count(found.lost), count(found.now));
+    let made = match &found.day {
+        Some(day) => format!("{day}에 만든 백업"),
+        None => "백업".into(),
+    };
+    let about = vec![
+        format!("{made}에는 태그와 메모가 모두 {saved}개 있습니다."),
+        match found.now {
+            0 => "지금 목록에는 태그와 메모가 없습니다.".into(),
+            _ => format!("지금 목록에는 태그와 메모가 {now}개 있습니다."),
+        },
+        match found.lost {
+            0 => "백업에 있는 것 중 지금 목록에서 없어진 것은 없습니다. 메모는 내용이 다를 수 있습니다.".into(),
+            _ => format!(
+                "백업에 있는 것 중 {lost}개가 지금 목록에 없습니다. 직접 지웠거나, 목록이 새로 만들어지면서 없어졌을 수 있습니다."
+            ),
+        },
+    ];
+    Choice {
+        about,
+        restore: restore_way(found),
+        replace: replace_way(found),
+        later: "아무것도 바꾸지 않습니다. 정할 때까지 백업은 멈춰 있습니다. 위쪽 알림의 [결정하기]로 언제든 다시 고를 수 있습니다.",
+        stamp: found.stamp.clone(),
+    }
+}
+
+fn restore_way(found: &Comparison) -> Way {
+    let (saved, now) = (number(found.saved as u64), number(found.now as u64));
+    let blocked = |body: Vec<String>, steps: &[&'static str]| Way {
+        body,
+        steps: steps.into(),
+        open_folder: !steps.is_empty(),
+        confirm: None,
+    };
+    if found.lost == 0 {
+        return blocked(
+            vec![
+                "없어진 태그나 메모가 없어서 되살리지 않습니다. 메모를 고쳤다면 백업에는 고치기 전의 메모가 있지만, 여기서는 그 메모만 골라 되살릴 수 없습니다.".into(),
+            ],
+            &[],
+        );
+    }
+    if found.now > 0 {
+        // 지금 있는 것을 지우고 되살리지 않는다. 사용자가 DB를 옮기면 그 파일에 남는다.
+        return blocked(
+            vec![
+                format!(
+                    "지금 목록에 태그와 메모가 {now}개 있어서 여기서는 되살릴 수 없습니다. 되살리면 지금 있는 것이 없어지기 때문입니다."
+                ),
+                format!(
+                    "그래도 백업한 날의 상태로 돌아가려면 아래 순서대로 하세요. 지금 있는 태그와 메모 {now}개는 목록에서 사라지고 옮겨 둔 파일에만 남습니다."
+                ),
+            ],
+            &MOVE_DB_STEPS,
+        );
+    }
+    Way {
+        body: vec![format!(
+            "백업에 있는 태그와 메모 {saved}개를 되살립니다. 폴더와 파일 목록도 백업한 날의 것으로 바뀝니다."
+        )],
+        steps: vec![],
+        open_folder: false,
+        confirm: Some(vec![
+            format!("백업에 있는 태그와 메모 {saved}개가 돌아옵니다. 지금 목록에는 태그와 메모가 없으므로 사라지는 태그나 메모는 없습니다."),
+            "폴더와 파일 목록은 백업한 날의 것으로 바뀝니다. 그 뒤에 추가한 폴더는 목록에서 빠지므로 다시 추가해야 하고, 그 뒤에 뺀 폴더는 다시 나옵니다. 정리하는 파일들은 그대로입니다.".into(),
+            CANNOT_STOP.into(),
+        ]),
+    }
+}
+
+fn replace_way(found: &Comparison) -> Way {
+    let (lost, now) = (number(found.lost as u64), number(found.now as u64));
+    let mut body = vec!["지금 목록의 태그와 메모를 새 백업으로 저장합니다.".into()];
+    let mut confirm = vec!["이전 백업을 지금 상태로 덮어씁니다.".into()];
+    if found.lost > 0 {
+        body.push(format!(
+            "백업에만 있는 태그와 메모 {lost}개는 되살릴 수 없게 됩니다."
+        ));
+        confirm.push(format!(
+            "백업에만 있는 태그와 메모 {lost}개는 사라지고 다시 되살릴 수 없습니다."
+        ));
+    }
+    if found.lost < found.saved {
+        confirm.push("메모를 고친 파일은 백업에 있던 고치기 전의 메모도 사라집니다.".into());
+    }
+    confirm.push(match found.now {
+        0 => "지금 목록에는 태그와 메모가 없어서 새 백업에도 없습니다.".into(),
+        _ => format!("지금 목록에 있는 태그와 메모 {now}개는 그대로입니다."),
+    });
+    confirm.push(CANNOT_STOP.into());
+    Way {
+        body,
+        steps: vec![],
+        open_folder: false,
+        confirm: Some(confirm),
+    }
+}
+
+const CANNOT_STOP: &str = "시작하면 취소할 수 없습니다.";
+
+/// 지금과 백업을 견주지 못해 고를 수 없을 때.
+pub fn choice_failed(error: &Error) -> Told {
+    Told::failed(format!(
+        "백업을 지금 목록과 견주지 못해 고를 수 없습니다. 앱을 닫고 다시 켜 주세요. ({})",
+        reason(error)
+    ))
+}
+
+pub fn nothing_to_choose() -> Told {
+    Told::failed(
+        "백업의 상태가 바뀌어 아무것도 하지 않았습니다. 위쪽에 알림이 있으면 다시 확인해 주세요.",
+    )
+}
+
+/// 확인 창에 보인 것과 지금이 다를 때.
+pub fn choice_changed() -> Told {
+    Told::failed(
+        "그사이 목록이나 백업이 바뀌어 아무것도 하지 않았습니다. 위쪽 알림의 [결정하기]를 눌러 달라진 내용을 다시 확인해 주세요.",
+    )
+}
+
+pub fn restored() -> Told {
+    Told::done("백업에서 되살렸습니다. [다시 훑기]를 눌러 목록을 새로 맞추세요.")
+}
+
+pub fn restore_failed(error: &Error) -> Told {
+    Told::failed(match error {
+        Error::HasAnnotations => {
+            "지금 목록에 태그나 메모가 있어서 되살리지 않았습니다. 지금 목록과 백업은 그대로입니다."
+                .into()
+        }
+        // 되살린 다음의 마무리에서 실패했을 수도 있어, 되살리지 못했다고 하지 않는다.
+        _ => format!(
+            "백업에서 되살리는 작업을 끝까지 마치지 못했습니다. ({})",
+            reason(error)
+        ),
+    })
+}
+
+pub fn replaced() -> Told {
+    Told::done("지금 상태를 새 백업으로 저장했습니다.")
+}
+
+/// 복사한 다음의 마무리에서 실패했을 수도 있어, 저장하지 못했다고 하지 않는다.
+pub fn replace_failed(error: &Error) -> Told {
+    Told::failed(format!(
+        "지금 상태를 백업으로 저장하는 작업을 끝까지 마치지 못했습니다. 지금 목록은 그대로입니다. ({})",
+        reason(error)
+    ))
 }
 
 /// 백업은 못 했지만 계속 써도 되는 오류.
@@ -574,6 +766,7 @@ fn reason(error: &Error) -> String {
             Some(code) => return format!("DB 오류가 났습니다(오류 번호 {code})."),
             None => "DB의 내용을 읽지 못했습니다.",
         },
+        Error::BackupIo(_) => "백업 파일을 읽거나 쓰지 못했습니다.",
         _ => return format!("{error}."),
     };
     text.into()
@@ -590,9 +783,11 @@ pub const FULL: i32 = 13;
 pub const CANT_OPEN: i32 = 14;
 pub const PROTOCOL: i32 = 15;
 
-/// 파일의 내용과 상관없는 오류. `backup::daily`가 사본의 손상으로 바꾸지 않는 것과 같다.
-pub const NOT_CONTENT: [i32; 9] = [
-    PERMISSION, BUSY, LOCKED, NO_MEMORY, READ_ONLY, IO, FULL, CANT_OPEN, PROTOCOL,
+/// 파일의 내용과 상관없는 오류. `backup::daily`가 어느 파일의 것인지 구별하지 않고 그대로
+/// 내는 것과 같다. 디스크 오류(`IO`)는 구별해서 내므로 여기에 없다. 지금 DB의 것이면
+/// DB를 읽지 못한 것이다.
+pub const NOT_CONTENT: [i32; 8] = [
+    PERMISSION, BUSY, LOCKED, NO_MEMORY, READ_ONLY, FULL, CANT_OPEN, PROTOCOL,
 ];
 
 /// SQLite가 낸 오류면 그 결과 코드.
@@ -653,6 +848,7 @@ mod tests {
             Error::BackupIsDatabase,
             Error::DamagedDatabase,
             Error::DamagedBackup,
+            Error::BackupIo(io::Error::other("english").into()),
             Error::NoBackup,
             Error::HasAnnotations,
         ];
@@ -677,6 +873,7 @@ mod tests {
                 | Error::BackupIsDatabase
                 | Error::DamagedDatabase
                 | Error::DamagedBackup
+                | Error::BackupIo(_)
                 | Error::NoBackup
                 | Error::HasAnnotations => {}
             }
@@ -719,7 +916,9 @@ mod tests {
                 assert_eq!(m.title.contains("손상"), damaged, "{error:?}: {m:?}");
                 assert_eq!(!m.steps.is_empty(), damaged && has_backup, "{m:?}");
                 let m = check_failed(&error, has_backup);
-                assert_eq!(!m.steps.is_empty(), has_backup, "{error:?}: {m:?}");
+                // 디스크 오류는 손상이 아니라 잠깐 읽지 못한 것일 수 있다.
+                let moves = has_backup && sqlite_code(&error) != Some(IO);
+                assert_eq!(!m.steps.is_empty(), moves, "{error:?}: {m:?}");
             }
         }
     }
@@ -808,6 +1007,9 @@ mod tests {
                 reload_failed(&error),
                 search_failed(&error),
                 lookup_failed(&error),
+                choice_failed(&error),
+                restore_failed(&error),
+                replace_failed(&error),
                 Told::failed(place_reason(&error)),
             ] {
                 assert!(has_korean(&told.text), "{error:?}: {told:?}");
@@ -959,6 +1161,109 @@ mod tests {
         assert!(!text.contains("태그") && !text.contains("메모"), "{text}");
         assert!(text.contains("meta-backup.db를 다른 폴더로"), "{text}");
         assert!(!text.contains("meta.db"), "{text}");
+    }
+
+    fn compared(saved: usize, lost: usize, now: usize) -> Choice {
+        choice(&Comparison {
+            day: Some("2026-12-20".into()),
+            saved,
+            lost,
+            now,
+            stamp: String::new(),
+        })
+    }
+
+    /// 지금 있는 태그와 메모를 지우면서 되살리게 하지 않는다. 막으면 이유와 할 일을 알린다.
+    #[test]
+    fn restore_is_offered_only_when_nothing_is_lost() {
+        let empty = compared(1_234, 1_234, 0).restore;
+        assert!(empty.body.concat().contains("1,234개를 되살립니다"));
+        assert!(empty.steps.is_empty() && !empty.open_folder);
+        let confirm = empty.confirm.unwrap().join(" ");
+        for part in [
+            "1,234개가 돌아옵니다",
+            "사라지는 태그나 메모는 없습니다",
+            "추가한 폴더는 목록에서 빠지므로",
+            "취소할 수 없습니다",
+        ] {
+            assert!(confirm.contains(part), "{part}: {confirm}");
+        }
+
+        let busy = compared(4, 3, 2).restore;
+        assert_eq!(busy.confirm, None);
+        let text = busy.body.join(" ");
+        assert!(text.contains("2개 있어서 여기서는 되살릴 수 없"), "{text}");
+        assert!(text.contains("옮겨 둔 파일에만 남습니다"), "{text}");
+        assert_eq!(busy.steps, MOVE_DB_STEPS);
+        assert!(busy.open_folder);
+
+        let same = compared(4, 0, 4);
+        assert_eq!(same.restore.confirm, None);
+        assert!(same.restore.steps.is_empty() && !same.restore.open_folder);
+        // 메모의 내용만 다른 것은 잃은 것으로 세지 않으므로, 모두 있다고 하지 않는다.
+        let text = same.restore.body.concat();
+        assert!(text.contains("없어진 태그나 메모가 없어서"), "{text}");
+        assert!(text.contains("고치기 전의 메모가 있지만"), "{text}");
+        let about = same.about.concat();
+        assert!(about.contains("내용이 다를 수 있습니다"), "{about}");
+        for text in [&text, &about] {
+            assert!(!text.contains("모두 지금 목록에"), "{text}");
+        }
+    }
+
+    /// 복사는 됐는데 마무리만 실패했을 수도 있다.
+    #[test]
+    fn failed_change_does_not_say_nothing_was_done() {
+        let error = Error::DamagedBackup;
+        for text in [restore_failed(&error).text, replace_failed(&error).text] {
+            assert!(text.contains("끝까지 마치지 못했습니다"), "{text}");
+            assert!(text.contains(&reason(&error)), "{text}");
+        }
+    }
+
+    #[test]
+    fn replace_tells_what_is_lost() {
+        let choice = compared(4, 3, 2);
+        assert!(choice.replace.body.concat().contains("3개는 되살릴 수 없"));
+        let confirm = choice.replace.confirm.unwrap().join(" ");
+        for part in [
+            "3개는 사라지고 다시 되살릴 수 없습니다",
+            "고치기 전의 메모도 사라집니다",
+            "2개는 그대로입니다",
+            "취소할 수 없습니다",
+        ] {
+            assert!(confirm.contains(part), "{part}: {confirm}");
+        }
+        let none = compared(4, 0, 4).replace.confirm.unwrap().join(" ");
+        assert!(!none.contains("되살릴 수 없습니다"), "{none}");
+        let all = compared(4, 4, 0).replace.confirm.unwrap().join(" ");
+        assert!(all.contains("새 백업에도 없습니다"), "{all}");
+        assert!(!all.contains("고치기 전"), "{all}");
+    }
+
+    /// 사용자가 스스로 지웠을 수도 있으므로 잃었다고 단정하지 않는다.
+    #[test]
+    fn difference_does_not_say_why() {
+        let about = compared(4, 3, 1).about.join(" ");
+        for part in ["2026-12-20", "4개", "3개", "1개", "직접 지웠거나"] {
+            assert!(about.contains(part), "{part}: {about}");
+        }
+        let (lost, total) = (3, 4);
+        let banner = all_text(&backup_outcome(Outcome::Kept { lost, total }).unwrap());
+        assert!(banner.contains("직접 지웠을 때도"), "{banner}");
+        assert!(banner.contains("[결정하기]"), "{banner}");
+        for text in [&about, &banner] {
+            assert!(!text.contains("기능은 아직 없습니다"), "{text}");
+            assert!(!text.contains("손상"), "{text}");
+        }
+        let unknown = choice(&Comparison {
+            day: None,
+            saved: 4,
+            lost: 3,
+            now: 1,
+            stamp: String::new(),
+        });
+        assert!(unknown.about[0].starts_with("백업에는"), "{unknown:?}");
     }
 
     #[test]

@@ -41,6 +41,9 @@ pub enum Error {
     /// `backup::daily`가 사본의 내용을 읽거나 쓸 수 없었다. 표가 없거나 글자가 깨진 것도
     /// 든다. 지금 쓰는 DB의 손상이 아니고, 그 DB가 멀쩡하다는 뜻도 아니다.
     DamagedBackup,
+    /// `backup::daily`나 `backup::compare`가 사본을 읽거나 쓰다 디스크 오류를 만났다. 지금 쓰는
+    /// DB의 오류가 아니다.
+    BackupIo(rusqlite::Error),
     NoBackup,
     /// 지금 DB에 태그나 메모가 있어, 덮어쓰지 않으려고 복구하지 않았다.
     HasAnnotations,
@@ -49,8 +52,8 @@ pub enum Error {
 impl Error {
     /// DB 파일이 손상되었다는 뜻인지. `DamagedBackup`은 들지 않는다.
     ///
-    /// `db::open`과 `backup::daily`가 낸 오류에만 쓴다. `backup::replace`와 `backup::restore`의
-    /// 오류는 사본의 손상일 수도 있는데 어느 파일의 것인지 알려 주지 않는다.
+    /// `db::open`, `backup::daily`, `backup::compare`가 낸 오류에만 쓴다. `backup::replace`와
+    /// `backup::restore`의 오류는 사본의 손상일 수도 있는데 어느 파일의 것인지 알려 주지 않는다.
     pub fn is_damaged_db(&self) -> bool {
         match self {
             Error::DamagedDatabase | Error::NotADatabase => true,
@@ -93,6 +96,7 @@ impl fmt::Display for Error {
             }
             Error::DamagedDatabase => write!(f, "DB가 손상되었습니다"),
             Error::DamagedBackup => write!(f, "백업 사본이 손상되었습니다"),
+            Error::BackupIo(e) => write!(f, "백업 사본의 디스크 오류: {e}"),
             Error::NoBackup => write!(f, "백업 사본이 없습니다"),
             Error::HasAnnotations => {
                 write!(f, "지금 DB에 태그나 메모가 있어 복구하지 않았습니다")
@@ -104,7 +108,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Error::Sqlite(e) => Some(e),
+            Error::Sqlite(e) | Error::BackupIo(e) => Some(e),
             Error::Io(e) => Some(e),
             _ => None,
         }

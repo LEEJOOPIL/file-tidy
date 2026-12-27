@@ -27,6 +27,14 @@ const PROGRAMS: &[&str] = &[
     "appref-ms",
     "gadget",
     "jar",
+    "ppkg",
+    // 다른 프로그램 안에서 코드를 실행하는 추가 기능과 데이터베이스
+    "xll",
+    "vsto",
+    "accde",
+    "ade",
+    "adp",
+    "mde",
     // 스크립트
     "bat",
     "cmd",
@@ -34,6 +42,7 @@ const PROGRAMS: &[&str] = &[
     "psm1",
     "psd1",
     "ps1xml",
+    "vb",
     "vbs",
     "vbe",
     "js",
@@ -62,6 +71,16 @@ const PROGRAMS: &[&str] = &[
     "reg",
     "inf",
     "chm",
+    "hlp",
+    "theme",
+    "diagcab",
+    "rdp",
+    "wsb",
+    // 열면 드라이브로 연결되는 디스크 이미지
+    "iso",
+    "img",
+    "vhd",
+    "vhdx",
 ];
 
 /// 파일을 연결된 프로그램으로 연다. 온라인 전용인데 `confirmed`가 아니면 열지 않고
@@ -76,8 +95,11 @@ pub fn open(
     check_path(path)?;
     // 확장자가 없는 이름을 넘기면 Windows가 `이름.exe` 같은 파일을 먼저 찾을 수 있다.
     let extension = extension(path).ok_or(message::NO_PROGRAM)?;
-    if is_program(extension) || is_dangerous(&format!(".{extension}")) {
+    if is_program(extension) {
         return Err(message::PROGRAM.into());
+    }
+    if is_dangerous(&format!(".{extension}")) {
+        return Err(message::DANGEROUS.into());
     }
     let online_only = online_only(Path::new(path)).map_err(|e| message::file_failed(&e))?;
     if online_only && !confirmed {
@@ -258,8 +280,27 @@ mod tests {
         };
         let never = |_: &Path| -> io::Result<()> { panic!("열었다") };
         let result = open(r"C:\a.b.새것", true, is_dangerous, |_| Ok(false), never);
-        assert_eq!(result, Err(message::PROGRAM.into()));
+        // 프로그램인지는 모르므로 프로그램이라고 하지 않는다.
+        assert_eq!(result, Err(message::DANGEROUS.into()));
         assert_eq!(asked.into_inner(), [".새것"]);
+    }
+
+    /// 위의 검사는 `PROGRAMS`를 돌아서, 거기서 하나를 지워도 실패하지 않는다. 빠지면 안 되는
+    /// 것을 따로 적는다.
+    #[test]
+    fn well_known_programs_stay_in_the_list() {
+        for extension in [
+            "exe", "com", "scr", "pif", "cpl", "msi", "msp", "msix", "appx", "jar", "bat", "cmd",
+            "ps1", "vb", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "py", "lnk", "url", "scf",
+            "msc", "reg", "inf", "chm", "hlp", "theme", "xll", "vsto", "accde", "ade", "adp",
+            "mde", "ppkg", "diagcab", "rdp", "wsb", "iso", "img", "vhd", "vhdx",
+        ] {
+            assert!(is_program(extension), "{extension}");
+        }
+        // 매크로가 든 문서는 그 프로그램이 실행하기 전에 묻는다.
+        for extension in ["docm", "xlsm", "pptm", "docx", "hwp", "pdf", "zip", "html"] {
+            assert!(!is_program(extension), "{extension}");
+        }
     }
 
     /// `계약서`를 넘기면 Windows가 옆에 있는 `계약서.exe`를 실행할 수 있다.

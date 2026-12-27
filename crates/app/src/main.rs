@@ -32,6 +32,9 @@ fn main() -> tauri::Result<()> {
             commands::start_scan,
             commands::cancel_scan,
             commands::search,
+            commands::backup_choice,
+            commands::restore_backup,
+            commands::replace_backup,
             commands::open_file,
             commands::show_in_folder,
             commands::open_data_folder
