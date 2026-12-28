@@ -8,30 +8,70 @@
     <script src="app.js" defer></script>
   </head>
   <body>
+    <!-- 탐색기와 비슷하게 그린 그림. CSP가 그림 파일을 막아 여기에 그린다. 색은 style.css에 있다. -->
+    <svg hidden>
+      <symbol id="icon-folder" viewBox="0 0 16 16"><path class="folder-back" d="M1 3.5a1 1 0 0 1 1-1h3.6l1.6 1.6H14a1 1 0 0 1 1 1V12H1z"/><path class="folder-front" d="M1 6h14v6.5a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1z"/></symbol>
+      <symbol id="icon-note" viewBox="0 0 16 16"><path class="note-page" d="M2.5 2h11v8.5l-3 3h-8z"/><path class="note-fold" d="M13.5 10.5h-3v3"/><path class="note-line" d="M5 5h6M5 7.5h6M5 10h3"/></symbol>
+      <symbol id="icon-file" viewBox="0 0 16 16"><path class="page" d="M3.5 1.5h6l3 3v10h-9z"/><path class="fold" d="M9.5 1.5v3h3"/></symbol>
+      <symbol id="icon-text" viewBox="0 0 16 16"><path class="page" d="M3.5 1.5h6l3 3v10h-9z"/><path class="fold" d="M9.5 1.5v3h3"/><path class="lines" d="M5.5 7h5M5.5 9h5M5.5 11h3"/></symbol>
+      <symbol id="icon-doc" viewBox="0 0 16 16"><path class="page" d="M3.5 1.5h6l3 3v10h-9z"/><path class="fold" d="M9.5 1.5v3h3"/><rect class="blue" x="1.5" y="7" width="9" height="6" rx="1"/><path class="on" d="M3.5 9h5M3.5 11h3"/></symbol>
+      <symbol id="icon-sheet" viewBox="0 0 16 16"><path class="page" d="M3.5 1.5h6l3 3v10h-9z"/><path class="fold" d="M9.5 1.5v3h3"/><rect class="green" x="1.5" y="7" width="9" height="6" rx="1"/><path class="on" d="M3 10h6M6 8v4"/></symbol>
+      <symbol id="icon-slides" viewBox="0 0 16 16"><path class="page" d="M3.5 1.5h6l3 3v10h-9z"/><path class="fold" d="M9.5 1.5v3h3"/><rect class="orange" x="1.5" y="7" width="9" height="6" rx="1"/><path class="on" d="M4 9h4v2.2H4z"/></symbol>
+      <symbol id="icon-pdf" viewBox="0 0 16 16"><path class="page" d="M3.5 1.5h6l3 3v10h-9z"/><path class="fold" d="M9.5 1.5v3h3"/><rect class="red" x="1.5" y="7" width="9" height="6" rx="1"/><path class="on" d="M3.5 11.5c2-1 2.500-2 2.500-3.500 0 1.500 1 2.500 2.500 2.500"/></symbol>
+      <symbol id="icon-image" viewBox="0 0 16 16"><rect class="page" x="1.500" y="2.500" width="13" height="11" rx="1"/><circle class="orange" cx="5" cy="6" r="1.300"/><path class="blue" d="M2.500 12.500 6.500 8.500 9 11l2-2 2.500 3.500z"/></symbol>
+      <symbol id="icon-video" viewBox="0 0 16 16"><rect class="violet" x="1.500" y="3" width="13" height="10" rx="1.500"/><path class="solid" d="M6.500 5.500v5l4-2.500z"/></symbol>
+      <symbol id="icon-audio" viewBox="0 0 16 16"><path class="page" d="M3.5 1.5h6l3 3v10h-9z"/><path class="fold" d="M9.5 1.5v3h3"/><path class="tune" d="M7 11.500V7l3.500-.800v4.300"/><circle class="violet" cx="6" cy="11.500" r="1.200"/><circle class="violet" cx="9.500" cy="10.500" r="1.200"/></symbol>
+      <symbol id="icon-archive" viewBox="0 0 16 16"><path class="folder-back" d="M1 3.500a1 1 0 0 1 1-1h3.600l1.600 1.600H14a1 1 0 0 1 1 1V12H1z"/><path class="folder-front" d="M1 6h14v6.500a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1z"/><path class="zip" d="M10.500 4.500v5.500"/><rect class="tag" x="9.500" y="9.500" width="2" height="2.500"/></symbol>
+      <symbol id="icon-app" viewBox="0 0 16 16"><rect class="page" x="1.500" y="2.500" width="13" height="11" rx="1"/><path class="blue" d="M2 3h12v2.500H2z"/><path class="lines" d="M4 8h4M4 10.500h7"/></symbol>
+      <symbol id="glyph-none" viewBox="0 0 16 16"></symbol>
+      <symbol id="glyph-back" viewBox="0 0 16 16"><path d="M13.500 8h-11M7 3.500 2.500 8 7 12.500"/></symbol>
+      <symbol id="glyph-forward" viewBox="0 0 16 16"><path d="M2.500 8h11M9 3.500 13.500 8 9 12.500"/></symbol>
+      <symbol id="glyph-up" viewBox="0 0 16 16"><path d="M8 13.500v-11M3.500 7 8 2.500 12.500 7"/></symbol>
+      <symbol id="glyph-reload" viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.600-3.700M13 2v3h-3"/></symbol>
+      <symbol id="glyph-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.500"/><path d="m10.500 10.500 3.500 3.500"/></symbol>
+      <symbol id="glyph-new" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 5v6M5 8h6"/></symbol>
+      <symbol id="glyph-down" viewBox="0 0 16 16"><path d="M4.500 6.500 8 10l3.500-3.500"/></symbol>
+      <symbol id="glyph-cut" viewBox="0 0 16 16"><circle cx="4.500" cy="12" r="1.800"/><circle cx="11.500" cy="12" r="1.800"/><path d="M5.500 10.500 11.500 2M10.500 10.500 4.500 2"/></symbol>
+      <symbol id="glyph-copy" viewBox="0 0 16 16"><rect x="5.500" y="2" width="8" height="9.500" rx="1.200"/><path d="M3.500 4.500a1 1 0 0 0-1 1V12.500a1.500 1.500 0 0 0 1.500 1.500h5.500a1 1 0 0 0 1-1"/></symbol>
+      <symbol id="glyph-paste" viewBox="0 0 16 16"><path d="M5.500 3H4a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h2M10.500 3H12a1 1 0 0 1 1 1v1.500"/><rect x="5.500" y="1.800" width="5" height="2.400" rx="1"/><rect x="7.500" y="7" width="6" height="7.200" rx="1"/></symbol>
+      <symbol id="glyph-rename" viewBox="0 0 16 16"><path d="M9 4H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h6M13 4a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1M9.500 2h3M9.500 14h3M11 2v12M4.500 8H7"/></symbol>
+      <symbol id="glyph-delete" viewBox="0 0 16 16"><path d="M2.500 4h11M6 4V2.500h4V4M4 4l.7 9a1 1 0 0 0 1 1h4.600a1 1 0 0 0 1-1L12 4M6.800 6.800v4.500M9.200 6.800v4.500"/></symbol>
+      <symbol id="glyph-sort" viewBox="0 0 16 16"><path d="M5 13V3M2.500 5.500 5 3l2.500 2.500M11 3v10M8.500 10.500 11 13l2.500-2.500"/></symbol>
+      <symbol id="glyph-open" viewBox="0 0 16 16"><path d="M9 2.500h4.500V7M13.500 2.500 8 8M6.500 3.500H4A1.500 1.500 0 0 0 2.500 5v7A1.500 1.500 0 0 0 4 13.500h7a1.500 1.500 0 0 0 1.500-1.500V9.500"/></symbol>
+      <symbol id="glyph-folder" viewBox="0 0 16 16"><path d="M1.500 4A1 1 0 0 1 2.500 3h3.300l1.500 1.500h6.200a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/></symbol>
+      <symbol id="glyph-note" viewBox="0 0 16 16"><path d="M2.500 2.500h11V10l-3.500 3.500h-7.500zM13.500 10H10v3.500M5 5.500h6M5 8h4"/></symbol>
+      <symbol id="glyph-check" viewBox="0 0 16 16"><path d="m3 8.500 3.500 3.500L13 4.500"/></symbol>
+    </svg>
+    <template id="drawing"><svg aria-hidden="true"><use href="#glyph-none"></use></svg></template>
     <h1 class="for-reader">내 파일 목록</h1>
     <!-- 내용이 바뀔 때 화면 낭독기가 읽도록 빈 채로 미리 둔다. -->
     <section id="notice" role="alert"></section>
     <header id="bar" hidden>
       <div id="moving">
-        <button id="back" type="button" aria-label="뒤로">←</button>
-        <button id="forward" type="button" aria-label="앞으로">→</button>
-        <button id="up" type="button" aria-label="상위 폴더">↑</button>
-        <nav id="place" aria-label="현재 위치"><ol id="path"></ol></nav>
+        <button id="back" type="button" aria-label="뒤로" title="뒤로 (Alt+←)"><svg class="glyph" aria-hidden="true"><use href="#glyph-back"></use></svg></button>
+        <button id="forward" type="button" aria-label="앞으로" title="앞으로 (Alt+→)"><svg class="glyph" aria-hidden="true"><use href="#glyph-forward"></use></svg></button>
+        <button id="up" type="button" aria-label="상위 폴더" title="상위 폴더 (Alt+↑)"><svg class="glyph" aria-hidden="true"><use href="#glyph-up"></use></svg></button>
+        <button id="reload" type="button" aria-label="새로 고침" title="새로 고침"><svg class="glyph" aria-hidden="true"><use href="#glyph-reload"></use></svg></button>
+        <nav id="place" aria-label="현재 위치"><svg class="icon" aria-hidden="true"><use href="#icon-folder"></use></svg><ol id="path"></ol></nav>
         <div id="search" role="search">
           <label for="query" class="for-reader">파일 찾기</label>
           <input id="query" type="search" maxlength="200" placeholder="이름, 폴더, 태그, 메모로 찾기" autocomplete="off" spellcheck="false" aria-describedby="query-help">
+          <svg class="glyph" aria-hidden="true"><use href="#glyph-search"></use></svg>
           <p id="query-help" class="for-reader">[내 정리]의 폴더에 넣은 파일과 등록한 원본 폴더의 파일을 찾습니다. 폴더 이름을 입력하면 그 안의 파일이 모두 나옵니다.</p>
         </div>
       </div>
-      <div id="making">
-        <button id="new-folder" type="button" aria-describedby="edit-blocked">+ 새 폴더</button>
-        <button id="new-note" type="button" aria-describedby="note-place edit-blocked">+ 새 노트</button>
-        <button id="paste" type="button" aria-describedby="clip edit-blocked">붙여넣기</button>
-        <p id="note-place"></p>
-        <!-- 복사하거나 잘라낸 것과 다음에 할 일. 폴더를 옮겨 다녀도 남는다. -->
-        <p id="clip" role="status"></p>
+      <div id="making" role="toolbar" aria-label="도구 모음">
+        <button id="new" type="button" aria-haspopup="menu" aria-expanded="false" aria-describedby="edit-blocked"><svg class="glyph" aria-hidden="true"><use href="#glyph-new"></use></svg>새로 만들기<svg class="glyph" aria-hidden="true"><use href="#glyph-down"></use></svg></button>
+        <span class="split"></span>
+        <button id="cut" type="button" aria-label="잘라내기" title="잘라내기 (Ctrl+X)" aria-describedby="cut-help many-help"><svg class="glyph" aria-hidden="true"><use href="#glyph-cut"></use></svg></button>
+        <button id="copy" type="button" aria-label="복사" title="복사 (Ctrl+C)" aria-describedby="many-help"><svg class="glyph" aria-hidden="true"><use href="#glyph-copy"></use></svg></button>
+        <button id="paste" type="button" aria-label="붙여넣기" title="붙여넣기 (Ctrl+V)" aria-describedby="clip edit-blocked"><svg class="glyph" aria-hidden="true"><use href="#glyph-paste"></use></svg></button>
+        <button id="rename" type="button" aria-label="이름 바꾸기" title="이름 바꾸기 (F2)" aria-describedby="many-help edit-blocked"><svg class="glyph" aria-hidden="true"><use href="#glyph-rename"></use></svg></button>
+        <button id="delete" type="button" aria-label="삭제" title="삭제 (Delete)" aria-describedby="unlink-help many-help edit-blocked"><svg class="glyph" aria-hidden="true"><use href="#glyph-delete"></use></svg></button>
+        <span class="split"></span>
+        <button id="sort" type="button" aria-haspopup="menu" aria-expanded="false"><svg class="glyph" aria-hidden="true"><use href="#glyph-sort"></use></svg>정렬<svg class="glyph" aria-hidden="true"><use href="#glyph-down"></use></svg></button>
         <details id="tag-filter">
-          <summary>태그로 좁히기</summary>
+          <summary>태그로 좁히기<svg class="glyph" aria-hidden="true"><use href="#glyph-down"></use></svg></summary>
           <p id="filter-help">고른 태그가 모두 달린 파일만 나옵니다.</p>
           <p id="filter-none"></p>
           <div id="filter-tags" role="group" aria-label="태그" aria-describedby="filter-help"></div>
@@ -84,9 +124,10 @@
           <table id="items" role="grid" aria-multiselectable="true" aria-label="폴더, 노트, 파일" hidden>
             <thead>
               <tr role="row">
-                <th role="columnheader" scope="col">이름</th>
-                <th role="columnheader" scope="col">수정한 날</th>
-                <th role="columnheader" scope="col">크기</th>
+                <th role="columnheader" scope="col" data-sort="name"><button type="button">이름</button></th>
+                <th role="columnheader" scope="col" data-sort="day"><button type="button">수정한 날짜</button></th>
+                <th role="columnheader" scope="col" data-sort="type"><button type="button">유형</button></th>
+                <th role="columnheader" scope="col" data-sort="size"><button type="button">크기</button></th>
               </tr>
             </thead>
             <tbody id="item-rows" role="rowgroup"></tbody>
@@ -96,15 +137,14 @@
         <section id="results" aria-label="찾은 파일" hidden>
           <p id="found" role="status"></p>
           <p id="search-failed" role="alert"></p>
-          <!-- 좁은 창에서는 표로 그리지 않으므로 표라는 것을 role로도 적는다. -->
           <table id="files" role="grid" aria-multiselectable="true" aria-label="찾은 파일" hidden>
             <thead>
               <tr role="row">
                 <th role="columnheader" scope="col">이름</th>
                 <th role="columnheader" scope="col">위치</th>
+                <th role="columnheader" scope="col">수정한 날짜</th>
+                <th role="columnheader" scope="col">유형</th>
                 <th role="columnheader" scope="col">크기</th>
-                <th role="columnheader" scope="col">수정한 날</th>
-                <th role="columnheader" scope="col">열기와 태그</th>
               </tr>
             </thead>
             <tbody id="rows" role="rowgroup"></tbody>
@@ -120,18 +160,15 @@
       </div>
       <!-- 고른 폴더, 노트, 파일 가운데 하나를 보인다. 여럿을 골랐으면 몇 개인지만 보인다. -->
       <aside id="details" aria-labelledby="details-name" hidden>
+        <div id="details-icon"></div>
         <h2 id="details-name" tabindex="-1"></h2>
         <p id="edit-blocked" role="status"></p>
         <p id="nothing"></p>
         <div id="many-part" hidden>
-          <button id="copy-many" type="button" aria-describedby="many-help edit-blocked">복사</button>
-          <button id="cut-many" type="button" aria-describedby="many-help edit-blocked">잘라내기</button>
           <p id="many-help"></p>
         </div>
         <div id="folder-part" hidden>
-          <button id="rename-folder" type="button" aria-describedby="edit-blocked">이름 바꾸기</button>
-          <button id="cut-folder" type="button" aria-describedby="edit-blocked">잘라내기</button>
-          <button id="delete-folder" type="button" aria-describedby="edit-blocked">지우기</button>
+          <p id="folder-place"></p>
         </div>
         <div id="note-part" hidden>
           <label for="note-title">제목</label>
@@ -139,9 +176,6 @@
           <label for="note-body">본문</label>
           <textarea id="note-body" rows="12" autocomplete="off" spellcheck="false" aria-describedby="note-help edit-blocked"></textarea>
           <button id="save-note" type="button" aria-describedby="edit-blocked">저장</button>
-          <button id="copy-note" type="button" aria-describedby="edit-blocked">복사</button>
-          <button id="cut-note" type="button" aria-describedby="edit-blocked">잘라내기</button>
-          <button id="delete-note" type="button" aria-describedby="edit-blocked">지우기</button>
           <p id="note-help">[저장]을 눌러야 저장됩니다.</p>
           <p id="note-saved" role="status"></p>
           <p id="note-failed" role="alert"></p>
@@ -150,11 +184,8 @@
           <p id="details-folder"></p>
           <p id="details-about"></p>
           <button id="open-this" type="button">열기</button>
-          <button id="show-this" type="button">폴더에서 보기</button>
-          <button id="copy-file" type="button" aria-describedby="edit-blocked">복사</button>
-          <button id="cut-file" type="button" aria-describedby="cut-help edit-blocked">잘라내기</button>
-          <button id="unlink" type="button" aria-describedby="unlink-help edit-blocked">삭제</button>
-          <p id="unlink-help"><bdi id="unlink-folder"></bdi> 폴더에서만 없어집니다. 원본 파일과 태그, 메모는 그대로 남습니다.</p>
+          <button id="show-this" type="button">파일 위치 열기</button>
+          <p id="unlink-help">[삭제]를 누르면 <bdi id="unlink-folder"></bdi> 폴더에서만 없어집니다. 원본 파일과 태그, 메모는 그대로 남습니다.</p>
           <p id="cut-help"></p>
           <h3 id="tags-title">태그</h3>
           <p id="no-tags">아직 태그가 없습니다.</p>
@@ -179,6 +210,8 @@
     </main>
     <!-- 원본 폴더 칸을 접어 두어도 보여야 하는 진행과 결과. -->
     <div id="foot">
+      <!-- 복사하거나 잘라낸 것과 다음에 할 일. 폴더를 옮겨 다녀도 남는다. -->
+      <p id="clip" role="status"></p>
       <p id="progress" role="status"></p>
       <p id="comparing" role="status"></p>
       <p id="changed" role="status"></p>
@@ -186,7 +219,10 @@
       <p id="failed" role="alert"></p>
       <p id="drop-failed" role="alert"></p>
       <p id="disconnected" role="alert" hidden>프로그램에서 답이 없습니다. 앱을 닫고 다시 켜 주세요.</p>
+      <!-- 고를 때마다 바뀌므로 낭독기가 따라 읽지 않게 role을 쓰지 않는다. -->
+      <div id="status-bar"><span id="item-count"></span><span id="pick-count"></span></div>
     </div>
+    <div id="menu" role="menu" popover></div>
     <!-- 끄는 동안 몇 개가 어느 폴더에 들어가는지 알린다. 놓은 결과는 아래쪽 알림 줄에 나온다. -->
     <p id="drop-hint" hidden></p>
     <!-- 새 폴더, 새 노트, 이름 바꾸기가 함께 쓴다. -->
