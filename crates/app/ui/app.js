@@ -2872,12 +2872,111 @@ watchEdge("details", -1);
 window.addEventListener("resize", fitPanes);
 fitPanes();
 
+// 두 목록의 제목 칸의 폭. 탐색기처럼 경계선을 끌면 왼쪽 칸이 바뀌고 나머지는 밀린다.
+
+const COLUMN_MIN = 60;
+/** 처음 폭. style.css와 같다. 0은 남는 자리를 쓰는 칸이다. */
+const COLUMNS = {
+  items: [0, 150, 130, 84],
+  files: [0, 0, 150, 130, 84],
+};
+const COLUMNS_KEY = "columns";
+const columnWidths = new CSSStyleSheet();
+/** 사용자가 정한 폭. 없는 목록은 창에 맞춰 보인다. */
+const columns = {};
+
+try {
+  const saved = JSON.parse(localStorage.getItem(COLUMNS_KEY));
+  for (const [table, first] of Object.entries(COLUMNS)) {
+    const widths = saved?.[table];
+    if (
+      Array.isArray(widths) &&
+      widths.length === first.length &&
+      widths.every((width) => Number.isFinite(width) && width >= COLUMN_MIN)
+    ) {
+      columns[table] = widths;
+    }
+  }
+} catch {
+  // 읽지 못하면 처음 폭을 쓴다.
+}
+
+/** 폭을 정한 목록은 좁아도 칸을 숨기지 않고 옆으로 스크롤한다. */
+function showColumns() {
+  const rules = Object.entries(columns).flatMap(([table, widths]) => {
+    const total = widths.reduce((sum, width) => sum + width);
+    return [
+      `#${table} { width: ${total}px; }`,
+      `#${table} :is(th, td):nth-child(n) { display: table-cell; }`,
+      ...widths.map((width, i) => `#${table} th:nth-child(${i + 1}) { width: ${width}px; }`),
+    ];
+  });
+  columnWidths.replaceSync(rules.join("\n"));
+}
+
+function keepColumns() {
+  try {
+    localStorage.setItem(COLUMNS_KEY, JSON.stringify(columns));
+  } catch {
+    // 기억하지 못해도 지금 폭은 그대로 쓴다.
+  }
+}
+
+/** 지금 보이는 폭. 숨은 칸은 처음 폭으로 나온다. */
+function seenWidths(table) {
+  return [...byId(table).querySelectorAll("thead th")].map((head, i) =>
+    Math.max(COLUMN_MIN, Math.round(head.getBoundingClientRect().width) || COLUMNS[table][i]),
+  );
+}
+
+/** 마우스로만 쓴다. 잘린 내용은 고르면 오른쪽에 모두 나온다. */
+function watchColumn(table, head, i) {
+  const edge = document.createElement("span");
+  edge.className = "column-edge";
+  edge.setAttribute("aria-hidden", "true");
+  let held = null;
+  edge.addEventListener("pointerdown", (event) => {
+    if (event.button === 0) {
+      held = { x: event.clientX, widths: seenWidths(table) };
+      edge.setPointerCapture(event.pointerId);
+      edge.classList.add("held");
+    }
+  });
+  edge.addEventListener("pointermove", (event) => {
+    // 누르기만 한 것은 바꾸지 않는다.
+    if (held && (columns[table] || event.clientX !== held.x)) {
+      const width = Math.round(held.widths[i] + event.clientX - held.x);
+      columns[table] = held.widths.with(i, Math.max(COLUMN_MIN, width));
+      showColumns();
+    }
+  });
+  // 놓거나 도중에 끊기면 온다.
+  edge.addEventListener("lostpointercapture", () => {
+    held = null;
+    edge.classList.remove("held");
+    keepColumns();
+  });
+  edge.addEventListener("dblclick", () => {
+    delete columns[table];
+    showColumns();
+    keepColumns();
+  });
+  head.append(edge);
+}
+
+for (const table of Object.keys(COLUMNS)) {
+  byId(table)
+    .querySelectorAll("thead th")
+    .forEach((head, i) => watchColumn(table, head, i));
+}
+showColumns();
+
 // 메뉴. [새로 만들기]와 [정렬], 마우스 오른쪽 단추가 함께 쓴다.
 
 const menu = byId("menu");
 /** 메뉴의 자리. CSP가 style 속성을 막아 스타일시트로 정한다. */
 const menuPlace = new CSSStyleSheet();
-document.adoptedStyleSheets = [paneWidths, menuPlace];
+document.adoptedStyleSheets = [paneWidths, columnWidths, menuPlace];
 /** 메뉴를 연 단추. 오른쪽 단추로 열었으면 null이다. */
 let menuFrom = null;
 
