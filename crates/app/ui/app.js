@@ -857,9 +857,9 @@ onPress(byId("leave-discard"), () => {
 
 function tagRow(name) {
   const row = document.createElement("li");
-  const button = element("button", "빼기");
+  const button = element("button", "삭제");
   button.type = "button";
-  button.setAttribute("aria-label", `${name} 태그 빼기`);
+  button.setAttribute("aria-label", `${name} 태그 삭제`);
   button.setAttribute("aria-describedby", "edit-blocked");
   onPress(button, () => {
     // 이 단추가 사라지면 옆 단추로 초점을 옮긴다.
@@ -1219,7 +1219,7 @@ function folderItem(id) {
 const TYPES = new Map(
   [
     ["doc", "Word 문서", "doc docx docm rtf"],
-    ["doc", "한글 문서", "hwp hwpx"],
+    ["hangul", "한글 문서", "hwp hwpx"],
     ["sheet", "Excel 워크시트", "xls xlsx xlsm"],
     ["sheet", "CSV 파일", "csv"],
     ["slides", "PowerPoint 프레젠테이션", "ppt pptx pptm"],
@@ -2772,12 +2772,112 @@ function onItemKey(event) {
 
 document.addEventListener("keydown", onItemKey);
 
+// 세 칸의 폭. 경계선을 끌거나 화살표 키로 바꾼다.
+
+const PANE_MIN = 120;
+/** 가운데 칸에 남기는 폭. */
+const MIDDLE_MIN = 240;
+const PANES_KEY = "panes";
+/** CSP가 style 속성을 막아 스타일시트로 정한다. */
+const paneWidths = new CSSStyleSheet();
+/** 사용자가 정한 폭. 창이 작아 줄여 보여도 이 값은 남아, 창을 키우면 돌아온다. */
+const panes = { side: 220, details: 290 };
+/** 지금 보이는 폭. */
+const fitted = { ...panes };
+
+try {
+  const saved = JSON.parse(localStorage.getItem(PANES_KEY));
+  for (const name of Object.keys(panes)) {
+    if (Number.isFinite(saved?.[name])) {
+      panes[name] = Math.max(PANE_MIN, saved[name]);
+    }
+  }
+} catch {
+  // 읽지 못하면 처음 폭을 쓴다.
+}
+
+/** 양쪽 칸이 함께 쓸 수 있는 폭. */
+function paneRoom() {
+  return Math.max(PANE_MIN * 2, document.documentElement.clientWidth - MIDDLE_MIN - 2);
+}
+
+/** 가운데 칸이 남게 양쪽을 같은 비율로 줄인다. */
+function fitPanes() {
+  const room = paneRoom();
+  const scale = Math.min(1, room / (panes.side + panes.details));
+  const least = Math.max(PANE_MIN, Math.round(panes.side * scale));
+  const side = Math.min(least, room - PANE_MIN);
+  const details = Math.max(PANE_MIN, Math.min(panes.details, room - side));
+  Object.assign(fitted, { side, details });
+  paneWidths.replaceSync(`.ready main { --side: ${side}px; --details: ${details}px; }`);
+  for (const name of Object.keys(panes)) {
+    const edge = byId(`${name}-edge`);
+    edge.setAttribute("aria-valuemin", String(PANE_MIN));
+    edge.setAttribute("aria-valuemax", String(room - PANE_MIN));
+    edge.setAttribute("aria-valuenow", String(fitted[name]));
+  }
+}
+
+/** 한쪽 칸의 폭을 정한다. 다른 쪽은 보이는 그대로 둔다. */
+function setPane(name, width) {
+  const other = name === "side" ? "details" : "side";
+  const most = paneRoom() - fitted[other];
+  panes[other] = fitted[other];
+  panes[name] = Math.round(Math.max(PANE_MIN, Math.min(width, most)));
+  fitPanes();
+}
+
+function keepPanes() {
+  try {
+    localStorage.setItem(PANES_KEY, JSON.stringify(panes));
+  } catch {
+    // 기억하지 못해도 지금 폭은 그대로 쓴다.
+  }
+}
+
+/** `toward`는 오른쪽으로 움직일 때 넓어지면 1, 좁아지면 -1이다. */
+function watchEdge(name, toward) {
+  const edge = byId(`${name}-edge`);
+  let held = null;
+  edge.addEventListener("pointerdown", (event) => {
+    if (event.button === 0) {
+      held = { x: event.clientX, width: fitted[name] };
+      edge.setPointerCapture(event.pointerId);
+      edge.classList.add("held");
+    }
+  });
+  edge.addEventListener("pointermove", (event) => {
+    if (held) {
+      setPane(name, held.width + (event.clientX - held.x) * toward);
+    }
+  });
+  // 놓거나 도중에 끊기면 온다.
+  edge.addEventListener("lostpointercapture", () => {
+    held = null;
+    edge.classList.remove("held");
+    keepPanes();
+  });
+  edge.addEventListener("keydown", (event) => {
+    const step = { ArrowLeft: -16, ArrowRight: 16 }[event.key];
+    if (step && !event.altKey && !event.ctrlKey && !event.shiftKey) {
+      event.preventDefault();
+      setPane(name, fitted[name] + step * toward);
+      keepPanes();
+    }
+  });
+}
+
+watchEdge("side", 1);
+watchEdge("details", -1);
+window.addEventListener("resize", fitPanes);
+fitPanes();
+
 // 메뉴. [새로 만들기]와 [정렬], 마우스 오른쪽 단추가 함께 쓴다.
 
 const menu = byId("menu");
 /** 메뉴의 자리. CSP가 style 속성을 막아 스타일시트로 정한다. */
 const menuPlace = new CSSStyleSheet();
-document.adoptedStyleSheets = [menuPlace];
+document.adoptedStyleSheets = [paneWidths, menuPlace];
 /** 메뉴를 연 단추. 오른쪽 단추로 열었으면 null이다. */
 let menuFrom = null;
 
