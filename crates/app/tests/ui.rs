@@ -62,7 +62,7 @@ fn no_remote_address() {
 
 /// 화면에서 값을 받는 명령과, 화면이 넘기는 모양, 명령이 받는 값. 경로는 어디에도 없다.
 /// 파일을 여는 명령은 확인 여부도 그대로 적어, 묻지 않고 확인했다고 하는 것이 드러나게 한다.
-const WITH_VALUES: [(&str, &[&str], &[&str]); 28] = [
+const WITH_VALUES: [(&str, &[&str], &[&str]); 29] = [
     // 채널로는 끌고 있는 자리와 한 번만 쓰는 번호만 받는다.
     (
         "watch_drops",
@@ -79,6 +79,17 @@ const WITH_VALUES: [(&str, &[&str], &[&str]); 28] = [
         "tidy_contents",
         &["{ id, epoch }"],
         &["id: i64", "epoch: u64"],
+    ),
+    // 하위 폴더는 그 안의 파일 번호와 몇 단계 안쪽인지로 가리킨다.
+    (
+        "computer_contents",
+        &["{ root, inside, depth, epoch }"],
+        &[
+            "root: i64",
+            "inside: Option<i64>",
+            "depth: usize",
+            "epoch: u64",
+        ],
     ),
     // `parent`가 없으면 맨 위에 만든다.
     (
@@ -511,7 +522,7 @@ fn refused_choice_forgets_the_old_one() {
     // 검색 결과에서는 어느 폴더에서 뺄지 정해지지 않고, 폴더는 복사할 수 없다.
     let why = body_of("function pickBlocked(");
     assert!(why.contains("within === undefined"), "{why}");
-    assert!(why.contains("hasFolder(list) ? NO_FOLDER_COPY"), "{why}");
+    assert!(why.contains("hasFolder(list) ? noFolder(list)"), "{why}");
 }
 
 /// 여럿을 고르면 보이던 것을 닫으므로, 쓰던 글이 있으면 먼저 묻는다.
@@ -866,12 +877,36 @@ fn menu_checks_again_when_pressed() {
     assert!(APP_JS.contains("replaceSync(`#menu { left: ${left}px; top: ${top}px; }`)"));
 }
 
+/// 컴퓨터 폴더는 보기만 한다. 그 안에 만들거나 넣지 못하고, 원본을 옮기거나 지우지 못한다.
+#[test]
+fn computer_folders_are_only_for_viewing() {
+    assert!(body_of("function canCreate(").contains("!isElsewhere()"));
+    assert!(body_of("function isElsewhere(").contains("place() !== null"));
+    for name in ["function pasteBlocked(", "function dropTarget("] {
+        let body = body_of(name);
+        assert!(body.contains("} else if (place()) {") || body.contains("if (place()) {"));
+        assert!(body.contains("NO_PLACE"), "{body}");
+    }
+    // 뺄 정리용 폴더가 없으므로 잘라내기와 삭제가 막힌다.
+    let items = body_of("function placeItems(");
+    assert!(!items.contains("within"), "{items}");
+    assert!(body_of("function canCut(").contains("within !== undefined"));
+    assert!(body_of("function canDelete(").contains("within !== undefined"));
+    // 화면은 경로가 아니라 번호와 단계만 보낸다.
+    let load = body_of("function loadContents(");
+    assert!(
+        load.contains("const { root, inside, depth } = away;"),
+        "{load}"
+    );
+}
+
 /// 창이 작아도 세 칸을 옆으로 나란히 둔다. 경계선을 끌거나 화살표 키로 칸의 폭을 바꾼다.
 #[test]
 fn panes_stay_side_by_side_and_resize() {
     let css = FILES[2].1;
     assert!(!css.contains("@media (max-width"));
-    assert_eq!(css.matches("grid-template-columns:").count(), 1);
+    // 세 칸의 폭은 한 곳에서만 정한다.
+    assert_eq!(css.matches("var(--side").count(), 1);
     for id in ["side-edge", "details-edge"] {
         let (_, edge) = INDEX_HTML.split_once(&format!(r#"id="{id}""#)).unwrap();
         let (edge, _) = edge.split_once('>').unwrap();

@@ -41,6 +41,9 @@ pub const NOT_READY: &str = "지금은 파일 목록을 쓸 수 없습니다.";
 pub const QUERY_TOO_LONG: &str = "검색어는 200자까지 쓸 수 있습니다.";
 pub const SLASH: &str = "폴더를 구분할 때는 / 대신 \\(₩)를 쓰세요.";
 pub const CAPPED: &str = "1,000개까지만 보여 줍니다. 검색어를 더 입력해 범위를 좁혀 주세요.";
+/// 등록한 컴퓨터 폴더를 볼 때.
+pub const FOLDER_CAPPED: &str = "많아서 폴더와 파일을 각각 1,000개까지만 보여 줍니다. 찾는 것이 없으면 위의 검색칸에 이름을 입력해 주세요.";
+pub const NOT_REGISTERED: &str = "등록을 해제한 폴더입니다. 다시 보려면 [폴더 추가]를 눌러 주세요.";
 pub const FILE_GONE: &str = "마지막 업데이트 때 없었음";
 /// 정리용 폴더에 넣은 파일의 원본이 지금 그 자리에 없다는 표시.
 pub const NO_ORIGINAL: &str = "원본을 찾을 수 없음";
@@ -854,6 +857,8 @@ pub fn tidy_failed(error: &Error) -> Told {
     match error {
         Error::FolderNotFound(_) => Told::failed(FOLDER_GONE),
         Error::NoteNotFound(_) => Told::failed(NOTE_GONE),
+        Error::RootNotFound(_) => Told::failed(NOT_REGISTERED),
+        Error::FileNotFound(_) => Told::failed(LIST_CHANGED),
         _ => Told::failed(format!(
             "폴더와 노트를 읽지 못했습니다. ({})",
             reason(error)

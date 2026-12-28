@@ -17,8 +17,8 @@ use crate::{
     message::{self, Choice},
     native, open,
     state::{
-        AppState, Details, Found, NoteText, SavedNote, ScanReport, Status, Tag, TidyContents,
-        TidyFolders, TidyItem,
+        AppState, ComputerContents, Details, Found, NoteText, SavedNote, ScanReport, Status, Tag,
+        TidyContents, TidyFolders, TidyItem,
     },
 };
 
@@ -144,6 +144,20 @@ pub async fn tidy_folders(app: AppHandle) -> Result<TidyFolders, String> {
 pub async fn tidy_contents(app: AppHandle, id: i64, epoch: u64) -> Result<TidyContents, String> {
     wait_for(app, move |state| {
         state.tidy_contents(id, epoch, online_only)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn computer_contents(
+    app: AppHandle,
+    root: i64,
+    inside: Option<i64>,
+    depth: usize,
+    epoch: u64,
+) -> Result<ComputerContents, String> {
+    wait_for(app, move |state| {
+        state.computer_contents(root, inside, depth, epoch)
     })
     .await
 }

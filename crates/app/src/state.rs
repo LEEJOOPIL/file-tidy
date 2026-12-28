@@ -15,6 +15,7 @@ use file_tidy_core::{
     Connection, Error,
     annotate::{self, TagCount},
     backup::{self, Outcome},
+    browse::{self, Inside},
     db,
     organize::{self, Item},
     platform::FileIds,
@@ -233,6 +234,22 @@ struct TidyFolder {
     /// 맨 위 폴더에는 없다.
     parent_id: Option<i64>,
     name: String,
+}
+
+/// 등록한 컴퓨터 폴더나 그 하위 폴더에 바로 든 것.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct ComputerContents {
+    folders: Vec<ComputerFolder>,
+    files: Vec<FoundFile>,
+    /// 많아서 다 보이지 못했다는 안내.
+    capped: Option<&'static str>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct ComputerFolder {
+    name: String,
+    /// 이 폴더 안의 파일 번호. 폴더를 열 때 돌려받는다.
+    file: i64,
 }
 
 /// 정리용 폴더에 바로 든 노트와 파일.
@@ -537,6 +554,31 @@ impl AppState {
         Ok(TidyContents {
             notes: found.notes.into_iter().map(note).collect(),
             files: found.files.into_iter().map(file).collect(),
+        })
+    }
+
+    /// 등록한 컴퓨터 폴더나 그 하위 폴더에 든 것. 마지막으로 훑은 목록만 읽고 디스크는 보지 않는다.
+    /// 하위 폴더는 그 안의 파일 번호 `inside`와 몇 단계 안쪽인지로 가리켜 경로를 받지 않는다.
+    pub fn computer_contents(
+        &self,
+        root: i64,
+        inside: Option<i64>,
+        depth: usize,
+        epoch: u64,
+    ) -> Result<ComputerContents, String> {
+        let inside = inside.map(|file| Inside { file, depth });
+        let found = self.read_tidy(epoch, |conn| browse::list(conn, root, inside))?;
+        let (folders, files) = (found.folders, found.files);
+        let capped = folders.len() > MAX_FILES || files.len() > MAX_FILES;
+        let folder = |folder: browse::Subfolder| ComputerFolder {
+            name: folder.name,
+            file: folder.file,
+        };
+        let file = |row| FoundFile::new(row, epoch);
+        Ok(ComputerContents {
+            folders: folders.into_iter().take(MAX_FILES).map(folder).collect(),
+            files: files.into_iter().take(MAX_FILES).map(file).collect(),
+            capped: capped.then_some(message::FOLDER_CAPPED),
         })
     }
 
@@ -3770,6 +3812,41 @@ mod tests {
         let at = Spot::new((1.0, 1.0), (2, 2), 1.0, false).unwrap();
         state.drops.drop(at, paths.to_vec());
         ticket.load(Relaxed)
+    }
+
+    /// 추가한 폴더를 번호와 단계만으로 둘러보고, 많으면 다 보이지 않았다고 알린다.
+    #[test]
+    fn computer_folders_are_browsed_without_paths() {
+        let data = Data::new();
+        let state = data.start();
+        let folder = data.files("문서", &["b.txt", "a.txt"]);
+        data.files("문서/안", &["c.txt"]);
+        add(&state, &folder).unwrap();
+        let root = state.status().folders[0].id;
+
+        let top = state.computer_contents(root, None, 0, 0).unwrap();
+        let names: Vec<_> = top.files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["a.txt", "b.txt"]);
+        assert_eq!(top.folders[0].name, "안");
+        assert_eq!(top.capped, None);
+        let inside = Some(top.folders[0].file);
+        let inner = state.computer_contents(root, inside, 1, 0).unwrap();
+        assert_eq!(inner.files[0].name, "c.txt");
+        // 옛 번호로는 보이지 않는다.
+        let old = state.computer_contents(root, inside, 1, 1);
+        assert_eq!(old, Err(message::LIST_CHANGED.into()));
+
+        let names: Vec<_> = (0..MAX_FILES).map(|i| format!("{i}.txt")).collect();
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        data.files("문서", &names);
+        state.start_scan().unwrap();
+        let many = state.computer_contents(root, None, 0, 0).unwrap();
+        assert_eq!(many.files.len(), MAX_FILES);
+        assert_eq!(many.capped, Some(message::FOLDER_CAPPED));
+
+        state.remove_folder(root, 0).unwrap();
+        let gone = state.computer_contents(root, None, 0, 0);
+        assert_eq!(gone, Err(message::NOT_REGISTERED.into()));
     }
 
     /// 놓은 파일을 넣고, 새로 넣은 수를 사실대로 알린다. 원본은 그대로 있다.

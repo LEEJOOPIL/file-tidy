@@ -907,9 +907,48 @@ tbody tr:focus-visible {
 }
 
 #folders button {
-  flex: none;
   margin: 0;
   padding: 2px 8px;
+}
+
+#folders .unregister {
+  flex: none;
+}
+
+/* 이름 아래에 경로를 작게 보인다. */
+#folders .open-root {
+  display: grid;
+  flex: 1;
+  grid-template-columns: 16px minmax(0, 1fr);
+  gap: 0 6px;
+  align-items: center;
+  min-width: 0;
+  padding: 4px 6px;
+  border-color: transparent;
+  background: none;
+  text-align: start;
+}
+
+.open-root > bdi {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.open-root > .where {
+  grid-column: 2;
+  color: var(--quiet);
+  font-size: 11px;
+}
+
+#folders .open-root:hover {
+  background: var(--hover);
+}
+
+/* 색만으로 나타내지 않게 왼쪽에 막대를 둔다. */
+#folders .open-root[aria-current="true"] {
+  background: var(--chosen);
+  box-shadow: inset 3px 0 var(--focus);
 }
 
 .places p {
