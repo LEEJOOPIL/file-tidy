@@ -713,8 +713,8 @@ fn removing_a_file_says_the_original_stays() {
     let (_, help) = INDEX_HTML.split_once(r#"<p id="unlink-help">"#).unwrap();
     let (help, _) = help.split_once("</p>").unwrap();
     for part in [
-        r#"<bdi id="unlink-folder"></bdi> 폴더에서만"#,
-        "원본 파일",
+        r#"'<bdi id="unlink-folder"></bdi>' 폴더에서만"#,
+        "원본 파일은 지워지지 않습니다",
         "태그",
         "메모",
     ] {
