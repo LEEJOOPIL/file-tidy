@@ -58,7 +58,7 @@
           <label for="query" class="for-reader">파일 찾기</label>
           <input id="query" type="search" maxlength="200" placeholder="이름, 폴더, 태그, 메모로 찾기" autocomplete="off" spellcheck="false" aria-describedby="query-help">
           <svg class="glyph" aria-hidden="true"><use href="#glyph-search"></use></svg>
-          <p id="query-help" class="for-reader">[내 정리]의 폴더에 넣은 파일과 등록한 원본 폴더의 파일을 찾습니다. 폴더 이름을 입력하면 그 안의 파일이 모두 나옵니다.</p>
+          <p id="query-help" class="for-reader">[내 정리]의 폴더에 넣은 파일과 [내 컴퓨터 폴더]에 등록한 폴더의 파일을 찾습니다. 폴더 이름을 입력하면 그 안의 파일이 모두 나옵니다.</p>
         </div>
       </div>
       <div id="making" role="toolbar" aria-label="도구 모음">
@@ -93,16 +93,16 @@
         <p id="tree-failed" role="alert"></p>
         <!-- 정리용 폴더만 쓰는 사람에게는 필요 없어 접어 둔다. -->
         <details id="folder-pane">
-          <summary><h2>폴더 추가</h2></summary>
+          <summary><h2>내 컴퓨터 폴더</h2></summary>
           <p id="scan-about"></p>
-          <button id="add-folder" type="button" aria-describedby="progress">원본 폴더 추가</button>
-          <button id="start-scan" type="button" aria-describedby="progress">다시 훑기</button>
+          <button id="add-folder" type="button" aria-describedby="progress">폴더 추가</button>
+          <button id="start-scan" type="button" aria-describedby="progress">파일 목록 업데이트</button>
           <!-- 자주 바뀌므로 낭독기가 바뀔 때마다 읽지 않게 role을 쓰지 않는다. -->
           <p id="count" hidden></p>
           <button id="cancel-scan" type="button" hidden>취소</button>
-          <ul id="folders" aria-label="등록한 원본 폴더"></ul>
+          <ul id="folders" aria-label="등록한 폴더"></ul>
           <section id="report" aria-labelledby="report-title" hidden>
-            <h2 id="report-title">마지막으로 마친 훑기에서 알릴 점</h2>
+            <h2 id="report-title">확인이 필요한 항목</h2>
             <div id="unseen" hidden>
               <p id="unseen-text"></p>
               <button id="unseen-toggle" type="button" aria-expanded="false" aria-controls="unseen-list" aria-describedby="unseen-text">자세히</button>
@@ -256,11 +256,11 @@
       <button id="delete-note-confirm" type="button">지우기</button>
     </dialog>
     <dialog id="remove-dialog" aria-labelledby="remove-title" aria-describedby="remove-path remove-detail">
-      <h2 id="remove-title">이 원본 폴더를 목록에서 뺄까요?</h2>
+      <h2 id="remove-title">이 폴더의 등록을 해제할까요?</h2>
       <p><bdi id="remove-path"></bdi></p>
       <p id="remove-detail"></p>
       <button id="remove-cancel" type="button" autofocus>취소</button>
-      <button id="remove-confirm" type="button">빼기</button>
+      <button id="remove-confirm" type="button">등록 해제</button>
     </dialog>
     <dialog id="open-dialog" aria-labelledby="open-title" aria-describedby="open-name open-detail">
       <h2 id="open-title">이 파일을 열까요?</h2>

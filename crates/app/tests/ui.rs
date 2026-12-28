@@ -728,7 +728,34 @@ fn removing_a_file_says_the_original_stays() {
     for start in ["function showAside() {", "function afterMove("] {
         assert!(body_of(start).contains("showUnlink();"), "{start}");
     }
-    assert!(INDEX_HTML.contains("<summary><h2>폴더 추가</h2></summary>"));
+}
+
+/// 컴퓨터의 폴더를 등록하는 칸의 말. 진짜 폴더가 지워지는 것처럼 보이지 않게 [등록 해제]라고 한다.
+#[test]
+fn computer_folders_use_plain_words() {
+    for part in [
+        "<h2>내 컴퓨터 폴더</h2>",
+        ">폴더 추가</button>",
+        ">파일 목록 업데이트</button>",
+        r#"<button id="remove-confirm" type="button">등록 해제</button>"#,
+    ] {
+        assert!(INDEX_HTML.contains(part), "{part}");
+    }
+    assert!(body_of("function folderRow(").contains(r#"element("button", "등록 해제")"#));
+    // 주석이 아닌 곳에는 옛말이 남지 않는다.
+    let page = INDEX_HTML
+        .split("<!--")
+        .map(|part| part.split_once("-->").map_or(part, |(_, after)| after));
+    let code = [APP_JS, include_str!("../src/message.rs")]
+        .into_iter()
+        .flat_map(str::lines)
+        .map(|line| line.trim_start())
+        .filter(|line| !["//", "/*", "*"].iter().any(|mark| line.starts_with(mark)));
+    for text in page.chain(code) {
+        for word in ["훑", "원본 폴더", "\"빼기"] {
+            assert!(!text.contains(word), "{word}: {text}");
+        }
+    }
 }
 
 /// 검색어도 고른 태그도 없으면 폴더 목록을 보이고 찾지 않는다.

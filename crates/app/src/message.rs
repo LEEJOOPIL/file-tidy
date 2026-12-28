@@ -20,17 +20,17 @@ pub const ALREADY_RUNNING: &str =
     "이 프로그램이 이미 켜져 있습니다. 작업 표시줄에서 창을 선택하세요.";
 pub const OPENING: &str = "파일 목록을 여는 중입니다…";
 pub const CHECKING_BACKUP: &str = "정리한 내용의 백업을 확인하는 중입니다…";
-pub const READY: &str = "여기에 등록한 폴더의 파일은 마지막으로 훑은 목록에서 찾습니다. 그 뒤에 바뀐 파일은 [다시 훑기]를 눌러야 목록에 반영됩니다.";
-pub const NO_FOLDERS: &str = "등록하지 않아도 [내 정리]의 폴더와 노트를 쓸 수 있습니다. 원본 폴더를 등록하면 그 안의 모든 파일을 이름으로 찾을 수 있습니다. 파일은 옮기거나 고치지 않고, 내용도 읽지 않습니다.";
-pub const ADDING: &str = "원본 폴더를 추가하는 중입니다…";
-pub const REMOVING: &str = "원본 폴더를 목록에서 빼는 중입니다…";
-pub const SCANNING: &str = "원본 폴더를 훑는 중입니다… 그동안에도 검색할 수 있습니다.";
+pub const READY: &str = "여기에 등록한 폴더의 파일은 마지막으로 업데이트한 목록에서 찾습니다. 그 뒤에 바뀐 파일은 [파일 목록 업데이트]를 눌러야 목록에 반영됩니다.";
+pub const NO_FOLDERS: &str = "등록하지 않아도 [내 정리]의 폴더와 노트를 쓸 수 있습니다. 내 컴퓨터의 폴더를 등록하면 그 안의 모든 파일을 이름으로 찾을 수 있습니다. 파일은 옮기거나 고치지 않고, 내용도 읽지 않습니다.";
+pub const ADDING: &str = "폴더를 추가하는 중입니다…";
+pub const REMOVING: &str = "폴더의 등록을 해제하는 중입니다…";
+pub const SCANNING: &str = "파일 목록을 업데이트하는 중입니다… 그동안에도 검색할 수 있습니다.";
 pub const RESTORING: &str =
     "백업에서 되살리는 중입니다… 취소할 수 없습니다. 끝날 때까지 기다려 주세요.";
 pub const REPLACING: &str =
     "지금 상태를 백업으로 저장하는 중입니다… 취소할 수 없습니다. 끝날 때까지 기다려 주세요.";
 /// 훑은 것을 목록에 반영하는 동안에는 취소되지 않는다. 그때인지 화면은 알 수 없다.
-pub const CANCELLING: &str = "취소하는 중입니다. 느린 드라이브에서는 시간이 걸릴 수 있습니다. 이미 목록에 반영하고 있으면 취소되지 않고 훑기를 마칩니다.";
+pub const CANCELLING: &str = "취소하는 중입니다. 느린 드라이브에서는 시간이 걸릴 수 있습니다. 이미 목록에 반영하고 있으면 취소되지 않고 업데이트를 마칩니다.";
 pub const REMOVE_DETAIL: &str = "원본 파일은 지워지지 않고 태그와 메모도 남습니다. [내 정리]의 폴더에 넣은 파일은 거기에 그대로 있습니다. 같은 위치에서 다시 추가하면 이어서 쓸 수 있습니다.";
 
 // 명령을 거부한 이유.
@@ -41,11 +41,11 @@ pub const NOT_READY: &str = "지금은 파일 목록을 쓸 수 없습니다.";
 pub const QUERY_TOO_LONG: &str = "검색어는 200자까지 쓸 수 있습니다.";
 pub const SLASH: &str = "폴더를 구분할 때는 / 대신 \\(₩)를 쓰세요.";
 pub const CAPPED: &str = "1,000개까지만 보여 줍니다. 검색어를 더 입력해 범위를 좁혀 주세요.";
-pub const FILE_GONE: &str = "마지막으로 훑을 때 없었음";
+pub const FILE_GONE: &str = "마지막 업데이트 때 없었음";
 /// 정리용 폴더에 넣은 파일의 원본이 지금 그 자리에 없다는 표시.
 pub const NO_ORIGINAL: &str = "원본을 찾을 수 없음";
-const NO_FILES: &str = "등록한 원본 폴더와 [내 정리]의 폴더에 파일이 없습니다.";
-const NO_FILES_YET: &str = "아직 목록에 파일이 없습니다. 훑기를 마치면 여기에 나옵니다.";
+const NO_FILES: &str = "등록한 폴더와 [내 정리]의 폴더에 파일이 없습니다.";
+const NO_FILES_YET: &str = "아직 목록에 파일이 없습니다. 업데이트를 마치면 여기에 나옵니다.";
 
 // 태그와 메모 고치기.
 pub const SAVED: &str = "저장했습니다.";
@@ -94,7 +94,7 @@ pub const CLOSE_UNSAVED: &str =
 // 파일 열기와 폴더에서 보기.
 pub const ONLY_WINDOWS: &str = "파일 열기와 폴더에서 보기는 Windows에서만 됩니다.";
 pub const LIST_CHANGED: &str = "목록이 바뀌었습니다. 목록에서 다시 골라 주세요.";
-pub const FILE_MISSING: &str = "파일을 찾을 수 없습니다. 옮겼거나 지웠거나 드라이브가 빠졌을 수 있습니다. 드라이브를 확인하세요. 등록한 원본 폴더의 파일이면 [다시 훑기]를 눌러 주세요.";
+pub const FILE_MISSING: &str = "파일을 찾을 수 없습니다. 옮겼거나 지웠거나 드라이브가 빠졌을 수 있습니다. 드라이브를 확인하세요. [내 컴퓨터 폴더]에 등록한 폴더의 파일이면 [파일 목록 업데이트]를 눌러 주세요.";
 pub const ONLINE_ONLY: &str = "이 파일은 PC가 아니라 온라인에 있습니다. 열면 OneDrive 같은 프로그램이 인터넷에서 내려받습니다.";
 pub const PROGRAM: &str = "프로그램을 실행할 수 있는 파일이나 바로 가기라서 여기서는 열지 않습니다. 필요하면 [폴더에서 보기]로 찾아 직접 여세요.";
 /// 문서나 데이터 파일일 수도 있어 프로그램이라고 하지 않는다.
@@ -409,13 +409,13 @@ fn restore_way(found: &Comparison) -> Way {
     }
     Way {
         body: vec![format!(
-            "백업에 있는 정리한 내용({TIDIED}) {saved}개를 되살립니다. 등록한 원본 폴더와 파일 목록도 백업한 날의 것으로 바뀝니다."
+            "백업에 있는 정리한 내용({TIDIED}) {saved}개를 되살립니다. 등록한 폴더와 파일 목록도 백업한 날의 것으로 바뀝니다."
         )],
         steps: vec![],
         open_folder: false,
         confirm: Some(vec![
             format!("백업에 있는 정리한 내용 {saved}개가 돌아옵니다. 태그와 메모, 폴더와 노트도 백업한 날의 것으로 돌아옵니다. 지금은 정리한 내용이 없으므로 사라지는 것은 없습니다."),
-            "등록한 원본 폴더와 파일 목록은 백업한 날의 것으로 바뀝니다. 그 뒤에 추가한 원본 폴더는 목록에서 빠지므로 다시 추가해야 하고, 그 뒤에 뺀 원본 폴더는 다시 나옵니다. 원본 파일들은 그대로입니다.".into(),
+            "등록한 폴더와 파일 목록은 백업한 날의 것으로 바뀝니다. 그 뒤에 등록한 폴더는 목록에서 빠지므로 다시 추가해야 하고, 그 뒤에 등록을 해제한 폴더는 다시 나옵니다. 원본 파일들은 그대로입니다.".into(),
             CANNOT_STOP.into(),
         ]),
     }
@@ -478,7 +478,7 @@ pub fn choice_changed() -> Told {
 
 pub fn restored() -> Told {
     Told::done(
-        "백업에서 되살렸습니다. 등록한 원본 폴더가 있으면 [다시 훑기]를 눌러 목록을 새로 맞추세요.",
+        "백업에서 되살렸습니다. 등록한 폴더가 있으면 [파일 목록 업데이트]를 눌러 목록을 새로 맞추세요.",
     )
 }
 
@@ -573,14 +573,14 @@ const NOT_READ_ONLY: &str = "읽기 전용이 아닌데도 이 안내가 계속 
 
 pub fn scan_done(cancelled_late: bool) -> Told {
     Told::done(if cancelled_late {
-        "취소하기 전에 이미 다 훑어서 훑기를 마쳤습니다."
+        "취소하기 전에 이미 파일 목록 업데이트를 마쳤습니다."
     } else {
-        "훑기를 마쳤습니다."
+        "파일 목록을 업데이트했습니다."
     })
 }
 
 pub fn folder_removed() -> Told {
-    Told::done("원본 폴더를 목록에서 뺐습니다.")
+    Told::done("폴더의 등록을 해제했습니다.")
 }
 
 /// 폴더를 고르거나 등록하지 못했을 때.
@@ -600,7 +600,7 @@ pub fn add_failed(error: &Error) -> Told {
 /// 폴더 선택 창을 띄우지 못했을 때. 고른 폴더나 파일 시스템의 문제가 아니다.
 pub fn pick_failed(error: &io::Error) -> Told {
     Told::failed(match error.kind() {
-        ErrorKind::Unsupported => "원본 폴더 추가는 Windows에서만 됩니다.".into(),
+        ErrorKind::Unsupported => "폴더 추가는 Windows에서만 됩니다.".into(),
         _ => format!("폴더 선택 창을 열지 못했습니다.{}", code_text(error)),
     })
 }
@@ -616,16 +616,18 @@ pub fn reload_failed(error: &Error) -> Told {
 pub fn remove_failed(error: &Error) -> Told {
     Told::failed(match error {
         Error::RootNotFound(_) => "폴더 목록이 바뀌었습니다. 목록을 다시 확인해 주세요.".into(),
-        _ => format!("폴더를 빼지 못했습니다. ({})", reason(error)),
+        _ => format!("폴더의 등록을 해제하지 못했습니다. ({})", reason(error)),
     })
 }
 
 /// 취소했거나 실패해서 DB에 반영하지 않았을 때.
 pub fn scan_failed(error: &Error) -> Told {
     match error {
-        Error::Cancelled => Told::done("훑기를 취소했습니다. 목록은 훑기 전과 같습니다."),
+        Error::Cancelled => {
+            Told::done("파일 목록 업데이트를 취소했습니다. 목록은 바뀌지 않았습니다.")
+        }
         _ => Told::failed(format!(
-            "훑지 못했습니다. 목록은 훑기 전과 같습니다. ({})",
+            "파일 목록을 업데이트하지 못했습니다. 목록은 바뀌지 않았습니다. ({})",
             reason(error)
         )),
     }
@@ -657,7 +659,7 @@ pub fn unseen(count: usize) -> Option<String> {
 pub fn unsure(count: usize) -> Option<String> {
     (count > 0).then(|| {
         format!(
-            "파일 {}개는 태그와 메모가 다른 파일의 것일 수 있습니다. 직접 확인해 주세요. 이 목록은 다시 훑거나 앱을 끄면 사라집니다.",
+            "파일 {}개는 태그와 메모가 다른 파일의 것일 수 있습니다. 직접 확인해 주세요. 이 목록은 파일 목록을 다시 업데이트하거나 앱을 끄면 사라집니다.",
             number(count as u64)
         )
     })
@@ -1406,7 +1408,7 @@ mod tests {
             }
         }
         assert_eq!(file_failed(&ErrorKind::NotFound.into()), FILE_MISSING);
-        for part in ["찾을 수 없습니다", "드라이브", "[다시 훑기]"] {
+        for part in ["찾을 수 없습니다", "드라이브", "[파일 목록 업데이트]"] {
             assert!(FILE_MISSING.contains(part), "{part}");
         }
         assert_eq!(lookup_failed(&Error::FileNotFound(1)).text, LIST_CHANGED);
@@ -1726,7 +1728,7 @@ mod tests {
             "1,234개가 돌아옵니다",
             "폴더와 노트도 백업한 날의 것으로 돌아옵니다",
             "사라지는 것은 없습니다",
-            "추가한 원본 폴더는 목록에서 빠지므로",
+            "등록한 폴더는 목록에서 빠지므로",
             "취소할 수 없습니다",
         ] {
             assert!(confirm.contains(part), "{part}: {confirm}");
