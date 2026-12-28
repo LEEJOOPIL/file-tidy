@@ -774,11 +774,10 @@ fn commands_take_only_the_agreed_values() {
     }
 }
 
-/// 검색어의 길이와 한 번에 보이는 수는 두 곳에 적혀 있다. 폭은 style.css에만 있다.
+/// 검색어의 길이와 한 번에 보이는 수는 두 곳에 적혀 있다.
 #[test]
 fn numbers_written_twice_are_the_same() {
     assert!(!APP_JS.contains("matchMedia"));
-    assert!(FILES[2].1.contains("@media (max-width: 800px)"));
     assert!(INDEX_HTML.contains(r#"maxlength="200""#));
     assert!(include_str!("../src/state.rs").contains("const MAX_QUERY: usize = 200;"));
     assert!(APP_JS.contains("const PAGE = 100;"));
@@ -835,9 +834,60 @@ fn menu_checks_again_when_pressed() {
     let (_, pressed) = item.split_once("onPress(item, () => {").unwrap();
     let (before, _) = pressed.split_once("run();").unwrap();
     assert!(before.contains("if (can()) {"), "{item}");
-    assert_eq!(APP_JS.matches("new CSSStyleSheet(").count(), 1);
-    assert_eq!(APP_JS.matches("replaceSync(").count(), 1);
+    assert_eq!(APP_JS.matches("new CSSStyleSheet(").count(), 2);
+    assert_eq!(APP_JS.matches("replaceSync(").count(), 2);
     assert!(APP_JS.contains("replaceSync(`#menu { left: ${left}px; top: ${top}px; }`)"));
+}
+
+/// 창이 작아도 세 칸을 옆으로 나란히 둔다. 경계선을 끌거나 화살표 키로 칸의 폭을 바꾼다.
+#[test]
+fn panes_stay_side_by_side_and_resize() {
+    let css = FILES[2].1;
+    assert!(!css.contains("@media (max-width"));
+    assert_eq!(css.matches("grid-template-columns:").count(), 1);
+    for id in ["side-edge", "details-edge"] {
+        let (_, edge) = INDEX_HTML.split_once(&format!(r#"id="{id}""#)).unwrap();
+        let (edge, _) = edge.split_once('>').unwrap();
+        for part in [
+            r#"role="separator""#,
+            r#"aria-orientation="vertical""#,
+            r#"tabindex="0""#,
+        ] {
+            assert!(edge.contains(part), "{id}: {part}");
+        }
+    }
+    assert!(APP_JS.contains(r#"window.addEventListener("resize", fitPanes);"#));
+    // 폭은 숫자로만 정한다.
+    assert!(
+        APP_JS
+            .contains("replaceSync(`.ready main { --side: ${side}px; --details: ${details}px; }`)")
+    );
+}
+
+/// 16px로 그린 그림을 오른쪽에 크게 보여도 선이 굵어지지 않는다.
+#[test]
+fn large_icons_keep_thin_lines() {
+    let (_, rule) = FILES[2].1.split_once(".thin {").unwrap();
+    let (rule, _) = rule.split_once('}').unwrap();
+    assert!(
+        rule.contains("vector-effect: non-scaling-stroke;"),
+        "{rule}"
+    );
+    for name in ["note", "slides", "pdf"] {
+        let (_, icon) = INDEX_HTML
+            .split_once(&format!(r#"<symbol id="icon-{name}""#))
+            .unwrap();
+        let (icon, _) = icon.split_once("</symbol>").unwrap();
+        assert!(icon.contains("thin"), "{name}");
+    }
+}
+
+/// 파일에서 태그를 없애는 단추는 [삭제]다.
+#[test]
+fn tag_button_says_delete() {
+    let row = body_of("function tagRow(name) {");
+    assert!(row.contains(r#"element("button", "삭제")"#), "{row}");
+    assert!(row.contains("`${name} 태그 삭제`"), "{row}");
 }
 
 /// 화면이 그리는 그림은 모두 index.html에 있다. 없으면 빈칸으로 보인다.

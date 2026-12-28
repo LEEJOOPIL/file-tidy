@@ -11,18 +11,19 @@
     <!-- 탐색기와 비슷하게 그린 그림. CSP가 그림 파일을 막아 여기에 그린다. 색은 style.css에 있다. -->
     <svg hidden>
       <symbol id="icon-folder" viewBox="0 0 16 16"><path class="folder-back" d="M1 3.5a1 1 0 0 1 1-1h3.6l1.6 1.6H14a1 1 0 0 1 1 1V12H1z"/><path class="folder-front" d="M1 6h14v6.5a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1z"/></symbol>
-      <symbol id="icon-note" viewBox="0 0 16 16"><path class="note-page" d="M2.5 2h11v8.5l-3 3h-8z"/><path class="note-fold" d="M13.5 10.5h-3v3"/><path class="note-line" d="M5 5h6M5 7.5h6M5 10h3"/></symbol>
-      <symbol id="icon-file" viewBox="0 0 16 16"><path class="page" d="M3.5 1.5h6l3 3v10h-9z"/><path class="fold" d="M9.5 1.5v3h3"/></symbol>
-      <symbol id="icon-text" viewBox="0 0 16 16"><path class="page" d="M3.5 1.5h6l3 3v10h-9z"/><path class="fold" d="M9.5 1.5v3h3"/><path class="lines" d="M5.5 7h5M5.5 9h5M5.5 11h3"/></symbol>
-      <symbol id="icon-doc" viewBox="0 0 16 16"><path class="page" d="M3.5 1.5h6l3 3v10h-9z"/><path class="fold" d="M9.5 1.5v3h3"/><rect class="blue" x="1.5" y="7" width="9" height="6" rx="1"/><path class="on" d="M3.5 9h5M3.5 11h3"/></symbol>
-      <symbol id="icon-sheet" viewBox="0 0 16 16"><path class="page" d="M3.5 1.5h6l3 3v10h-9z"/><path class="fold" d="M9.5 1.5v3h3"/><rect class="green" x="1.5" y="7" width="9" height="6" rx="1"/><path class="on" d="M3 10h6M6 8v4"/></symbol>
-      <symbol id="icon-slides" viewBox="0 0 16 16"><path class="page" d="M3.5 1.5h6l3 3v10h-9z"/><path class="fold" d="M9.5 1.5v3h3"/><rect class="orange" x="1.5" y="7" width="9" height="6" rx="1"/><path class="on" d="M4 9h4v2.2H4z"/></symbol>
-      <symbol id="icon-pdf" viewBox="0 0 16 16"><path class="page" d="M3.5 1.5h6l3 3v10h-9z"/><path class="fold" d="M9.5 1.5v3h3"/><rect class="red" x="1.5" y="7" width="9" height="6" rx="1"/><path class="on" d="M3.5 11.5c2-1 2.500-2 2.500-3.500 0 1.500 1 2.500 2.500 2.500"/></symbol>
-      <symbol id="icon-image" viewBox="0 0 16 16"><rect class="page" x="1.500" y="2.500" width="13" height="11" rx="1"/><circle class="orange" cx="5" cy="6" r="1.300"/><path class="blue" d="M2.500 12.500 6.500 8.500 9 11l2-2 2.500 3.500z"/></symbol>
-      <symbol id="icon-video" viewBox="0 0 16 16"><rect class="violet" x="1.500" y="3" width="13" height="10" rx="1.500"/><path class="solid" d="M6.500 5.500v5l4-2.500z"/></symbol>
-      <symbol id="icon-audio" viewBox="0 0 16 16"><path class="page" d="M3.5 1.5h6l3 3v10h-9z"/><path class="fold" d="M9.5 1.5v3h3"/><path class="tune" d="M7 11.500V7l3.500-.800v4.300"/><circle class="violet" cx="6" cy="11.500" r="1.200"/><circle class="violet" cx="9.500" cy="10.500" r="1.200"/></symbol>
-      <symbol id="icon-archive" viewBox="0 0 16 16"><path class="folder-back" d="M1 3.500a1 1 0 0 1 1-1h3.600l1.600 1.600H14a1 1 0 0 1 1 1V12H1z"/><path class="folder-front" d="M1 6h14v6.500a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1z"/><path class="zip" d="M10.500 4.500v5.500"/><rect class="tag" x="9.500" y="9.500" width="2" height="2.500"/></symbol>
-      <symbol id="icon-app" viewBox="0 0 16 16"><rect class="page" x="1.500" y="2.500" width="13" height="11" rx="1"/><path class="blue" d="M2 3h12v2.500H2z"/><path class="lines" d="M4 8h4M4 10.500h7"/></symbol>
+      <symbol id="icon-note" viewBox="0 0 32 32"><path class="note-page thin" d="M5 3h22v19l-7 7H5z"/><path class="note-fold thin" d="M27 22h-7v7z"/><path class="note-line thin" d="M9 9h14M9 13h14M9 17h14M9 21h7"/></symbol>
+      <symbol id="icon-file" viewBox="0 0 32 32"><path class="page thin" d="M7 1h13l6 6v24H7z"/><path class="fold thin" d="M20 1v6h6"/></symbol>
+      <symbol id="icon-text" viewBox="0 0 32 32"><path class="page thin" d="M7 1h13l6 6v24H7z"/><path class="fold thin" d="M20 1v6h6"/><path class="lines thin" d="M11 11h11M11 15h11M11 19h11M11 23h11M11 27h6"/></symbol>
+      <symbol id="icon-doc" viewBox="0 0 32 32"><path class="page thin" d="M7 1h13l6 6v24H7z"/><path class="fold thin" d="M20 1v6h6"/><path class="blue-line thin" d="M19 13h4M19 17h4M19 21h4M19 25h4"/><rect class="blue" x="1" y="13" width="15" height="15" rx="1.500"/><path class="letter" d="m4.500 17 2 7 2-6 2 6 2-7"/></symbol>
+      <symbol id="icon-hangul" viewBox="0 0 32 32"><path class="page thin" d="M7 1h13l6 6v24H7z"/><path class="fold thin" d="M20 1v6h6"/><path class="sky-line thin" d="M19 13h4M19 17h4M19 21h4M19 25h4"/><rect class="sky" x="1" y="13" width="15" height="15" rx="1.500"/><path class="letter" d="M7 15.500h3M4.500 18h8M8.500 20.200a2.300 2.300 0 1 0 0 4.600 2.300 2.300 0 0 0 0-4.600z"/></symbol>
+      <symbol id="icon-sheet" viewBox="0 0 32 32"><path class="page thin" d="M7 1h13l6 6v24H7z"/><path class="fold thin" d="M20 1v6h6"/><path class="green-line thin" d="M17 13h7v12h-7M17 17h7M17 21h7M21 13v12"/><rect class="green" x="1" y="13" width="15" height="15" rx="1.500"/><path class="letter" d="m5.500 17 6 7M11.500 17l-6 7"/></symbol>
+      <symbol id="icon-slides" viewBox="0 0 32 32"><path class="page thin" d="M7 1h13l6 6v24H7z"/><path class="fold thin" d="M20 1v6h6"/><path class="orange-line thin" d="M17 13a5 5 0 0 1 6 5h-6M23 21h-6M23 25h-6"/><rect class="orange" x="1" y="13" width="15" height="15" rx="1.500"/><path class="letter" d="M6.500 24.500v-8h2.700a2.400 2.400 0 0 1 0 4.800H6.500"/></symbol>
+      <symbol id="icon-pdf" viewBox="0 0 32 32"><path class="page thin" d="M7 1h13l6 6v24H7z"/><path class="fold thin" d="M20 1v6h6"/><rect class="red" x="2" y="14" width="22" height="11" rx="1"/><path class="small-letter" d="M5.500 22.500v-6h1.700a1.800 1.800 0 0 1 0 3.600H5.500M11.500 16.500h1a3 3 0 0 1 0 6h-1zM18.500 22.500v-6H22M18.500 19.500h2.800"/></symbol>
+      <symbol id="icon-image" viewBox="0 0 32 32"><rect class="page thin" x="3" y="5" width="26" height="22" rx="1"/><circle class="sun" cx="10" cy="11.500" r="2.500"/><path class="sky" d="m5 25 8-9 5.500 6 3.500-3.500 5 6.500z"/></symbol>
+      <symbol id="icon-video" viewBox="0 0 32 32"><rect class="violet" x="3" y="6" width="26" height="20" rx="2"/><path class="solid" d="M13 11v10l8-5z"/></symbol>
+      <symbol id="icon-audio" viewBox="0 0 32 32"><path class="page thin" d="M7 1h13l6 6v24H7z"/><path class="fold thin" d="M20 1v6h6"/><path class="tune" d="M14.500 23v-9l7-1.500v8.500"/><circle class="violet" cx="12.700" cy="23" r="2"/><circle class="violet" cx="19.700" cy="21" r="2"/></symbol>
+      <symbol id="icon-archive" viewBox="0 0 32 32"><path class="folder-back" d="M2 7a2 2 0 0 1 2-2h7l3 3h14a2 2 0 0 1 2 2v14H2z"/><path class="folder-front" d="M2 11h28v14a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z"/><path class="zip" d="M22 9v10"/><rect class="tag" x="20.500" y="18" width="3" height="5" rx=".500"/></symbol>
+      <symbol id="icon-app" viewBox="0 0 32 32"><rect class="page thin" x="3" y="5" width="26" height="22" rx="1"/><path class="blue" d="M3 6a1 1 0 0 1 1-1h24a1 1 0 0 1 1 1v4H3z"/><path class="lines thin" d="M8 15h9M8 19h16"/></symbol>
       <symbol id="glyph-none" viewBox="0 0 16 16"></symbol>
       <symbol id="glyph-back" viewBox="0 0 16 16"><path d="M13.500 8h-11M7 3.500 2.500 8 7 12.500"/></symbol>
       <symbol id="glyph-forward" viewBox="0 0 16 16"><path d="M2.500 8h11M9 3.500 13.500 8 9 12.500"/></symbol>
@@ -117,6 +118,8 @@
           </section>
         </details>
       </div>
+      <!-- 끌거나 화살표 키를 눌러 옆 칸의 폭을 바꾼다. -->
+      <div id="side-edge" class="edge" role="separator" aria-orientation="vertical" aria-label="폴더 칸 너비" aria-controls="side" tabindex="0"></div>
       <div id="middle" hidden>
         <section id="listing" aria-label="폴더에 든 것">
           <p id="listing-failed" role="alert"></p>
@@ -158,6 +161,7 @@
           <button id="not-opened-close" type="button">닫기</button>
         </div>
       </div>
+      <div id="details-edge" class="edge" role="separator" aria-orientation="vertical" aria-label="정보 칸 너비" aria-controls="details" tabindex="0"></div>
       <!-- 고른 폴더, 노트, 파일 가운데 하나를 보인다. 여럿을 골랐으면 몇 개인지만 보인다. -->
       <aside id="details" aria-labelledby="details-name" hidden>
         <div id="details-icon"></div>

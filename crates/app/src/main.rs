@@ -77,7 +77,7 @@ fn main() -> tauri::Result<()> {
             WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
                 .title(&app.package_info().name)
                 .inner_size(960.0, 640.0)
-                .min_inner_size(360.0, 320.0)
+                .min_inner_size(640.0, 400.0)
                 .on_navigation(is_app_url)
                 .on_document_title_changed(|window, signal| {
                     let package = window.package_info();

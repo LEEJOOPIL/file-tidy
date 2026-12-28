@@ -17,7 +17,7 @@
   --chosen: #cce4f7;
   --focus: #005fb8;
   --page: #ffffff;
-  --page-line: #8a8a8a;
+  --page-line: #9c9c9c;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -165,20 +165,33 @@ button[aria-disabled="true"] {
 .folder-front { fill: #ffd266; }
 .page { fill: var(--page); stroke: var(--page-line); }
 .fold { fill: none; stroke: var(--page-line); }
-.lines { fill: none; stroke: #767676; }
-.on { fill: none; stroke: #ffffff; }
+.lines { fill: none; stroke: #9a9a9a; }
 .solid { fill: #ffffff; }
-.blue { fill: #2b6cc4; }
-.green { fill: #1e7f45; }
-.orange { fill: #c8501e; }
-.red { fill: #c42b2b; }
+.blue { fill: #185abd; }
+.sky { fill: #2b88d8; }
+.green { fill: #107c41; }
+.orange { fill: #c43e1c; }
+.red { fill: #c8202f; }
 .violet { fill: #7a4fc0; }
-.tune { fill: none; stroke: #7a4fc0; }
-.note-page { fill: #fff2b3; stroke: #b58a00; }
-.note-fold { fill: #ffe066; stroke: #b58a00; }
-.note-line { fill: none; stroke: #8a6a00; }
-.zip { fill: none; stroke: #5c5c5c; stroke-dasharray: 1 2; }
+.sun { fill: #f2b01e; }
+.blue-line { fill: none; stroke: #6f9ede; }
+.sky-line { fill: none; stroke: #7fb8e8; }
+.green-line { fill: none; stroke: #6bb58a; }
+.orange-line { fill: none; stroke: #e5947c; }
+.tune { fill: none; stroke: #7a4fc0; stroke-width: 1.5; }
+.note-page { fill: #fff6cc; stroke: #d0a92e; }
+.note-fold { fill: #ffe38a; stroke: #d0a92e; }
+.note-line { fill: none; stroke: #d3b75e; }
+.zip { fill: none; stroke: #5c5c5c; stroke-width: 2; stroke-dasharray: 1 3; }
 .tag { fill: #5c5c5c; }
+.letter { fill: none; stroke: #ffffff; stroke-width: 1.8; }
+.small-letter { fill: none; stroke: #ffffff; stroke-width: 1.3; }
+
+/* 그림을 크게 보여도 선은 1px로 남는다. */
+.thin {
+  stroke-width: 1px;
+  vector-effect: non-scaling-stroke;
+}
 
 :focus-visible {
   outline: 2px solid var(--focus);
@@ -408,11 +421,13 @@ textarea:read-only {
   padding: 0 12px 6px;
 }
 
-/* 세 칸. */
+/* 세 칸. 창이 작아도 나란히 두고, 양쪽 칸의 폭은 app.js가 창에 맞춘다. */
 .ready main {
+  --side: 220px;
+  --details: 290px;
   display: grid;
   flex: 1;
-  grid-template-columns: 220px minmax(0, 1fr) 290px;
+  grid-template-columns: var(--side) 1px minmax(0, 1fr) 1px var(--details);
   grid-template-rows: minmax(0, 1fr);
   min-height: 0;
 }
@@ -427,19 +442,42 @@ textarea:read-only {
 #side {
   display: flex;
   flex-direction: column;
-  border-inline-end: 1px solid var(--line);
 }
 
 #middle {
   padding: 0 8px 8px;
+  container-type: inline-size;
 }
 
 #details {
   padding: 12px;
 }
 
-.ready #details {
-  border-inline-start: 1px solid var(--line);
+/* 칸 사이의 경계선. */
+.edge {
+  display: none;
+}
+
+.ready .edge {
+  display: block;
+  position: relative;
+  z-index: 2;
+  background: var(--line);
+  cursor: col-resize;
+  touch-action: none;
+}
+
+/* 선은 가늘어도 잡기 쉽게 넓힌다. 왼쪽 칸의 스크롤 막대는 덜 가린다. */
+.edge::before {
+  position: absolute;
+  inset: 0 -6px 0 -2px;
+  content: "";
+}
+
+.edge:is(:hover, :focus-visible, .held) {
+  background: var(--focus);
+  outline: 1px solid var(--focus);
+  outline-offset: 0;
 }
 
 /* 폴더 트리. */
@@ -645,6 +683,7 @@ tbody tr > :last-child {
 
 /* 줄은 끌어서 옮기므로 끄는 동안 글자가 선택되지 않게 한다. */
 #bar button,
+.edge,
 #tree .row,
 #items tbody tr,
 #files tbody tr {
@@ -1007,60 +1046,21 @@ dialog button {
   margin-bottom: 4px;
 }
 
-/* 표가 좁으면 이름이 보이게 유형과 크기부터 뺀다. 고르면 오른쪽에 모두 나온다. */
-@media (max-width: 1000px) {
+/* 가운데 칸이 좁으면 이름이 보이게 유형, 크기, 날짜 순으로 뺀다. 고르면 오른쪽에 모두 나온다. */
+@container (max-width: 500px) {
   :is(#items, #files) :is(th, td):nth-last-child(2) {
     display: none;
   }
 }
 
-/* 좁으면 한 단으로 쌓고 창 전체가 스크롤한다. 트리와 목록이 길어도 아래의 고른 것이 멀어지지
-   않게 각각 안에서 스크롤한다. */
-@media (max-width: 800px) {
-  .ready,
-  .ready main {
-    display: block;
-    height: auto;
-  }
-
-  #moving {
-    flex-wrap: wrap;
-  }
-
-  #search {
-    flex: 1 1 100%;
-  }
-
-  #tree {
-    max-height: 30vh;
-    overflow-y: auto;
-  }
-
-  #side {
-    border-inline-end: 0;
-    border-bottom: 1px solid var(--line);
-    overflow-y: visible;
-  }
-
-  #middle {
-    overflow-y: visible;
-  }
-
-  #listing {
-    max-height: 45vh;
-    overflow-y: auto;
-  }
-
-  .ready #details {
-    border-inline-start: 0;
-    border-top: 1px solid var(--line);
-    overflow-y: visible;
+@container (max-width: 400px) {
+  :is(#items, #files) :is(th, td):last-child {
+    display: none;
   }
 }
 
-/* 더 좁으면 크기도 뺀다. */
-@media (max-width: 520px) {
-  :is(#items, #files) :is(th, td):last-child {
+@container (max-width: 280px) {
+  :is(#items, #files) :is(th, td):nth-last-child(3) {
     display: none;
   }
 }
