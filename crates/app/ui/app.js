@@ -1832,6 +1832,13 @@ function isPlaced() {
   return !isSearching() && opened?.within !== undefined;
 }
 
+/** [삭제]와 어느 폴더에서 빼는지. 옮긴 파일은 보고 있는 폴더의 것이 아닐 수 있다. */
+function showUnlink() {
+  unlink.hidden = opened?.kind === "note" || !isPlaced();
+  byId("unlink-help").hidden = unlink.hidden;
+  setText(byId("unlink-folder"), unlink.hidden ? "" : nameOf(opened.within));
+}
+
 function showAside() {
   const isMany = many.length > 0;
   const isNote = opened?.kind === "note";
@@ -1841,8 +1848,7 @@ function showAside() {
   byId("file-part").hidden = !opened || isNote;
   byId("note-part").hidden = !isNote;
   byId("folder-part").hidden = !folder;
-  unlink.hidden = isNote || !isPlaced();
-  byId("unlink-help").hidden = unlink.hidden;
+  showUnlink();
   const cutHelp = byId("cut-help");
   cutHelp.hidden = isPlaced();
   setText(cutHelp, NO_CUT);
@@ -2106,12 +2112,16 @@ onPress(renameFolder, () => {
   });
 });
 
-/** 지우거나 뺀 다음에 `then`을 하고 결과를 알린다. `then`이 준 말이 있으면 덧붙인다. */
-async function remove(item, request, then) {
+/**
+ * 지우거나 뺀 다음에 `then`을 하고 결과를 알린다. `then`이 준 말이 있으면 덧붙이고, `place`가
+ * 있으면 그 폴더의 이름을 앞에 보인다.
+ */
+async function remove(item, request, then, place = "") {
   const told = await change(request, (failure) => showNotOpened(item.name, failure));
   if (told !== null) {
     const more = then();
-    setText(changed, more ? `${told} ${more}` : told);
+    const text = more ? `${told} ${more}` : told;
+    changed.replaceChildren(...(place ? [pathElement(place), `: ${text}`] : [text]));
   }
 }
 
@@ -2235,7 +2245,8 @@ onPress(unlink, () =>
   leaveThen(() => {
     const item = opened;
     const { within: folder, id, epoch } = item;
-    remove(item, invoke("unlink_file", { folder, id, epoch }), () => afterUnlink(item));
+    const place = nameOf(folder);
+    remove(item, invoke("unlink_file", { folder, id, epoch }), () => afterUnlink(item), place);
   }),
 );
 
@@ -2560,6 +2571,7 @@ function afterMove(list, folder) {
     return "";
   }
   opened = { ...opened, within: folder };
+  showUnlink();
   if (reading !== null) {
     // 그사이 고른 다른 것의 답이 오면 그것을 보인다. 쓴 글이 있으면 그때 묻는다.
     return "";
@@ -2601,15 +2613,23 @@ function takesItemKeys(target) {
   );
 }
 
-/** Ctrl+C와 X를 누른 곳에서 고른 것. 트리에서는 그 폴더다. 고른 줄이 없으면 초점이 있는 줄이다. */
+/**
+ * Ctrl+C와 X를 누른 곳에서 고른 것. 트리에서는 그 폴더다. 고른 줄이 없으면 초점이 있는 줄이다.
+ * 줄 안의 단추에 초점이 있으면 고른 줄과 다른 줄일 수 있고, 그때도 초점이 있는 줄이다.
+ */
 function pointedItems(target) {
   if (tree.contains(target)) {
     const id = treeId(target);
     return id === null ? [] : [folderItem(id)];
   }
   const chosen = chosenItems();
-  const item = rowItems.get(target.closest("tr"));
-  return chosen.length > 0 || !item ? chosen : [item];
+  const row = target.closest("tr");
+  if (!row) {
+    return chosen;
+  }
+  const isChosen = chosen.some((item) => itemKey(item) === keyOfRow(row));
+  const isElsewhere = target.closest("button") !== null && !isChosen;
+  return chosen.length === 0 || isElsewhere ? [rowItems.get(row)] : chosen;
 }
 
 function onItemKey(event) {

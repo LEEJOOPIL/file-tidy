@@ -615,6 +615,9 @@ fn copy_keys_are_left_to_text() {
     assert!(places.contains(r##"target.matches('#tree [aria-selected="true"]')"##));
     let (before, _) = action.split_once("pickItems(").unwrap();
     assert!(before.contains("getSelection().isCollapsed"), "{action}");
+    // 줄 안의 단추에 초점이 있으면 앞서 고른 줄이 아니라 그 줄이다.
+    let pointed = body_of("function pointedItems(target) {");
+    assert!(pointed.contains(r#"target.closest("button")"#), "{pointed}");
     // 가운데의 두 목록에는 글을 쓰는 칸이 없다.
     for id in ["listing", "results"] {
         let start = format!(r#"<section id="{id}""#);
@@ -686,7 +689,8 @@ fn found_files_are_only_added() {
     assert!(!body_of("function fileRow(").contains("within"));
 }
 
-/// 파일을 폴더에서 빼는 단추는 [삭제]이고, 원본이 남는다는 말이 늘 곁에 보인다.
+/// 파일을 폴더에서 빼는 단추는 [삭제]이고, 어느 폴더에서 빼는지와 원본이 남는다는 말이 늘 곁에
+/// 보인다. 쓰던 글이 있는 파일은 옮긴 뒤에도 열려 있어, 보고 있는 폴더에서 빼는 것이 아닐 수 있다.
 #[test]
 fn removing_a_file_says_the_original_stays() {
     let start = r#"<button id="unlink" type="button" aria-describedby="unlink-help edit-blocked">삭제</button>"#;
@@ -694,11 +698,22 @@ fn removing_a_file_says_the_original_stays() {
     let help = after.trim_start();
     assert!(help.starts_with(r#"<p id="unlink-help">"#), "{help:.80}");
     let (help, _) = help.split_once("</p>").unwrap();
-    for part in ["이 폴더에서만", "원본 파일", "태그", "메모"] {
+    for part in [
+        r#"<bdi id="unlink-folder"></bdi> 폴더에서만"#,
+        "원본 파일",
+        "태그",
+        "메모",
+    ] {
         assert!(help.contains(part), "{part}: {help}");
     }
     // 단추와 말은 함께 숨긴다.
-    assert!(APP_JS.contains(r#"byId("unlink-help").hidden = unlink.hidden;"#));
+    let show = body_of("function showUnlink() {");
+    assert!(show.contains(r#"byId("unlink-help").hidden = unlink.hidden;"#));
+    assert!(show.contains(r#"byId("unlink-folder")"#), "{show}");
+    // 옮긴 뒤에 닫지 않을 때도 다시 보인다.
+    for start in ["function showAside() {", "function afterMove("] {
+        assert!(body_of(start).contains("showUnlink();"), "{start}");
+    }
     assert!(INDEX_HTML.contains("<summary><h2>폴더 추가</h2></summary>"));
 }
 
