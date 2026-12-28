@@ -47,6 +47,7 @@ fn main() -> tauri::Result<()> {
             commands::all_tags,
             commands::tidy_folders,
             commands::tidy_contents,
+            commands::computer_contents,
             commands::create_tidy_folder,
             commands::rename_tidy_folder,
             commands::tidy_folder_size,

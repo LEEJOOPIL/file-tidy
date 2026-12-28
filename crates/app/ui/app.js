@@ -163,7 +163,17 @@ async function work(call) {
   refresh();
 }
 
-onPress(addFolder, () => work(() => invoke("add_folder")));
+onPress(addFolder, async () => {
+  const before = new Set(latest.folders.map(({ id }) => id));
+  const spot = trail[at];
+  await work(() => invoke("add_folder"));
+  await refresh();
+  const added = latest.folders.find(({ id }) => !before.has(id));
+  // 훑는 동안 다른 일을 하고 있으면 그대로 둔다.
+  if (added && trail[at] === spot && !isSearching() && !hasUnsaved() && !dialogIsOpen()) {
+    goPlace({ root: added.id, inside: null, depth: 0, names: [tailOf(added.path)] });
+  }
+});
 onPress(startScan, () => work(() => invoke("start_scan")));
 onPress(cancelScan, async () => {
   refused = "";
@@ -190,8 +200,18 @@ function folderKey({ id, path }) {
 function folderRow({ id, path }) {
   const row = document.createElement("li");
   row.dataset.key = folderKey({ id, path });
+  // 누르면 가운데에 그 안의 것이 보인다.
+  const open = document.createElement("button");
+  open.type = "button";
+  open.className = "open-root";
+  open.title = path;
+  const where = pathElement(path);
+  where.className = "where";
+  open.append(icon("folder"), pathElement(tailOf(path)), where);
+  onPress(open, () => goPlace({ root: id, inside: null, depth: 0, names: [tailOf(path)] }));
   const button = element("button", "등록 해제");
   button.type = "button";
+  button.className = "unregister";
   button.setAttribute("aria-label", `${path} 등록 해제`);
   button.setAttribute("aria-describedby", "progress");
   onPress(button, () => {
@@ -201,8 +221,13 @@ function folderRow({ id, path }) {
     button.focus();
     removeDialog.showModal();
   });
-  row.append(pathElement(path), button);
+  row.append(open, button);
   return row;
+}
+
+/** 경로의 마지막 이름. 드라이브 자체면 그대로 보인다. */
+function tailOf(path) {
+  return path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
 }
 
 onPress(byId("remove-cancel"), () => removeDialog.close());
@@ -232,7 +257,17 @@ function showFolders(folders) {
   if (focused >= 0 && !before[focused].isConnected) {
     const rows = folderList.children;
     const next = rows[Math.min(focused, rows.length - 1)];
-    (next?.querySelector("button") ?? addFolder).focus();
+    (next?.querySelector(".unregister") ?? addFolder).focus();
+  }
+  markRoot();
+}
+
+/** 가운데에 보이는 등록한 폴더를 왼쪽에 표시한다. */
+function markRoot() {
+  const root = isSearching() ? undefined : place()?.root;
+  for (const row of folderList.children) {
+    const isHere = root !== undefined && row.dataset.key.startsWith(`${root} `);
+    row.querySelector(".open-root").setAttribute("aria-current", String(isHere));
   }
 }
 
@@ -618,7 +653,7 @@ function showFiles(files, toNew) {
   const before = [...fileRows.children];
   const focused = before.findIndex((row) => row.contains(document.activeElement));
   const old = focused < 0 ? null : keyOfRow(before[focused]);
-  fileRows.replaceChildren(...files.map(itemRow));
+  fileRows.replaceChildren(...files.map((file) => itemRow(file, true)));
   const rows = [...fileRows.children];
   setCurrentRow(rows[0] ?? null);
   if (listing.hidden) {
@@ -745,7 +780,8 @@ function canCut(list) {
 
 /** 원본 파일의 이름은 바꾸지 않는다. */
 function canRename(list) {
-  return canChange() && !strandedReason() && list.length === 1 && list[0].kind !== undefined;
+  const isOurs = list[0]?.kind === "folder" || list[0]?.kind === "note";
+  return canChange() && !strandedReason() && list.length === 1 && isOurs;
 }
 
 function canDelete(list) {
@@ -754,7 +790,7 @@ function canDelete(list) {
 
 function showCommands() {
   const list = targets();
-  allow(newButton, canChange() && !isSearching());
+  allow(newButton, canCreate());
   allow(cutButton, canCut(list));
   allow(copyButton, canCopy(list));
   allow(pasteButton, pasteBlocked() === "");
@@ -763,8 +799,8 @@ function showCommands() {
   allow(sortButton, !isSearching());
   // 못 쓰는 단추가 있으면 그 이유를 오른쪽에 보인다.
   const reasons = [
-    hasFolder(many) ? NO_FOLDER_COPY : "",
-    many[0]?.within === undefined ? NO_CUT : "",
+    hasFolder(many) ? noFolder(many) : "",
+    many[0]?.within === undefined ? noCut() : "",
     "이름 바꾸기와 삭제는 하나씩만 할 수 있습니다.",
   ];
   setText(byId("many-help"), many.length > 0 ? reasons.filter(Boolean).join(" ") : "");
@@ -1175,13 +1211,19 @@ function clearTold() {
 
 /** 번호로 찾는 폴더. 이름 순서로 들어 있다. */
 let tidy = new Map();
-/** 지나온 폴더의 번호와 지금 있는 자리. null은 [내 정리]다. */
+/**
+ * 지나온 폴더와 지금 있는 자리. 정리용 폴더는 번호이고 null은 [내 정리]다. 등록한 컴퓨터 폴더는
+ * `{ root, inside, depth, names }`다. `inside`는 그 하위 폴더에 든 파일의 번호이고 `depth`는 몇 단계
+ * 안쪽인지다. `names`는 등록한 폴더부터의 이름이다.
+ */
 let trail = [null];
 let at = 0;
 /** 트리에서 펼친 폴더. */
 const expanded = new Set();
 /** 파일이나 노트를 보지 않을 때 오른쪽에 보이는 폴더. */
 let asideFolder = null;
+/** 컴퓨터 폴더를 보는 동안 고른 하위 폴더. */
+let asidePlace = null;
 /** 지금 폴더에 든 노트와 파일. 아직 읽지 못했으면 null이다. */
 let held = null;
 /** `held`와 가운데 목록이 어느 폴더의 것인지. */
@@ -1189,8 +1231,29 @@ let heldFor = null;
 let shownFor = null;
 let contentsTurn = 0;
 
+/** 지금 있는 정리용 폴더. 컴퓨터 폴더를 보는 동안에는 null이므로 `isElsewhere`도 본다. */
 function here() {
-  return trail[at];
+  return place() ? null : trail[at];
+}
+
+/** 지금 보는 컴퓨터 폴더. 아니면 null이다. */
+function place() {
+  return typeof trail[at] === "object" ? trail[at] : null;
+}
+
+/** 정리용 폴더가 아닌 것을 보고 있어 여기에 넣거나 만들 수 없는지. */
+function isElsewhere() {
+  return isSearching() || place() !== null;
+}
+
+/** 같은 컴퓨터 폴더인지 견준다. 안의 파일은 달라질 수 있다. */
+function placeKey({ root, names }) {
+  return JSON.stringify([root, names]);
+}
+
+/** 그 폴더의 상위 폴더 가운데 `depth`단계 안쪽인 것. */
+function placeAt({ root, inside, names }, depth) {
+  return { root, inside: depth === 0 ? null : inside, depth, names: names.slice(0, depth + 1) };
 }
 
 function foldersIn(parent) {
@@ -1237,7 +1300,7 @@ const TYPES = new Map(
 
 /** 항목의 그림과 유형. */
 function lookOf(item) {
-  if (item.kind === "folder") {
+  if (item.kind === "folder" || item.kind === "place") {
     return { picture: "folder", type: "폴더" };
   }
   if (item.kind === "note") {
@@ -1275,7 +1338,7 @@ function treeItem(id, children, level) {
   item.setAttribute("role", "treeitem");
   item.setAttribute("aria-level", level);
   item.setAttribute("aria-label", nameOf(id));
-  item.setAttribute("aria-selected", String(id === here()));
+  item.setAttribute("aria-selected", String(!place() && id === here()));
   item.dataset.id = id ?? "";
   item.tabIndex = -1;
   const row = document.createElement("div");
@@ -1312,7 +1375,7 @@ function stopAt(item) {
 }
 
 function showTree() {
-  const key = JSON.stringify([[...tidy.values()], [...expanded], here()]);
+  const key = JSON.stringify([[...tidy.values()], [...expanded], here(), place() !== null]);
   if (shown.get(tree) === key) {
     return;
   }
@@ -1395,21 +1458,25 @@ tree.addEventListener("keydown", (event) => {
 function showPlace() {
   allow(back, isSearching() || at > 0);
   allow(forward, !isSearching() && at < trail.length - 1);
-  allow(up, here() !== null);
-  const path = pathTo(here());
-  const key = JSON.stringify(path.map((id) => [id, nameOf(id)]));
+  const away = place();
+  allow(up, away ? away.depth > 0 : here() !== null);
+  markRoot();
+  const path = away
+    ? away.names.map((name, depth) => ({ name, go: () => goPlace(placeAt(away, depth)) }))
+    : pathTo(here()).map((id) => ({ id, name: nameOf(id), go: () => goTo(id) }));
+  const key = JSON.stringify([away?.root, away?.inside, path]);
   if (shown.get(pathList) === key) {
     return;
   }
   shown.set(pathList, key);
   const focused = pathList.contains(document.activeElement);
   pathList.replaceChildren(
-    ...path.map((id) => {
+    ...path.map(({ name, go }) => {
       const step = document.createElement("li");
       const button = document.createElement("button");
       button.type = "button";
-      button.append(pathElement(nameOf(id)));
-      onPress(button, () => goTo(id));
+      button.append(pathElement(name));
+      onPress(button, go);
       step.append(button);
       return step;
     }),
@@ -1431,6 +1498,7 @@ function expandTo(folder) {
 /** 옮긴 자리의 폴더를 보인다. 쓰던 글이 없을 때만 부른다. */
 function arrive() {
   asideFolder = here();
+  asidePlace = null;
   many = [];
   anchor = null;
   closeDetails();
@@ -1448,7 +1516,19 @@ function goTo(id) {
   leaveThen(() => {
     endSearch();
     const to = tidy.has(id) ? id : null;
-    if (to !== here()) {
+    if (to !== trail[at]) {
+      trail = [...trail.slice(0, at + 1), to];
+      at = trail.length - 1;
+    }
+    arrive();
+  });
+}
+
+/** 등록한 컴퓨터 폴더나 그 하위 폴더를 연다. */
+function goPlace(to) {
+  leaveThen(() => {
+    endSearch();
+    if (!place() || placeKey(to) !== placeKey(place())) {
       trail = [...trail.slice(0, at + 1), to];
       at = trail.length - 1;
     }
@@ -1472,7 +1552,14 @@ onPress(back, () => {
   }
 });
 onPress(forward, () => step(1));
-onPress(up, () => goTo(tidy.get(here())?.parentId ?? null));
+onPress(up, () => {
+  const away = place();
+  if (away) {
+    goPlace(placeAt(away, away.depth - 1));
+  } else {
+    goTo(tidy.get(here())?.parentId ?? null);
+  }
+});
 
 // 지금 폴더에 든 것. 폴더, 노트, 파일 순서다.
 
@@ -1486,7 +1573,7 @@ let many = [];
 let anchor = null;
 
 /** 두 목록의 줄. 원본의 위치는 검색 결과에만 보인다. */
-function itemRow(item) {
+function itemRow(item, isFound = false) {
   const row = document.createElement("tr");
   row.setAttribute("role", "row");
   row.tabIndex = -1;
@@ -1500,7 +1587,7 @@ function itemRow(item) {
   name.scope = "row";
   addMark(name, item.missing);
   row.append(name);
-  if (item.within === undefined) {
+  if (isFound) {
     const folder = pathElement(item.folder);
     folder.title = item.folder;
     row.append(cell("td", "gridcell", "folder", folder));
@@ -1585,9 +1672,14 @@ function focusList() {
   }
 }
 
+/** 파일이나 노트를 열지 않았을 때 고른 폴더. */
+function asideItem() {
+  return asidePlace ?? { kind: "folder", id: asideFolder, epoch };
+}
+
 /** 오른쪽에 보이는 것이나 고른 여럿을 가운데 목록에도 표시한다. */
 function markChosen() {
-  const one = opened ?? { kind: "folder", id: asideFolder, epoch };
+  const one = opened ?? asideItem();
   const chosen = new Set((many.length > 0 ? many : [one]).map(itemKey));
   for (const row of [...itemRows.children, ...fileRows.children]) {
     const item = rowItems.get(row);
@@ -1610,7 +1702,9 @@ function showCount() {
 
 function showItems() {
   const folder = here();
-  const items = [
+  const spot = trail[at];
+  const away = place();
+  const items = away ? placeItems(away) : [
     ...sorted(foldersIn(folder).map(({ id }) => folderItem(id))),
     ...sorted(
       (held?.notes ?? []).map(({ id, title }) => ({
@@ -1623,7 +1717,9 @@ function showItems() {
     ),
     ...sorted((held?.files ?? []).map((file) => ({ ...file, within: folder }))),
   ];
-  const key = JSON.stringify([folder, held === null, items]);
+  // 아직 읽지 못했을 때의 말은 훑는 중인지에 따라 다르다.
+  const isScanning = away !== null && latest.scanning;
+  const key = JSON.stringify([folder, away, held === null, isScanning, items]);
   if (shown.get(itemRows) === key) {
     return;
   }
@@ -1631,11 +1727,15 @@ function showItems() {
   const focused = listing.contains(document.activeElement);
   const before = [...itemRows.children].indexOf(currentItem);
   const old = currentItem && itemKey(rowItems.get(currentItem));
-  itemRows.replaceChildren(...items.map(itemRow));
+  itemRows.replaceChildren(...items.map((item) => itemRow(item)));
   byId("items").hidden = items.length === 0;
   let text = "";
   if (items.length === 0 && held === null) {
     text = "읽는 중입니다…";
+  } else if (items.length === 0 && isScanning) {
+    text = "파일 목록을 업데이트하는 중입니다. 끝나면 여기에 나옵니다.";
+  } else if (items.length === 0 && away) {
+    text = "이 폴더에는 파일이 없습니다. 방금 넣은 파일이 있으면 왼쪽의 [파일 목록 업데이트]를 눌러 주세요.";
   } else if (items.length === 0 && folder === null) {
     text = "아직 폴더가 없습니다. 위의 [새로 만들기]를 눌러 첫 폴더를 만드세요. 원본 파일은 옮기거나 고치지 않습니다.";
   } else if (items.length === 0) {
@@ -1645,8 +1745,8 @@ function showItems() {
   const rows = [...itemRows.children];
   const same = rows.find((row) => itemKey(rowItems.get(row)) === old);
   // 고른 줄이 없어졌으면 그 자리의 줄로, 다른 폴더로 옮겼으면 첫 줄로 간다.
-  const near = shownFor === folder ? Math.max(before, 0) : 0;
-  shownFor = folder;
+  const near = shownFor === spot ? Math.max(before, 0) : 0;
+  shownFor = spot;
   setCurrentItem(same ?? rows[Math.min(near, rows.length - 1)] ?? null);
   if (!listing.hidden) {
     trimMany();
@@ -1657,17 +1757,31 @@ function showItems() {
   }
 }
 
+/** 컴퓨터 폴더에 든 것. 빼낼 정리용 폴더가 없어 검색 결과처럼 `within`이 없다. */
+function placeItems({ root, depth, names }) {
+  const folders = (held?.folders ?? []).map(({ name, file }) => ({
+    kind: "place",
+    id: file,
+    epoch,
+    name,
+    to: { root, inside: file, depth: depth + 1, names: [...names, name] },
+  }));
+  return [...sorted(folders), ...sorted(held?.files ?? [])];
+}
+
 /** 폴더는 이미 알고 있으므로 먼저 보이고, 노트와 파일은 읽은 다음에 더한다. */
 async function loadContents() {
   contentsTurn += 1;
   const turn = contentsTurn;
   const id = here();
-  if (heldFor !== id) {
-    heldFor = id;
+  const away = place();
+  if (heldFor !== trail[at]) {
+    heldFor = trail[at];
     held = null;
   }
   setText(byId("listing-failed"), "");
-  if (id === null) {
+  setText(byId("listing-capped"), (away && held?.capped) || "");
+  if (id === null && !away) {
     held = { notes: [], files: [] };
     showItems();
     return;
@@ -1676,7 +1790,12 @@ async function loadContents() {
   let answer = null;
   let failure = "";
   try {
-    answer = await invoke("tidy_contents", { id, epoch });
+    if (away) {
+      const { root, inside, depth } = away;
+      answer = await invoke("computer_contents", { root, inside, depth, epoch });
+    } else {
+      answer = await invoke("tidy_contents", { id, epoch });
+    }
   } catch (text) {
     failure = text;
   }
@@ -1685,6 +1804,7 @@ async function loadContents() {
   }
   held = answer ?? held;
   setText(byId("listing-failed"), failure);
+  setText(byId("listing-capped"), held?.capped ?? "");
   if (failure) {
     held ??= { notes: [], files: [] };
     // DB의 문제로 막혔을 수 있다.
@@ -1708,7 +1828,7 @@ function chosenItems() {
   if (many.length > 0) {
     return many;
   }
-  const key = itemKey(reading ?? opened ?? { kind: "folder", id: asideFolder, epoch });
+  const key = itemKey(reading ?? opened ?? asideItem());
   const row = currentRows().find((other) => keyOfRow(other) === key);
   return row ? [rowItems.get(row)] : [];
 }
@@ -1723,6 +1843,7 @@ function chooseItems(items) {
   leaveThen(() => {
     many = items;
     asideFolder = here();
+    asidePlace = null;
     closeDetails();
     // 답하는 사이에 목록이 바뀌었을 수 있다.
     trimMany();
@@ -1790,12 +1911,13 @@ function choose(item) {
     many = [];
     showAside();
   }
-  if (item.kind !== "folder") {
+  if (item.kind !== "folder" && item.kind !== "place") {
     openDetails(item);
     return;
   }
   leaveThen(() => {
-    asideFolder = item.id;
+    asideFolder = item.kind === "folder" ? item.id : here();
+    asidePlace = item.kind === "place" ? item : null;
     closeDetails();
     showAside();
   });
@@ -1805,6 +1927,8 @@ function choose(item) {
 function enter(item) {
   if (item.kind === "folder") {
     goTo(item.id);
+  } else if (item.kind === "place") {
+    goPlace(item.to);
   } else if (item.kind === "note") {
     openDetails(item, () => noteBody.focus());
   } else {
@@ -1921,7 +2045,7 @@ function showAside() {
   showUnlink();
   const cutHelp = byId("cut-help");
   cutHelp.hidden = isPlaced();
-  setText(cutHelp, NO_CUT);
+  setText(cutHelp, noCut());
   let nothing = "";
   if (isMany) {
     detailsName.replaceChildren(`${many.length}개를 골랐습니다`);
@@ -1932,13 +2056,16 @@ function showAside() {
   } else if (isSearching()) {
     detailsName.replaceChildren("찾은 파일");
     nothing = "파일을 고르면 태그와 메모가 여기에 나옵니다.";
+  } else if (place()) {
+    detailsName.replaceChildren(pathElement(asidePlace?.name ?? place().names.at(-1)));
+    nothing = "컴퓨터에 있는 폴더입니다. 마지막으로 업데이트한 목록을 보여 주며, 원본은 옮기거나 지우지 않습니다. 파일을 왼쪽의 [내 정리] 폴더로 끌어다 넣을 수 있습니다.";
   } else {
     detailsName.replaceChildren(TOP);
     nothing = "폴더나 노트, 파일을 고르면 여기에 나옵니다.";
   }
   setText(byId("nothing"), nothing);
   showAbout();
-  const item = opened ?? (folder && folderItem(folder.id));
+  const item = opened ?? (folder ? folderItem(folder.id) : isSearching() ? null : place() && { kind: "place" });
   const picture = isMany || !item ? "" : lookOf(item).picture;
   const box = byId("details-icon");
   if (box.dataset.name !== picture) {
@@ -1981,15 +2108,24 @@ function loadFolders() {
     const before = tidy;
     const pathBefore = String(pathTo(here()));
     tidy = new Map(answer.folders.map((folder) => [folder.id, folder]));
+    // 등록을 해제한 컴퓨터 폴더는 기록에서도 뺀다.
+    const roots = new Set(latest.folders.map(({ id }) => id));
+    const isLeft = (spot) =>
+      spot === null || (typeof spot === "object" ? roots.has(spot.root) : tidy.has(spot));
+    const isSame = (one, other) =>
+      one === other || (one && other && one.root && placeKey(one) === placeKey(other));
     let now = here();
     while (now !== null && !tidy.has(now)) {
       now = before.get(now)?.parentId ?? null;
     }
-    trail[at] = now;
+    if (!isLeft(trail[at])) {
+      trail[at] = now;
+      asidePlace = null;
+    }
     const kept = [];
     let place = 0;
     trail.forEach((id, index) => {
-      if ((id === null || tidy.has(id)) && (kept.length === 0 || kept.at(-1) !== id)) {
+      if (isLeft(id) && (kept.length === 0 || !isSame(kept.at(-1), id))) {
         kept.push(id);
       }
       if (index === at) {
@@ -2025,6 +2161,7 @@ function forgetFolders() {
   at = 0;
   expanded.clear();
   asideFolder = null;
+  asidePlace = null;
   many = [];
   anchor = null;
   if (press !== null) {
@@ -2396,6 +2533,8 @@ function dropTarget({ x, y }, isInner = false) {
     return { reason: "여기에는 넣을 수 없습니다. 가운데의 목록이나 왼쪽의 폴더에 놓아 주세요." };
   } else if (isSearching()) {
     return { reason: "검색 결과에는 넣을 수 없습니다. 왼쪽의 폴더에 놓거나 검색을 지워 주세요." };
+  } else if (place()) {
+    return { reason: `${NO_PLACE} 왼쪽의 [내 정리] 폴더에 놓아 주세요.` };
   } else if (row && rowItems.get(row).kind === "folder") {
     id = rowItems.get(row).id;
     mark = row;
@@ -2488,7 +2627,7 @@ let clip = null;
 const sent = (item) => ({ kind: item.kind ?? "file", id: item.id });
 
 function hasFolder(list) {
-  return list.some((item) => item.kind === "folder");
+  return list.some((item) => item.kind === "folder" || item.kind === "place");
 }
 
 /** '이름 외 2개'처럼 여러 항목을 짧게 나타낸다. */
@@ -2555,15 +2694,30 @@ const NO_FOLDER_COPY = "폴더는 복사할 수 없고 옮기기만 할 수 있�
 const NO_CUT =
   "어느 폴더에서 뺄지 정할 수 없어 잘라낼 수 없습니다. [복사]를 눌러 다른 폴더에 넣을 수 있습니다.";
 
+const NO_PLACE = "컴퓨터에 있는 폴더에는 넣을 수 없습니다.";
+
+/** 폴더가 섞여 있어 복사할 수 없는 이유. */
+function noFolder(list) {
+  return list.some((item) => item.kind === "place")
+    ? "컴퓨터의 폴더는 통째로 넣을 수 없습니다. 폴더를 열어 안의 파일을 골라 주세요."
+    : NO_FOLDER_COPY;
+}
+
+function noCut() {
+  return place() && !isSearching()
+    ? "컴퓨터의 원본은 옮기지 않으므로 잘라낼 수 없습니다. [복사]를 눌러 [내 정리]의 폴더에 넣을 수 있습니다."
+    : NO_CUT;
+}
+
 /** 이 항목들을 복사하거나 잘라낼 수 없는 이유. */
 function pickBlocked(list, cut) {
   if (saving) {
     return "저장하는 중입니다. 잠시 뒤에 다시 해 주세요.";
   }
   if (cut) {
-    return list[0].within === undefined ? NO_CUT : "";
+    return list[0].within === undefined ? noCut() : "";
   }
-  return hasFolder(list) ? NO_FOLDER_COPY : "";
+  return hasFolder(list) ? noFolder(list) : "";
 }
 
 function pickItems(list, cut) {
@@ -2588,7 +2742,7 @@ onPress(deleteButton, () => deleteItem(targets()[0]));
 /** 항목들을 그 폴더에 둘 수 없는 이유. 폴더가 null이면 [내 정리]다. */
 function misplaced(list, folder, copy) {
   if (copy && hasFolder(list)) {
-    return NO_FOLDER_COPY;
+    return noFolder(list);
   }
   if (folder === null && list.some((item) => item.kind !== "folder")) {
     return "[내 정리]에는 폴더만 있습니다. 노트와 파일은 다른 폴더에 넣어 주세요.";
@@ -2612,6 +2766,9 @@ function pasteBlocked() {
   }
   if (isSearching()) {
     return "검색 결과에는 넣을 수 없습니다. 검색을 지우고 폴더를 열어 주세요.";
+  }
+  if (place()) {
+    return `${NO_PLACE} 왼쪽의 [내 정리]에서 폴더를 열어 주세요.`;
   }
   const reason = misplaced(clip.items, here(), !clip.cut);
   if (reason) {
@@ -3076,7 +3233,9 @@ function menuButton(button, label, entries) {
   });
 }
 
-const canCreate = () => canChange() && !isSearching();
+function canCreate() {
+  return canChange() && !isElsewhere();
+}
 
 const newEntries = () => [
   { text: "폴더", glyph: "folder", keys: "Ctrl+Shift+N", can: canCreate, run: createFolder },
@@ -3160,6 +3319,10 @@ document.addEventListener("contextmenu", (event) => {
     }
   } else if (middle.contains(target) && !isSearching() && !target.closest("button")) {
     event.preventDefault();
+    if (place()) {
+      openMenu("정렬", sortEntries(), spot);
+      return;
+    }
     const canPaste = () => pasteBlocked() === "";
     const paste = { text: "붙여넣기", glyph: "paste", keys: "Ctrl+V", can: canPaste, run: pasteItems };
     const [folder, note] = newEntries();
@@ -3660,7 +3823,7 @@ function allowWork() {
   allow(retry, idle);
   allow(addFolder, idle);
   allow(startScan, idle && latest.folders.length > 0);
-  for (const button of folderList.querySelectorAll("button")) {
+  for (const button of folderList.querySelectorAll(".unregister")) {
     allow(button, idle);
   }
 }
@@ -3716,7 +3879,9 @@ function show(status) {
   if (fill(problem, status.problem) && status.problem) {
     focusTo(problem.querySelector("h2"));
   }
-  if (phase === "ready" && status.listVersion !== listVersion) {
+  // 등록을 해제한 폴더는 목록의 버전보다 조금 늦게 상태에서 빠질 수 있다.
+  const isGone = place() !== null && !status.folders.some(({ id }) => id === place().root);
+  if (phase === "ready" && (status.listVersion !== listVersion || isGone)) {
     listVersion = status.listVersion;
     // 결과는 기다리지 않는다. 준비 신호는 검색과 상관없다.
     searchNow();
