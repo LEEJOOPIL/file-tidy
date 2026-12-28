@@ -11,6 +11,9 @@ jobs:
   installer:
     runs-on: windows-2025
     timeout-minutes: 60
+    env:
+      # 버전을 올리면 installer/의 두 파일이 그 버전의 템플릿과 맞는지 다시 확인한다.
+      TAURI_CLI: 2.13.1
     steps:
       - name: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -19,9 +22,21 @@ jobs:
       # 버전과 구성 요소는 rust-toolchain.toml에서 읽는다.
       - name: toolchain
         run: rustup toolchain install --no-self-update
-      # 버전을 올리면 installer/의 두 파일이 그 버전의 템플릿과 맞는지 다시 확인한다.
+      # 빌드한 제작 도구만 저장해 두고 다시 쓴다. 없으면 새로 빌드한다. 앱은 늘 새로 빌드한다.
+      - name: tauri-cli cache
+        id: tauri-cli
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-tauri.exe
+          key: tauri-cli-${{ env.TAURI_CLI }}-windows-2025
       - name: tauri-cli
-        run: cargo install tauri-cli --version =2.13.1 --locked
+        if: steps.tauri-cli.outputs.cache-hit != 'true'
+        run: cargo install tauri-cli --version "=$env:TAURI_CLI" --locked
+      - name: tauri-cli version
+        shell: pwsh
+        run: |
+          $found = cargo tauri --version
+          if ($LASTEXITCODE -ne 0 -or $found -cnotlike "* $env:TAURI_CLI") { throw "tauri-cli $env:TAURI_CLI 이어야 하는데 '$found'다" }
       - name: build
         working-directory: crates/app
         run: cargo tauri build --bundles nsis --ci -- --locked
