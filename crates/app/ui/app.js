@@ -175,7 +175,7 @@ onPress(cancelScan, async () => {
   refresh();
 });
 
-// 등록한 원본 폴더의 목록과 빼기 확인 창. 앱 안의 정리용 폴더는 아래에 따로 있다.
+// 등록한 원본 폴더의 목록과 등록 해제 확인 창. 앱 안의 정리용 폴더는 아래에 따로 있다.
 
 const folderPane = byId("folder-pane");
 const folderList = byId("folders");
@@ -190,9 +190,9 @@ function folderKey({ id, path }) {
 function folderRow({ id, path }) {
   const row = document.createElement("li");
   row.dataset.key = folderKey({ id, path });
-  const button = element("button", "빼기");
+  const button = element("button", "등록 해제");
   button.type = "button";
-  button.setAttribute("aria-label", `${path} 빼기`);
+  button.setAttribute("aria-label", `${path} 등록 해제`);
   button.setAttribute("aria-describedby", "progress");
   onPress(button, () => {
     removingId = id;

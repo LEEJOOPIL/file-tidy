@@ -4460,7 +4460,7 @@ mod tests {
         );
         assert_eq!(
             status["told"],
-            serde_json::json!({ "text": "훑기를 마쳤습니다.", "path": null, "failed": false })
+            serde_json::json!({ "text": "파일 목록을 업데이트했습니다.", "path": null, "failed": false })
         );
         let report = serde_json::to_value(state.scan_report()).unwrap();
         assert_eq!(report["version"], status["report"]["version"]);
