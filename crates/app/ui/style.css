@@ -447,6 +447,8 @@ textarea:read-only {
 #middle {
   padding: 0 8px 8px;
   container-type: inline-size;
+  /* 제목 칸의 z-index가 밖의 경계선과 섞이지 않게 한다. */
+  isolation: isolate;
 }
 
 #details {
@@ -608,6 +610,54 @@ thead th {
   font-weight: normal;
 }
 
+/* 경계선을 잡는 자리가 다음 칸에 가려지지 않게 앞 칸을 위에 둔다. */
+thead th:nth-child(1) { z-index: 5; }
+thead th:nth-child(2) { z-index: 4; }
+thead th:nth-child(3) { z-index: 3; }
+thead th:nth-child(4) { z-index: 2; }
+
+thead th {
+  overflow: visible;
+}
+
+.heading,
+thead button {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.column-edge {
+  position: absolute;
+  inset: 0 -5px 0 auto;
+  width: 10px;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+/* 표 밖으로 나가면 스크롤이 생긴다. */
+th:last-child > .column-edge {
+  right: 0;
+  width: 6px;
+}
+
+.column-edge::after {
+  position: absolute;
+  inset: 0 5px 0 auto;
+  width: 1px;
+  content: "";
+}
+
+th:last-child > .column-edge::after {
+  right: 0;
+}
+
+.column-edge:is(:hover, .held)::after {
+  width: 2px;
+  background: var(--focus);
+}
+
 thead th:not(:last-child) {
   border-inline-end: 1px solid var(--line);
 }
@@ -684,6 +734,7 @@ tbody tr > :last-child {
 /* 줄은 끌어서 옮기므로 끄는 동안 글자가 선택되지 않게 한다. */
 #bar button,
 .edge,
+.column-edge,
 #tree .row,
 #items tbody tr,
 #files tbody tr {

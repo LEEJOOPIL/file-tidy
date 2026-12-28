@@ -861,8 +861,8 @@ fn menu_checks_again_when_pressed() {
     let (_, pressed) = item.split_once("onPress(item, () => {").unwrap();
     let (before, _) = pressed.split_once("run();").unwrap();
     assert!(before.contains("if (can()) {"), "{item}");
-    assert_eq!(APP_JS.matches("new CSSStyleSheet(").count(), 2);
-    assert_eq!(APP_JS.matches("replaceSync(").count(), 2);
+    assert_eq!(APP_JS.matches("new CSSStyleSheet(").count(), 3);
+    assert_eq!(APP_JS.matches("replaceSync(").count(), 3);
     assert!(APP_JS.contains("replaceSync(`#menu { left: ${left}px; top: ${top}px; }`)"));
 }
 
@@ -889,6 +889,35 @@ fn panes_stay_side_by_side_and_resize() {
         APP_JS
             .contains("replaceSync(`.ready main { --side: ${side}px; --details: ${details}px; }`)")
     );
+}
+
+/// 두 목록의 제목 칸은 경계선을 끌어 폭을 바꾸고, 두 번 누르면 처음 폭으로 돌아온다. 경계선은
+/// 정렬하는 단추 밖에 있어 끌어도 정렬이 바뀌지 않는다.
+#[test]
+fn columns_resize_without_sorting() {
+    let (_, columns) = APP_JS.split_once("const COLUMNS = {").unwrap();
+    let (columns, _) = columns.split_once("};").unwrap();
+    for (table, count) in [("items", 4), ("files", 5)] {
+        let (_, widths) = columns.split_once(&format!("{table}: [")).unwrap();
+        let (widths, _) = widths.split_once(']').unwrap();
+        assert_eq!(widths.split(',').count(), count, "{table}");
+    }
+    let watch = body_of("function watchColumn(");
+    assert!(watch.contains("head.append(edge);"), "{watch}");
+    for event in [
+        "pointerdown",
+        "pointermove",
+        "lostpointercapture",
+        "dblclick",
+    ] {
+        assert!(
+            watch.contains(&format!(r#"edge.addEventListener("{event}""#)),
+            "{event}"
+        );
+    }
+    // 폭은 숫자로만 정한다.
+    let show = body_of("function showColumns() {");
+    assert!(show.contains("width: ${width}px;"), "{show}");
 }
 
 /// 16px로 그린 그림을 오른쪽에 크게 보여도 선이 굵어지지 않는다.
