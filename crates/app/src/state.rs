@@ -202,6 +202,8 @@ struct FoundFile {
     name: String,
     folder: String,
     size: String,
+    /// 크기 순서로 늘어놓는 데만 쓴다.
+    bytes: i64,
     /// 유닉스 시각(밀리초). 이 PC의 시간대는 화면이 안다.
     modified_ms: i64,
     /// 마지막으로 훑을 때 없던 파일이라는 표시.
@@ -1203,6 +1205,7 @@ impl FoundFile {
             epoch,
             folder: folder_of(&file.path, &file.name).into(),
             size: message::size(file.size),
+            bytes: file.size,
             modified_ms: file.modified_ms,
             missing: file.missing.then_some(message::FILE_GONE),
             name: file.name,
@@ -4481,6 +4484,7 @@ mod tests {
                     "name": "<i>.txt",
                     "folder": gone.join("a.txt"),
                     "size": "0바이트",
+                    "bytes": 0,
                     "modifiedMs": 5,
                     "missing": null,
                 }],

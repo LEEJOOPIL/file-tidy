@@ -553,13 +553,17 @@ fn delete_dialogs_never_show_old_counts() {
     let change = body_of("async function change(");
     let (before, _) = change.split_once("await request;").unwrap();
     assert!(before.contains("changes += 1;"), "{change}");
-    for (button, count) in [
-        ("deleteFolder", r#"await invoke("tidy_folder_size""#),
-        ("deleteNote", r#"await invoke("note_places""#),
+    for (start, count) in [
+        (
+            "async function askDeleteFolder(",
+            r#"await invoke("tidy_folder_size""#,
+        ),
+        (
+            "async function askDeleteNote(",
+            r#"await invoke("note_places""#,
+        ),
     ] {
-        let start = format!("onPress({button}, async () => {{");
-        let (_, after) = APP_JS.split_once(&start).unwrap();
-        let (action, _) = after.split_once("\n});").unwrap();
+        let action = body_of(start);
         let (before, after) = action.split_once(count).unwrap();
         assert!(before.contains("const counted = changes;"), "{action}");
         let (checked, _) = after.split_once(".showModal();").unwrap();
@@ -582,15 +586,18 @@ fn choosing_a_row_clears_selected_text() {
     let lists = "for (const list of [tree, itemRows, fileRows]) {";
     assert!(before.trim_end().ends_with(lists));
     // 화살표로 옮길 때와 스페이스로 고를 때 저마다 푼다.
-    for (list, branch, chosen) in [
-        ("tree", "if (next) {", "next.focus();"),
-        ("itemRows", "if (next && next !== row) {", "next.focus();"),
-        ("itemRows", r#"event.key === " ") {"#, "pickRow("),
-        ("fileRows", "if (next) {", "focusRow("),
-        ("fileRows", r#"event.key === " ") {"#, "pickRow("),
+    let rows = r#"list.addEventListener("keydown", (event) => {"#;
+    for (start, branch, chosen) in [
+        (
+            r#"tree.addEventListener("keydown", (event) => {"#,
+            "if (next) {",
+            "next.focus();",
+        ),
+        (rows, "if (next && next !== row) {", "next.focus();"),
+        (rows, r#"event.key === " ") {"#, "pickRow("),
     ] {
-        let start = format!(r#"{list}.addEventListener("keydown", (event) => {{"#);
-        let (_, after) = APP_JS.split_once(&start).unwrap();
+        assert_eq!(APP_JS.matches(start).count(), 1, "{start}");
+        let (_, after) = APP_JS.split_once(start).unwrap();
         let (action, _) = after.split_once("\n});").unwrap();
         let (_, taken) = action.split_once(branch).unwrap();
         let (before, _) = taken.split_once(chosen).unwrap();
@@ -615,9 +622,11 @@ fn copy_keys_are_left_to_text() {
     assert!(places.contains(r##"target.matches('#tree [aria-selected="true"]')"##));
     let (before, _) = action.split_once("pickItems(").unwrap();
     assert!(before.contains("getSelection().isCollapsed"), "{action}");
-    // 줄 안의 단추에 초점이 있으면 앞서 고른 줄이 아니라 그 줄이다.
-    let pointed = body_of("function pointedItems(target) {");
-    assert!(pointed.contains(r#"target.closest("button")"#), "{pointed}");
+    // 이름을 바꾸고 지우는 키도 글을 쓰는 칸에서는 받지 않고, 단추를 못 쓰는 동안에는 듣지 않는다.
+    let (_, keys) = action.split_once(r#"event.key === "Delete") &&"#).unwrap();
+    let (place, keys) = keys.split_once("{").unwrap();
+    assert!(place.contains("takesItemKeys(event.target)"), "{action}");
+    assert!(keys.contains("canRename(list)") && keys.contains("canDelete(list)"));
     // 가운데의 두 목록에는 글을 쓰는 칸이 없다.
     for id in ["listing", "results"] {
         let start = format!(r#"<section id="{id}""#);
@@ -643,7 +652,7 @@ fn items_are_dragged_with_pointer_events() {
         "pointercancel",
         "lostpointercapture",
     ] {
-        let listened = format!(r#"addEventListener("{event}""#);
+        let listened = format!(r#"document.addEventListener("{event}""#);
         assert_eq!(APP_JS.matches(&listened).count(), 1, "{event}");
     }
     assert!(APP_JS.contains("setPointerCapture("));
@@ -686,17 +695,22 @@ fn found_files_are_only_added() {
     let (action, _) = after.split_once("\n});").unwrap();
     assert!(action.contains("carriesCopy("), "{action}");
     // 폴더의 것에만 `within`을 적는다.
-    assert!(!body_of("function fileRow(").contains("within"));
+    assert!(!body_of("function showFiles(").contains("within"));
+    assert!(body_of("function showItems() {").contains("({ ...file, within: folder })"));
 }
 
-/// 파일을 폴더에서 빼는 단추는 [삭제]이고, 어느 폴더에서 빼는지와 원본이 남는다는 말이 늘 곁에
-/// 보인다. 쓰던 글이 있는 파일은 옮긴 뒤에도 열려 있어, 보고 있는 폴더에서 빼는 것이 아닐 수 있다.
+/// 파일을 폴더에서 빼는 단추는 [삭제]이고, 어느 폴더에서 빼는지와 원본이 남는다는 말이 고른 파일
+/// 옆에 늘 보인다. 쓰던 글이 있는 파일은 옮긴 뒤에도 열려 있어, 보고 있는 폴더에서 빼는 것이 아닐 수 있다.
 #[test]
 fn removing_a_file_says_the_original_stays() {
-    let start = r#"<button id="unlink" type="button" aria-describedby="unlink-help edit-blocked">삭제</button>"#;
-    let (_, after) = INDEX_HTML.split_once(start).unwrap();
-    let help = after.trim_start();
-    assert!(help.starts_with(r#"<p id="unlink-help">"#), "{help:.80}");
+    let (_, button) = INDEX_HTML.split_once(r#"<button id="delete" "#).unwrap();
+    let (button, _) = button.split_once('>').unwrap();
+    assert!(button.contains(r#"aria-label="삭제""#), "{button}");
+    assert!(
+        button.contains(r#"aria-describedby="unlink-help "#),
+        "{button}"
+    );
+    let (_, help) = INDEX_HTML.split_once(r#"<p id="unlink-help">"#).unwrap();
     let (help, _) = help.split_once("</p>").unwrap();
     for part in [
         r#"<bdi id="unlink-folder"></bdi> 폴더에서만"#,
@@ -706,9 +720,9 @@ fn removing_a_file_says_the_original_stays() {
     ] {
         assert!(help.contains(part), "{part}: {help}");
     }
-    // 단추와 말은 함께 숨긴다.
+    // 폴더에서 뺄 수 있는 파일에만 보인다.
     let show = body_of("function showUnlink() {");
-    assert!(show.contains(r#"byId("unlink-help").hidden = unlink.hidden;"#));
+    assert!(show.contains("!isPlaced()"), "{show}");
     assert!(show.contains(r#"byId("unlink-folder")"#), "{show}");
     // 옮긴 뒤에 닫지 않을 때도 다시 보인다.
     for start in ["function showAside() {", "function afterMove("] {
@@ -810,5 +824,40 @@ fn no_style_attribute() {
     assert!(!INDEX_HTML.contains("style="));
     for word in [".style", "\"style\"", "cssText"] {
         assert!(!APP_JS.contains(word), "{word}");
+    }
+}
+
+/// 메뉴와 단추로도 못 하는 일은 하지 않는다. 메뉴가 열려 있는 동안 달라질 수 있어 누를 때 다시
+/// 본다. 메뉴의 자리는 숫자로만 정한다.
+#[test]
+fn menu_checks_again_when_pressed() {
+    let item = body_of("function menuItem(");
+    let (_, pressed) = item.split_once("onPress(item, () => {").unwrap();
+    let (before, _) = pressed.split_once("run();").unwrap();
+    assert!(before.contains("if (can()) {"), "{item}");
+    assert_eq!(APP_JS.matches("new CSSStyleSheet(").count(), 1);
+    assert_eq!(APP_JS.matches("replaceSync(").count(), 1);
+    assert!(APP_JS.contains("replaceSync(`#menu { left: ${left}px; top: ${top}px; }`)"));
+}
+
+/// 화면이 그리는 그림은 모두 index.html에 있다. 없으면 빈칸으로 보인다.
+#[test]
+fn every_drawing_exists() {
+    let has = |id: &str| INDEX_HTML.contains(&format!(r#"<symbol id="{id}""#));
+    for part in INDEX_HTML.split(r##"href="#"##).skip(1) {
+        let (id, _) = part.split_once('"').unwrap();
+        assert!(has(id), "{id}");
+    }
+    for part in APP_JS.split(r#"glyph: ""#).skip(1) {
+        let (name, _) = part.split_once('"').unwrap();
+        assert!(has(&format!("glyph-{name}")), "{name}");
+    }
+    let (_, types) = APP_JS.split_once("const TYPES = new Map(").unwrap();
+    let (types, _) = types.split_once("].flatMap(").unwrap();
+    let names = types.split(r#"    [""#).skip(1);
+    let names: Vec<&str> = names.map(|t| t.split_once('"').unwrap().0).collect();
+    assert!(names.len() > 5);
+    for name in names.iter().chain(&["folder", "note", "file"]) {
+        assert!(has(&format!("icon-{name}")), "{name}");
     }
 }

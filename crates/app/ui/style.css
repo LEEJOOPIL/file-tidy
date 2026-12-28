@@ -2,29 +2,42 @@
 :root {
   color-scheme: light dark;
   --back: #ffffff;
-  --text: #1f2328;
-  --quiet: #57606a;
-  --line: #d0d7de;
+  /* 주소 줄과 상태 표시줄, 도구 모음의 배경. */
+  --frame: #f0f3f9;
+  --bar: #f9fafc;
+  --text: #1a1a1a;
+  --quiet: #5c5c5c;
+  --line: #e2e2e2;
   --notice-back: #fff8e1;
   --notice-line: #9a6700;
-  --button-back: #f6f8fa;
-  --button-line: #6e7781;
-  --chosen: #dbeafe;
-  --focus: #0b5cad;
+  --button-back: #fbfbfb;
+  --button-line: #b8b8b8;
+  --field-line: #868686;
+  --hover: #ebf3fb;
+  --chosen: #cce4f7;
+  --focus: #005fb8;
+  --page: #ffffff;
+  --page-line: #8a8a8a;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --back: #1c1f24;
-    --text: #e6e8eb;
-    --quiet: #a9b1ba;
-    --line: #3a4048;
+    --back: #191919;
+    --frame: #202020;
+    --bar: #272727;
+    --text: #ffffff;
+    --quiet: #c5c5c5;
+    --line: #333333;
     --notice-back: #33290f;
     --notice-line: #d9a93a;
-    --button-back: #2b3037;
-    --button-line: #8b949e;
-    --chosen: #1f3a5f;
-    --focus: #7db8ff;
+    --button-back: #2d2d2d;
+    --button-line: #5c5c5c;
+    --field-line: #9a9a9a;
+    --hover: #2d2d2d;
+    --chosen: #3d4a57;
+    --focus: #60cdff;
+    --page: #f3f3f3;
+    --page-line: #a0a0a0;
   }
 }
 
@@ -41,7 +54,7 @@ body {
   margin: 0;
   background: var(--back);
   color: var(--text);
-  font: 15px/1.5 "Malgun Gothic", "Apple SD Gothic Neo", system-ui, sans-serif;
+  font: 12px/1.5 "Segoe UI Variable Text", "Segoe UI", "Malgun Gothic", "Apple SD Gothic Neo", system-ui, sans-serif;
   /* 띄어쓰기에서 줄을 바꾸고, 긴 경로는 중간에서도 끊는다. */
   word-break: keep-all;
   overflow-wrap: anywhere;
@@ -67,7 +80,7 @@ body {
 
 h2 {
   margin: 0 0 8px;
-  font-size: 1.125rem;
+  font-size: 14px;
   line-height: 1.4;
 }
 
@@ -75,7 +88,7 @@ h3 {
   margin: 12px 0 4px;
   padding-top: 12px;
   border-top: 1px solid var(--line);
-  font-size: 1rem;
+  font-size: 12px;
 }
 
 p {
@@ -101,7 +114,8 @@ summary {
 
 summary h2 {
   display: inline;
-  font-size: 0.9375rem;
+  font-size: 12px;
+  font-weight: normal;
 }
 
 button {
@@ -109,28 +123,66 @@ button {
   margin: 0 4px 8px 0;
   padding: 4px 12px;
   border: 1px solid var(--button-line);
-  border-radius: 6px;
+  border-radius: 4px;
   background: var(--button-back);
   color: var(--text);
   font: inherit;
-  cursor: pointer;
-}
-
-button:hover {
-  border-color: var(--text);
-}
-
-/* 색만으로 나타내지 않게 테두리도 점선으로 바꾼다. */
-button[aria-disabled="true"] {
-  border-color: var(--line);
-  border-style: dashed;
-  color: var(--quiet);
   cursor: default;
 }
 
+button:hover {
+  background: var(--hover);
+}
+
+button[aria-disabled="true"] {
+  border-color: var(--line);
+  border-style: dashed;
+  background: none;
+  color: var(--quiet);
+}
+
+/* 단추 안의 선으로 그린 그림. */
+.glyph {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentcolor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* 폴더, 노트, 파일의 그림. */
+.icon {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.folder-back { fill: #d99a1c; }
+.folder-front { fill: #ffd266; }
+.page { fill: var(--page); stroke: var(--page-line); }
+.fold { fill: none; stroke: var(--page-line); }
+.lines { fill: none; stroke: #767676; }
+.on { fill: none; stroke: #ffffff; }
+.solid { fill: #ffffff; }
+.blue { fill: #2b6cc4; }
+.green { fill: #1e7f45; }
+.orange { fill: #c8501e; }
+.red { fill: #c42b2b; }
+.violet { fill: #7a4fc0; }
+.tune { fill: none; stroke: #7a4fc0; }
+.note-page { fill: #fff2b3; stroke: #b58a00; }
+.note-fold { fill: #ffe066; stroke: #b58a00; }
+.note-line { fill: none; stroke: #8a6a00; }
+.zip { fill: none; stroke: #5c5c5c; stroke-dasharray: 1 2; }
+.tag { fill: #5c5c5c; }
+
 :focus-visible {
-  outline: 3px solid var(--focus);
-  outline-offset: 2px;
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
 }
 
 input:not([type="checkbox"]),
@@ -140,8 +192,8 @@ textarea {
   min-width: 0;
   margin-bottom: 8px;
   padding: 4px 10px;
-  border: 1px solid var(--button-line);
-  border-radius: 6px;
+  border: 1px solid var(--field-line);
+  border-radius: 4px;
   background: var(--back);
   color: var(--text);
   font: inherit;
@@ -157,32 +209,78 @@ textarea:read-only {
   border-style: dashed;
 }
 
-/* 위쪽: 이동, 현재 위치, 검색, 만들기. */
+/* 위쪽: 이동과 주소 표시줄, 검색 상자, 그 아래의 도구 모음. */
 #bar {
   flex: none;
-  padding: 8px 12px;
   border-bottom: 1px solid var(--line);
+  background: var(--bar);
 }
 
 #moving,
 #making {
   display: flex;
-  flex-wrap: wrap;
-  gap: 4px 6px;
   align-items: center;
 }
 
-#bar button {
+#moving {
+  gap: 4px;
+  padding: 6px 8px;
+  background: var(--frame);
+}
+
+#making {
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 4px 8px;
+}
+
+/* 테두리 없이 그림만 보이고, 가리키면 배경이 나타난다. */
+#bar button:not(#clear-tags),
+#tag-filter summary {
+  display: flex;
   flex: none;
+  gap: 6px;
+  align-items: center;
+  min-width: 32px;
+  height: 32px;
   margin: 0;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+}
+
+#bar button:not([aria-disabled="true"]):hover,
+#bar button[aria-expanded="true"],
+#tag-filter summary:hover {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+/* 못 쓰는 단추는 흐리게 보인다. 이유는 오른쪽에 글로 나온다. */
+#bar button[aria-disabled="true"] {
+  opacity: 0.45;
+}
+
+.split {
+  width: 1px;
+  height: 20px;
+  margin: 0 6px;
+  background: var(--line);
 }
 
 #place {
+  display: flex;
   flex: 1 1 200px;
+  gap: 4px;
+  align-items: center;
   min-width: 0;
+  min-height: 32px;
   max-height: 20vh;
-  /* 안쪽 여백은 초점 테두리가 잘리지 않게 한다. */
-  padding: 5px;
+  margin-inline-start: 4px;
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--back);
   overflow-y: auto;
 }
 
@@ -195,35 +293,35 @@ textarea:read-only {
 }
 
 #path li {
+  display: flex;
+  align-items: center;
   margin: 0;
 }
 
 #path li + li::before {
   color: var(--quiet);
-  content: ">";
+  content: "›";
 }
 
-#path button {
+#bar #path button {
+  min-width: 0;
+  height: auto;
+  min-height: 24px;
   padding: 0 6px;
-  border-color: transparent;
-  background: none;
   text-align: start;
 }
 
-#path button:hover {
-  border-color: var(--button-line);
-}
-
-#path [aria-current] {
-  font-weight: bold;
-}
-
 #search {
+  position: relative;
   flex: 0 1 270px;
 }
 
 #query {
+  height: 32px;
   margin: 0;
+  padding-inline-end: 30px;
+  border-color: var(--line);
+  border-bottom-color: var(--field-line);
 }
 
 #query::placeholder {
@@ -231,31 +329,48 @@ textarea:read-only {
   opacity: 1;
 }
 
-#making {
-  margin-top: 6px;
+#search .glyph {
+  position: absolute;
+  top: 8px;
+  right: 9px;
+  color: var(--quiet);
+  pointer-events: none;
 }
 
-#note-place,
-#clip {
-  margin: 0;
-  color: var(--quiet);
-  font-size: 0.875rem;
+/* 지우는 표시가 돋보기와 겹치지 않게 글이 있으면 돋보기를 감춘다. */
+#query:not(:placeholder-shown) + .glyph {
+  display: none;
+}
+
+#query:not(:placeholder-shown) {
+  padding-inline-end: 8px;
 }
 
 #tag-filter {
   margin-inline-start: auto;
 }
 
+#tag-filter summary {
+  width: max-content;
+  margin-inline-start: auto;
+  list-style: none;
+}
+
 /* 펼치면 한 줄을 모두 쓴다. */
 #tag-filter[open] {
   flex-basis: 100%;
+  padding-bottom: 4px;
+}
+
+#tag-filter[open] summary .glyph {
+  transform: rotate(180deg);
 }
 
 #filter-help,
 #filter-none {
   margin: 0;
   color: var(--quiet);
-  font-size: 0.875rem;
+  font-size: 12px;
 }
 
 /* 태그가 많아도 아래의 목록이 밀려나지 않게 안에서 스크롤한다. */
@@ -275,8 +390,8 @@ textarea:read-only {
 #picked {
   display: flex;
   gap: 12px;
-  align-items: start;
-  margin-top: 6px;
+  align-items: center;
+  padding: 0 12px 6px;
 }
 
 #picked p {
@@ -284,18 +399,20 @@ textarea:read-only {
 }
 
 #picked button {
+  margin: 0;
   padding: 0 10px;
 }
 
 #query-hint:not(:empty) {
-  margin: 6px 0 0;
+  margin: 0;
+  padding: 0 12px 6px;
 }
 
 /* 세 칸. */
 .ready main {
   display: grid;
   flex: 1;
-  grid-template-columns: 220px minmax(0, 1fr) 300px;
+  grid-template-columns: 220px minmax(0, 1fr) 290px;
   grid-template-rows: minmax(0, 1fr);
   min-height: 0;
 }
@@ -314,7 +431,7 @@ textarea:read-only {
 }
 
 #middle {
-  padding: 8px;
+  padding: 0 8px 8px;
 }
 
 #details {
@@ -329,7 +446,7 @@ textarea:read-only {
 #tree {
   flex: 1 0 auto;
   margin: 0;
-  padding: 8px 6px;
+  padding: 8px 4px;
   list-style: none;
 }
 
@@ -350,11 +467,13 @@ textarea:read-only {
 
 .row {
   display: flex;
-  gap: 4px;
-  align-items: start;
-  padding: 3px 4px;
+  position: relative;
+  gap: 6px;
+  align-items: center;
+  min-height: 28px;
+  padding: 2px 6px 2px 2px;
   border-radius: 4px;
-  cursor: pointer;
+  cursor: default;
 }
 
 .row bdi {
@@ -362,13 +481,23 @@ textarea:read-only {
 }
 
 .row:hover {
-  background: var(--button-back);
+  background: var(--hover);
 }
 
 [aria-selected="true"] > .row {
   background: var(--chosen);
-  /* 색만으로 나타내지 않는다. */
-  font-weight: bold;
+}
+
+/* 색만으로 나타내지 않게 왼쪽에 막대를 둔다. */
+[aria-selected="true"] > .row::before {
+  position: absolute;
+  top: 7px;
+  bottom: 7px;
+  left: 0;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--focus);
+  content: "";
 }
 
 #tree li:focus-visible {
@@ -376,76 +505,33 @@ textarea:read-only {
 }
 
 #tree li:focus-visible > .row {
-  outline: 3px solid var(--focus);
-  outline-offset: -1px;
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
 }
 
 .toggle {
   flex: none;
-  width: 18px;
-  height: 22px;
+  width: 16px;
   color: var(--quiet);
+  font-size: 14px;
+  line-height: 1;
   text-align: center;
 }
 
 [aria-expanded="false"] > .row > .toggle::before {
-  content: "▸";
+  content: "›";
 }
 
 [aria-expanded="true"] > .row > .toggle::before {
-  content: "▾";
-}
-
-/* 폴더, 노트, 파일의 그림. 이름 앞의 글자와 같은 높이다. */
-.icon {
   display: inline-block;
-  position: relative;
-  flex: none;
-  width: 16px;
-  height: 12px;
-  margin: 6px 2px 0 0;
-  border: 1.5px solid var(--quiet);
-  border-radius: 2px;
-}
-
-.icon.folder {
-  border-color: var(--notice-line);
-  background: var(--notice-back);
-}
-
-.icon.folder::before {
-  position: absolute;
-  top: -4px;
-  left: -1.5px;
-  width: 7px;
-  height: 3px;
-  border-radius: 2px 2px 0 0;
-  background: var(--notice-line);
-  content: "";
-}
-
-.icon.note,
-.icon.file {
-  width: 12px;
-  height: 15px;
-  margin: 0 4px 0 2px;
-}
-
-.icon.note {
-  border-color: var(--focus);
-}
-
-.icon.note::before {
-  position: absolute;
-  inset: 2px 1.5px auto;
-  height: 6px;
-  border-block: 1.5px solid var(--focus);
-  content: "";
+  content: "›";
+  transform: rotate(90deg);
 }
 
 /* 가운데의 두 표. */
 #empty {
-  padding: 8px;
+  padding: 24px 8px;
+  text-align: center;
   color: var(--quiet);
 }
 
@@ -456,51 +542,109 @@ textarea:read-only {
 table {
   width: 100%;
   margin-bottom: 8px;
-  border-collapse: collapse;
+  border-collapse: separate;
+  border-spacing: 0;
   table-layout: fixed;
 }
 
+/* 탐색기처럼 한 줄로 보이고, 길면 끝을 자른다. */
 th,
 td {
-  padding: 4px 6px;
-  border-bottom: 1px solid var(--line);
+  height: 28px;
+  padding: 0 8px;
+  overflow: hidden;
   text-align: start;
-  vertical-align: top;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
+/* 아래로 내려도 제목은 남는다. */
 thead th {
-  border-bottom-color: var(--button-line);
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  height: 32px;
+  border-bottom: 1px solid var(--line);
+  background: var(--back);
   color: var(--quiet);
-  font-size: 0.8125rem;
+  font-weight: normal;
+}
+
+thead th:not(:last-child) {
+  border-inline-end: 1px solid var(--line);
+}
+
+#items thead th {
+  padding: 0;
+}
+
+thead button {
+  width: 100%;
+  height: 31px;
+  margin: 0;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: inherit;
+  text-align: start;
+}
+
+thead button:focus-visible {
+  outline-offset: -2px;
+}
+
+[aria-sort="ascending"] button::after {
+  content: " ▴";
+}
+
+[aria-sort="descending"] button::after {
+  content: " ▾";
 }
 
 tbody th {
   font-weight: normal;
 }
 
-#items .icon {
-  vertical-align: -2px;
+tbody .icon {
+  margin-inline-end: 8px;
+  vertical-align: -3px;
 }
 
-#items .icon.folder {
-  margin-top: 0;
-  vertical-align: -1px;
-}
-
-#items thead th:nth-child(2) {
-  width: 112px;
-}
-
-#items thead th:nth-child(3) {
-  width: 84px;
-}
-
-#items tbody tr,
-#files tbody tr {
+tbody tr {
   cursor: default;
 }
 
+tbody tr > :first-child {
+  border-radius: 4px 0 0 4px;
+}
+
+tbody tr > :last-child {
+  border-radius: 0 4px 4px 0;
+}
+
+#items th:nth-child(2),
+#files th:nth-child(3) {
+  width: 150px;
+}
+
+#items th:nth-child(3),
+#files th:nth-child(4) {
+  width: 130px;
+}
+
+#items th:nth-child(4),
+#files th:nth-child(5) {
+  width: 84px;
+}
+
+:is(#items, #files) :last-child:is(th, td),
+#items th:last-child button {
+  text-align: end;
+}
+
 /* 줄은 끌어서 옮기므로 끄는 동안 글자가 선택되지 않게 한다. */
+#bar button,
 #tree .row,
 #items tbody tr,
 #files tbody tr {
@@ -508,46 +652,34 @@ tbody th {
   user-select: none;
 }
 
-tbody tr:hover {
-  background: var(--button-back);
+tbody tr:hover > * {
+  background: var(--hover);
 }
 
-tbody tr[aria-selected="true"] {
+/* 색만으로 나타내지 않게 위아래에 선도 긋는다. */
+tbody tr[aria-selected="true"] > * {
   background: var(--chosen);
-  box-shadow: inset 3px 0 var(--focus);
+  box-shadow: inset 0 1px var(--focus), inset 0 -1px var(--focus);
+}
+
+/* 잘라낸 것. 아래쪽 알림 줄에도 나온다. */
+tbody tr.cut .icon {
+  opacity: 0.45;
 }
 
 tbody tr:focus-visible {
-  outline-offset: -3px;
+  outline-offset: -2px;
 }
 
-.folder:not(.icon),
+.folder,
+.type,
 .size,
 .day {
   color: var(--quiet);
-  font-size: 0.875rem;
 }
 
-#files .name {
-  font-weight: bold;
-}
-
-#files thead th:nth-child(3) {
-  width: 84px;
-}
-
-#files thead th:nth-child(4) {
-  width: 112px;
-}
-
-#files thead th:nth-child(5) {
-  width: 124px;
-}
-
-#files button {
-  margin: 0 4px 4px 0;
-  padding: 1px 8px;
-  font-size: 0.875rem;
+#found {
+  padding-top: 8px;
 }
 
 .mark {
@@ -556,7 +688,7 @@ tbody tr:focus-visible {
   border: 1px solid var(--notice-line);
   border-radius: 4px;
   background: var(--notice-back);
-  font-size: 0.8125rem;
+  font-size: 12px;
   font-weight: normal;
 }
 
@@ -586,8 +718,24 @@ tbody tr:focus-visible {
   margin: 0;
 }
 
-/* 오른쪽. */
+/* 오른쪽. 탐색기의 세부 정보 창처럼 큰 그림과 이름이 먼저 나온다. */
+#details-icon .icon {
+  display: block;
+  width: 56px;
+  height: 56px;
+  margin: 8px auto 12px;
+}
+
+#details-name {
+  text-align: center;
+}
+
+#nothing {
+  text-align: center;
+}
+
 #nothing,
+#folder-place,
 #details-folder,
 #details-about,
 #tag-help,
@@ -598,7 +746,7 @@ tbody tr:focus-visible {
 #many-help,
 #move-help {
   color: var(--quiet);
-  font-size: 0.875rem;
+  font-size: 12px;
 }
 
 #move-help {
@@ -636,7 +784,7 @@ tbody tr:focus-visible {
   flex: none;
   padding: 8px;
   border-top: 1px solid var(--line);
-  font-size: 0.875rem;
+  font-size: 12px;
 }
 
 #folder-pane[open] summary {
@@ -681,7 +829,7 @@ tbody tr:focus-visible {
 
 #report h2 {
   margin-top: 8px;
-  font-size: 0.9375rem;
+  font-size: 12px;
 }
 
 /* 아래쪽의 진행과 결과. 알릴 것이 없으면 자리를 차지하지 않는다. */
@@ -698,13 +846,78 @@ tbody tr:focus-visible {
   border-top: 1px solid var(--line);
 }
 
+#status-bar {
+  display: none;
+  gap: 16px;
+  min-height: 24px;
+  padding: 3px 12px;
+  border-top: 1px solid var(--line);
+  background: var(--frame);
+}
+
+.ready #status-bar {
+  display: flex;
+}
+
+#status-bar span:empty {
+  display: none;
+}
+
+#menu {
+  inset: auto;
+  min-width: 220px;
+  margin: 0;
+  padding: 4px;
+  border: 1px solid var(--button-line);
+  border-radius: 8px;
+  background: var(--bar);
+  color: var(--text);
+  box-shadow: 0 8px 16px rgb(0 0 0 / 25%);
+}
+
+#menu button {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  width: 100%;
+  min-height: 30px;
+  margin: 0;
+  padding: 0 10px;
+  border: 0;
+  background: none;
+  text-align: start;
+}
+
+#menu button:not([aria-disabled="true"]):is(:hover, :focus) {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+#menu button[aria-disabled="true"] {
+  opacity: 0.55;
+}
+
+#menu button:focus-visible {
+  outline-offset: -2px;
+}
+
+.keys {
+  margin-inline-start: auto;
+  color: var(--quiet);
+}
+
+#menu [role="separator"] {
+  height: 1px;
+  margin: 4px 0;
+  background: var(--line);
+}
+
 #progress {
   color: var(--quiet);
 }
 
 /* 놓으면 들어갈 곳. 고른 줄과 헷갈리지 않게 테두리도 점선으로 바꾼다. */
 .drop-here,
-#items tr.drop-here,
+tbody tr.drop-here > *,
 [aria-selected] > .row.drop-here {
   outline: 3px dashed var(--focus);
   outline-offset: -3px;
@@ -714,7 +927,7 @@ tbody tr:focus-visible {
 /* 끄는 동안 자리를 가리지 않고, 놓을 곳을 찾을 때도 없는 것으로 친다. */
 #drop-hint {
   position: fixed;
-  bottom: 40px;
+  bottom: 48px;
   left: 50%;
   max-width: calc(100% - 24px);
   margin: 0;
@@ -781,22 +994,22 @@ dialog button {
   border-bottom: 1px solid var(--line);
   border-left: 6px solid var(--notice-line);
   background: var(--notice-back);
-  font-size: 0.875rem;
+  font-size: 12px;
   overflow-y: auto;
 }
 
 #notice h2 {
   margin-bottom: 4px;
-  font-size: 0.9375rem;
+  font-size: 12px;
 }
 
 #notice p {
   margin-bottom: 4px;
 }
 
-/* 표가 좁으면 오른쪽에 있는 크기와 날짜를 찾은 결과의 표에서 뺀다. */
-@media (max-width: 1100px) {
-  #files :is(th, td):is(:nth-child(3), :nth-child(4)) {
+/* 표가 좁으면 이름이 보이게 유형과 크기부터 뺀다. 고르면 오른쪽에 모두 나온다. */
+@media (max-width: 1000px) {
+  :is(#items, #files) :is(th, td):nth-last-child(2) {
     display: none;
   }
 }
@@ -808,6 +1021,10 @@ dialog button {
   .ready main {
     display: block;
     height: auto;
+  }
+
+  #moving {
+    flex-wrap: wrap;
   }
 
   #search {
@@ -839,48 +1056,11 @@ dialog button {
     border-top: 1px solid var(--line);
     overflow-y: visible;
   }
-
-  #items thead th:nth-child(2) {
-    width: 104px;
-  }
-
-  #items thead th:nth-child(3) {
-    width: 72px;
-  }
 }
 
-/* 더 좁으면 표 대신 찾은 파일마다 이름, 위치, 단추를 위에서부터 쌓는다. */
-@media (max-width: 640px) {
-  #files,
-  #files tbody,
-  #files tr,
-  #files .name,
-  #files .folder,
-  #files .actions {
-    display: block;
-  }
-
-  /* 이름표는 화면 낭독기만 읽게 남긴다. */
-  #files thead {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-  }
-
-  #files tr {
-    padding: 6px 0;
-    border-bottom: 1px solid var(--line);
-  }
-
-  #files tbody th,
-  #files td {
-    padding: 0;
-    border: 0;
-  }
-
-  #files .actions {
-    margin-top: 4px;
+/* 더 좁으면 크기도 뺀다. */
+@media (max-width: 520px) {
+  :is(#items, #files) :is(th, td):last-child {
+    display: none;
   }
 }
