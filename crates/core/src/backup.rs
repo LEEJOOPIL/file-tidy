@@ -443,6 +443,8 @@ struct Annotation {
     path_key: String,
     /// 드라이브 번호와 파일 ID.
     file: Option<(i64, Vec<u8>)>,
+    /// 크기와 수정 시각.
+    info: Option<(i64, i64)>,
     item: Item,
 }
 
@@ -510,9 +512,10 @@ fn layout(conn: &Connection) -> Result<Layout> {
 
 fn annotations(conn: &Connection) -> Result<Vec<Annotation>> {
     let mut stmt = conn.prepare(
-        "SELECT f.path_key, f.volume_serial, f.file_id, t.name_key, f.id
+        "SELECT f.path_key, f.volume_serial, f.file_id, t.name_key, f.id, f.size, f.modified_ms
          FROM file_tags ft JOIN files f ON f.id = ft.file_id JOIN tags t ON t.id = ft.tag_id
-         UNION ALL SELECT path_key, volume_serial, file_id, NULL, id FROM files WHERE memo <> ''",
+         UNION ALL SELECT path_key, volume_serial, file_id, NULL, id, size, modified_ms
+         FROM files WHERE memo <> ''",
     )?;
     let on_file = |r: &Row<'_>, item| {
         let (volume, id): (Option<_>, Option<_>) = (r.get(1)?, r.get(2)?);
@@ -520,6 +523,7 @@ fn annotations(conn: &Connection) -> Result<Vec<Annotation>> {
             row: Some(r.get(4)?),
             path_key: r.get(0)?,
             file: volume.zip(id),
+            info: Some((r.get(5)?, r.get(6)?)),
             item,
         })
     };
@@ -533,7 +537,7 @@ fn annotations(conn: &Connection) -> Result<Vec<Annotation>> {
     }
 
     let mut stmt = conn.prepare(
-        "SELECT path_key, volume_serial, file_id, NULL, id FROM files
+        "SELECT path_key, volume_serial, file_id, NULL, id, size, modified_ms FROM files
          WHERE id IN (SELECT file_id FROM folder_files)",
     )?;
     for row in stmt.query_map([], |r| on_file(r, Item::InFolder))? {
@@ -547,6 +551,7 @@ fn annotations(conn: &Connection) -> Result<Vec<Annotation>> {
             row: None,
             path_key: String::new(),
             file: None,
+            info: None,
             item: if kind == "folder" {
                 Item::Folder(uid)
             } else {
@@ -574,7 +579,8 @@ fn left_places(conn: &Connection) -> Result<HashSet<String>> {
 /// `Item::group`마다, `saved` 중에서 같은 파일의 같은 항목이 `now`에 없는 것의 수와 전체 수.
 /// DB를 새로 만들면 같은 번호가 다른 파일에 붙으므로 행 번호만으로는 비교하지 않는다.
 /// `reconnect::link`로 이은 파일은 번호가 그대로이고 떠난 자리가 `left`에 남아 있어, 둘이 모두
-/// 맞으면 잃은 것이 아니다.
+/// 맞으면 잃은 것이 아니다. 사본을 만든 뒤에 처음 얻은 파일 ID를 따라 옮긴 파일은 사본에 ID가
+/// 없으므로, 번호와 함께 크기와 시각까지 같은지 본다.
 fn losses(saved: &[Annotation], now: &[Annotation], left: &HashSet<String>) -> [(usize, usize); 3] {
     let paths: HashSet<_> = now.iter().map(|a| (&a.path_key, &a.item)).collect();
     let files: HashSet<_> = now
@@ -582,13 +588,19 @@ fn losses(saved: &[Annotation], now: &[Annotation], left: &HashSet<String>) -> [
         .filter_map(|a| Some((a.file.as_ref()?, &a.item)))
         .collect();
     let rows: HashSet<_> = now.iter().filter_map(|a| Some((a.row?, &a.item))).collect();
+    let followed: HashSet<_> = now
+        .iter()
+        .filter(|a| a.file.is_some())
+        .map(|a| (a.row, a.info, &a.item))
+        .collect();
     let mut losses = [(0, 0); 3];
     for a in saved {
         let relinked = |row| left.contains(&a.path_key) && rows.contains(&(row, &a.item));
         let same_file = |file| files.contains(&(file, &a.item));
         let remains = paths.contains(&(&a.path_key, &a.item))
             || a.file.as_ref().is_some_and(same_file)
-            || a.row.is_some_and(relinked);
+            || a.row.is_some_and(relinked)
+            || (a.file.is_none() && followed.contains(&(a.row, a.info, &a.item)));
         let (lost, total) = &mut losses[a.item.group()];
         *lost += usize::from(!remains);
         *total += 1;

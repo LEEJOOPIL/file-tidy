@@ -201,8 +201,8 @@ pub struct FileId {
     pub id: [u8; 16],
 }
 
-/// 파일 ID를 얻을지. 실제 PC에서 암호화 프로그램이 경고하거나 막거나
-/// 열람 기록을 남기지 않는지 확인할 때까지 `Off`로 둔다.
+/// 파일 ID를 얻을지. 앱은 `On`으로 훑는다. 실제 PC에서 암호화 프로그램이 경고하거나 막거나
+/// 열람 기록을 남기지 않는지는 아직 확인하지 못했고, 사용자가 먼저 켜기로 정했다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FileIds {
     #[default]
