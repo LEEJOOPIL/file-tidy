@@ -246,6 +246,17 @@ fn only_single_plain_pairs_are_sure() {
     let found = f.find();
     assert_eq!(found.total, 6);
     assert_eq!(found.sure, [(one, new_one)]);
+
+    // 다 보이지 못하면 확실한 것부터 보이고, 보이지 않는 것은 한꺼번에 잇지 않는다.
+    let last = f.lost("a/9.txt", (90, 1));
+    let new_last = f.row(2, "b/9.txt", (90, 1), false);
+    let shown = |limit| {
+        let found = find(&f.conn, &HashSet::new(), limit).unwrap();
+        assert_eq!((found.total, found.lost.len()), (7, limit));
+        (found.lost.last().unwrap().file.id, found.sure)
+    };
+    assert_eq!(shown(1), (one, vec![(one, new_one)]));
+    assert_eq!(shown(2), (last, vec![(one, new_one), (last, new_last)]));
 }
 
 /// 등록을 해제한 폴더의 파일은 제자리에 있을 수 있어 먼저 확인하게 하고, 있으면 묻지 않는다.

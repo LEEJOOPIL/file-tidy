@@ -53,7 +53,8 @@ pub struct Found {
     /// 후보가 있는 사라진 파일의 수.
     pub total: usize,
     pub lost: Vec<Lost>,
-    /// 후보가 하나뿐이고 이름, 크기, 시각이 모두 같아 한꺼번에 이어도 되는 옛 번호와 새 번호.
+    /// `lost` 가운데 후보가 하나뿐이고 이름, 크기, 시각이 모두 같아 한꺼번에 이어도 되는 옛 번호와
+    /// 새 번호.
     pub sure: Vec<(i64, i64)>,
     /// 등록하지 않은 폴더의 파일이라 정말 없는지 훑어서 알 수 없는 것의 번호와 경로.
     pub unchecked: Vec<(i64, String)>,
@@ -113,7 +114,7 @@ fn extension(name_key: &str) -> Option<&str> {
     name_key.rsplit_once('.').map(|(_, extension)| extension)
 }
 
-/// 사라진 파일 중 후보가 있는 것을 `limit`개까지 찾는다. `present`는 `unchecked`로 받은 것 중
+/// 사라진 파일 중 후보가 있는 것을 확실한 것부터 `limit`개까지 찾는다. `present`는 `unchecked`로 받은 것 중
 /// 원본이 아직 제자리에 있는 파일이고, 찾지 않는다.
 pub fn find(conn: &Connection, present: &HashSet<i64>, limit: usize) -> Result<Found> {
     // 같은 시점의 DB에서 읽는다. 읽기만 하므로 커밋하지 않는다.
@@ -155,56 +156,64 @@ pub fn find(conn: &Connection, present: &HashSet<i64>, limit: usize) -> Result<F
         found.push(entry(row)?);
     }
 
-    let mut result = Found::default();
-    // 새 파일마다 그것을 후보로 둔 사라진 파일의 수.
-    let mut wanted: HashMap<i64, usize> = HashMap::new();
-    let mut only_one = Vec::new();
-    for old in &lost {
+    let candidates_of = |old: &Entry| -> Vec<(Match, &Entry)> {
         let same_name = names[old.name_key.as_str()].iter();
         let renamed = sizes[&old.file.size].iter();
         // 이름과 크기가 모두 같은 것은 이름 쪽에서 한 번만 센다.
         let renamed = renamed.filter(|&&i| found[i].name_key != old.name_key);
-        let mut candidates: Vec<(Match, &Entry)> = same_name
+        same_name
             .chain(renamed)
             .map(|&i| &found[i])
             .filter(|new| !refused.contains(&(old.file.id, new.file.id)))
             .filter_map(|new| Some((old.matches(new)?, new)))
-            .collect();
+            .collect()
+    };
+    let mut result = Found::default();
+    // 새 파일마다 그것을 후보로 둔 사라진 파일의 수.
+    let mut wanted: HashMap<i64, usize> = HashMap::new();
+    // 후보가 있는 사라진 파일과, 하나뿐인 확실한 후보의 번호.
+    let mut asked: Vec<(&Entry, Option<i64>)> = Vec::new();
+    for old in &lost {
+        let candidates = candidates_of(old);
         if candidates.is_empty() {
             continue;
         }
         for (_, new) in &candidates {
             *wanted.entry(new.file.id).or_default() += 1;
         }
-        if let [(Match::Same, new)] = candidates[..]
-            && !new.has_items
-        {
-            only_one.push((old.file.id, new.file.id));
-        }
+        let only = match candidates[..] {
+            [(Match::Same, new)] if !new.has_items => Some(new.file.id),
+            _ => None,
+        };
+        asked.push((old, only));
         if !old.registered && !old.file.missing {
             result.unchecked.push((old.file.id, old.file.path.clone()));
         }
-        result.total += 1;
-        if result.lost.len() < limit {
-            candidates.sort_by_key(|(kind, new)| {
-                let same_size = new.file.size == old.file.size;
-                (*kind, Reverse(same_size), &new.file.path)
-            });
-            candidates.truncate(MAX_CANDIDATES);
-            let candidates = candidates.into_iter().map(|(kind, new)| Candidate {
-                file: new.file.clone(),
-                kind,
-                has_items: new.has_items,
-            });
-            let candidates = candidates.collect();
-            result.lost.push(Lost {
-                file: old.file.clone(),
-                candidates,
-            });
-        }
     }
-    only_one.retain(|(_, new)| wanted[new] == 1);
-    result.sure = only_one;
+    result.total = asked.len();
+    for (_, only) in &mut asked {
+        *only = only.filter(|new| wanted[new] == 1);
+    }
+    // 확실한 것부터 보인다. 화면에 보이지 않는 짝은 한꺼번에 잇는 데 넣지 않는다.
+    asked.sort_by_key(|(_, only)| only.is_none());
+    for (old, only) in asked.into_iter().take(limit) {
+        let mut candidates = candidates_of(old);
+        candidates.sort_by_key(|(kind, new)| {
+            let same_size = new.file.size == old.file.size;
+            (*kind, Reverse(same_size), &new.file.path)
+        });
+        candidates.truncate(MAX_CANDIDATES);
+        let candidates = candidates.into_iter().map(|(kind, new)| Candidate {
+            file: new.file.clone(),
+            kind,
+            has_items: new.has_items,
+        });
+        result.lost.push(Lost {
+            file: old.file.clone(),
+            candidates: candidates.collect(),
+        });
+        result.sure.extend(only.map(|new| (old.file.id, new)));
+    }
     Ok(result)
 }
 

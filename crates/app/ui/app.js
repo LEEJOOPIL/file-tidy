@@ -3868,7 +3868,41 @@ function movedRow({ file, candidates }) {
 }
 
 function linkMoved(pairs, merge) {
-  return answerMoved(invoke("link_files", { pairs, merge, epoch }));
+  const ids = new Set(pairs.flat());
+  const open = reading ?? opened;
+  if (open && open.kind === undefined && ids.has(open.id) && hasUnsaved()) {
+    setText(byId("moved-told"), "");
+    setText(
+      byId("moved-failed"),
+      "열어 둔 파일에 저장하지 않은 글이 있어 잇지 않았습니다. 이 창을 닫고 글을 저장한 뒤 다시 해 주세요.",
+    );
+    return;
+  }
+  const link = async () => {
+    const told = await invoke("link_files", { pairs, merge, epoch });
+    followLinked(new Map(pairs.map(([old, now]) => [now, old])));
+    return told;
+  };
+  answerMoved(link());
+}
+
+/**
+ * 이은 뒤에는 새 위치의 파일이 옛 번호를 쓰고, 새 번호는 옛 자리의 것이 된다. 열어 두었거나 골라
+ * 둔 것을 옛 번호로 바꿔, 다음에 쓰는 태그와 메모나 붙여넣기가 옛 자리로 가지 않게 한다.
+ */
+function followLinked(numbers) {
+  const follow = (item) =>
+    item && item.kind === undefined && numbers.has(item.id)
+      ? { ...item, id: numbers.get(item.id) }
+      : item;
+  many = many.map(follow);
+  if (clip !== null) {
+    setClip({ ...clip, items: clip.items.map(follow) });
+  }
+  opened = follow(opened);
+  if (reading !== null && follow(reading) !== reading) {
+    openDetails(follow(reading));
+  }
 }
 
 /** 답을 저장하고 남은 것을 다시 보인다. */

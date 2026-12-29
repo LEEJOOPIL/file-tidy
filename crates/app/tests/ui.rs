@@ -896,6 +896,10 @@ fn moved_files_are_linked_only_by_a_button() {
     assert_eq!(APP_JS.matches(r#"invoke("link_files""#).count(), 1);
     assert!(link.contains(r#"invoke("link_files""#), "{link}");
     assert_eq!(APP_JS.matches("linkMoved(").count(), 3);
+    // 쓰던 글이 있으면 보내지 않고, 이은 뒤에는 열어 둔 것의 번호를 바꾼다.
+    let (before, after) = link.split_once(r#"invoke("link_files""#).unwrap();
+    assert!(before.contains("hasUnsaved()"), "{link}");
+    assert!(after.contains("followLinked("), "{link}");
     // 합치면 나눌 수 없다는 말이 단추와 함께 보인다.
     let row = body_of("function candidateRow(");
     assert!(row.contains("if (merges) {"), "{row}");
