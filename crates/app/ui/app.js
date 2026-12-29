@@ -327,6 +327,37 @@ function choice(name, run) {
 const showRestore = choice("restore", (seen) => invoke("restore_backup", { seen }));
 const showReplace = choice("replace", (seen) => invoke("replace_backup", { seen }));
 
+// 백업 파일을 저장하고 불러오기. 어디에 있는 파일인지는 프로그램만 안다.
+
+const saveFile = byId("save-file");
+const loadFile = byId("load-file");
+const loadDialog = byId("load-dialog");
+/** 확인 창에 보인 백업 파일의 지문. */
+let fileSeen = "";
+
+onPress(saveFile, () => work(() => invoke("save_backup_file")));
+onPress(loadFile, async () => {
+  let file = null;
+  await work(async () => {
+    file = await invoke("pick_backup_file");
+  });
+  if (file === null || phase !== "ready" || dialogIsOpen()) {
+    return;
+  }
+  fileSeen = file.stamp;
+  byId("load-detail").replaceChildren(...file.lines.map((line) => element("p", line)));
+  byId("load-unsaved").hidden = !hasUnsaved();
+  // 창을 닫으면 이 단추로 초점이 돌아온다.
+  loadFile.focus();
+  loadDialog.showModal();
+});
+onPress(byId("load-cancel"), () => loadDialog.close());
+onPress(byId("load-confirm"), () => {
+  const seen = fileSeen;
+  loadDialog.close();
+  work(() => invoke("load_backup_file", { seen }));
+});
+
 const comparing = byId("comparing");
 const COMPARING = "백업을 지금 목록과 견주는 중입니다… 끝나면 고르는 창이 열립니다.";
 /** 창이 열리기를 기다리는 [결정하기]의 요청. 그동안 다른 작업을 시작하지 않게 한다. */
@@ -4049,6 +4080,8 @@ function allowWork() {
   allow(decide, idle);
   allow(retry, idle);
   allow(addFolder, idle);
+  allow(saveFile, idle);
+  allow(loadFile, idle);
   allow(startScan, idle && latest.folders.length > 0);
   for (const button of folderList.querySelectorAll(".unregister")) {
     allow(button, idle);

@@ -870,18 +870,21 @@ tbody tr:focus-visible {
 }
 
 /* 원본 폴더 추가와 훑기. 트리 아래에 붙인다. */
-#folder-pane {
+#folder-pane,
+#backup-pane {
   flex: none;
   padding: 8px;
   border-top: 1px solid var(--line);
   font-size: 12px;
 }
 
-#folder-pane[open] summary {
+#folder-pane[open] summary,
+#backup-pane[open] summary {
   margin-bottom: 8px;
 }
 
 #scan-about,
+#backup-pane p,
 #count {
   color: var(--quiet);
 }

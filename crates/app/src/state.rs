@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     drops::Drops,
-    message::{self, Choice, Message, NOT_CONTENT, Told},
+    message::{self, Choice, FileChoice, Message, NOT_CONTENT, Told},
 };
 
 /// 화면에 한 번에 더 보이는 파일의 수와, 모두 합쳐 보이는 수의 한도.
@@ -61,6 +61,12 @@ enum Job {
     Replace,
     /// 켠 뒤에 하루에 한 번 하는 백업.
     Backup,
+    /// 고른 폴더에 백업 파일을 저장한다.
+    SaveFile,
+    /// 불러올 백업 파일을 고르고 확인한다.
+    PickFile,
+    /// 확인한 백업 파일을 불러온다.
+    LoadFile,
 }
 
 /// 시작한 뒤의 작업을 마치지 못한 이유.
@@ -88,6 +94,8 @@ struct Inner {
     backup_day: Option<String>,
     /// 백업 사본의 경로.
     copy: PathBuf,
+    /// 확인을 받는 백업 파일. 화면에는 경로를 알리지 않는다.
+    picked: Option<PathBuf>,
     /// 등록한 폴더. 화면이 물을 때마다 DB를 읽지 않도록 바꿀 때마다 새로 담는다.
     folders: Vec<Root>,
     /// 검색 결과가 달라질 수 있을 때마다 늘어난다. 화면은 이것이 바뀌면 다시 찾는다.
@@ -342,6 +350,7 @@ impl AppState {
                 backup: None,
                 backup_day: None,
                 copy: PathBuf::new(),
+                picked: None,
                 folders: Vec::new(),
                 list_version: 0,
                 epoch: 0,
@@ -371,6 +380,9 @@ impl AppState {
             (Phase::Ready, Some(Job::Scan)) => ("ready", message::SCANNING),
             (Phase::Ready, Some(Job::Restore)) => ("ready", message::RESTORING),
             (Phase::Ready, Some(Job::Replace)) => ("ready", message::REPLACING),
+            (Phase::Ready, Some(Job::SaveFile)) => ("ready", message::SAVING_FILE),
+            (Phase::Ready, Some(Job::PickFile)) => ("ready", message::CHECKING_FILE),
+            (Phase::Ready, Some(Job::LoadFile)) => ("ready", message::LOADING_FILE),
             (Phase::Ready, None) if inner.folders.is_empty() => ("ready", message::NO_FOLDERS),
             (Phase::Ready, None) => ("ready", message::READY),
             (Phase::Blocked(_), _) => ("blocked", ""),
@@ -989,17 +1001,7 @@ impl AppState {
                         })
                     }));
                     if job == Job::Restore && !outdated {
-                        self.drops.forget();
-                        let mut inner = lock(&self.inner);
-                        // 되살린 뒤의 마무리에서 실패해도 번호는 이미 바뀌었을 수 있다.
-                        inner.epoch += 1;
-                        inner.list_version += 1;
-                        if matches!(result, Ok(Ok(()))) {
-                            inner.report = ScanReport {
-                                version: inner.report.version + 1,
-                                ..ScanReport::default()
-                            };
-                        }
+                        self.numbers_changed(matches!(result, Ok(Ok(()))));
                     }
                     Ok(result)
                 })
@@ -1009,18 +1011,139 @@ impl AppState {
                 result => result,
             };
 
-            // 실패했어도 사본이나 DB의 상태가 달라졌을 수 있다.
-            self.with_writer(|conn| Ok(self.back_up(conn, &copy)))
-                .map_err(unusable)?
-                .map_err(Failure::Blocked)?;
-            if let Err(e) = self.reload_folders() {
-                // 옛 번호로 다른 폴더를 빼지 않게 한다.
-                lock(&self.inner).folders.clear();
-                return Err(self.failure(&e, message::reload_failed));
-            }
+            self.catch_up(&copy, failed)?;
             result.unwrap_or_else(|panic| resume_unwind(panic))?;
             Ok(Some(done))
         })
+    }
+
+    /// DB를 통째로 바꾼 뒤에 옛 번호를 쓰지 못하게 한다. 마무리에서 실패해 `done`이 아니어도
+    /// 번호는 이미 바뀌었을 수 있다. `editor`와 `reader`를 모두 잠근 채로 부른다.
+    fn numbers_changed(&self, done: bool) {
+        self.drops.forget();
+        let mut inner = lock(&self.inner);
+        inner.epoch += 1;
+        inner.list_version += 1;
+        if done {
+            inner.report = ScanReport {
+                version: inner.report.version + 1,
+                ..ScanReport::default()
+            };
+        }
+    }
+
+    /// DB나 사본을 통째로 바꾼 뒤에 백업의 상태와 폴더 목록을 새로 읽는다. 바꾸다 실패했어도
+    /// 상태가 달라졌을 수 있다.
+    fn catch_up(&self, copy: &Path, failed: fn(&Error) -> Told) -> Result<(), Failure> {
+        self.with_writer(|conn| Ok(self.back_up(conn, copy)))
+            .map_err(|e| self.failure(&e, failed))?
+            .map_err(Failure::Blocked)?;
+        if let Err(e) = self.reload_folders() {
+            // 옛 번호로 다른 폴더를 빼지 않게 한다.
+            lock(&self.inner).folders.clear();
+            return Err(self.failure(&e, message::reload_failed));
+        }
+        Ok(())
+    }
+
+    /// `pick`으로 고른 폴더에 지금 정리한 내용을 새 백업 파일로 저장한다.
+    pub fn save_backup_file(
+        &self,
+        pick: impl FnOnce() -> io::Result<Option<PathBuf>>,
+    ) -> Result<(), &'static str> {
+        self.work(Job::SaveFile, || {
+            let picked = pick().map_err(|e| Failure::Told(message::file_dialog_failed(&e)))?;
+            let Some(folder) = picked else {
+                return Ok(None);
+            };
+            let saved = self
+                .with_writer(|conn| backup::export(conn, &folder))
+                .map_err(|e| self.failure(&e, message::file_not_saved))?;
+            Ok(Some(message::file_saved(&saved)))
+        })
+    }
+
+    /// `pick`으로 고른 백업 파일을 확인하고, 불러오기 전에 보일 내용을 돌려준다. 아직 아무것도
+    /// 바꾸지 않는다. 고르지 않았거나 불러올 수 없는 파일이면 없다.
+    pub fn pick_backup_file(
+        &self,
+        pick: impl FnOnce() -> io::Result<Option<PathBuf>>,
+    ) -> Result<Option<FileChoice>, &'static str> {
+        let mut choice = None;
+        self.work(Job::PickFile, || {
+            lock(&self.inner).picked = None;
+            self.may_load()?;
+            let picked = pick().map_err(|e| Failure::Told(message::file_dialog_failed(&e)))?;
+            let Some(file) = picked else {
+                return Ok(None);
+            };
+            let found = self
+                .with_writer(|conn| backup::inspect(conn, &file))
+                .map_err(|e| self.failure(&e, message::file_not_loaded))?;
+            if found.saved == 0 {
+                return Err(Failure::Told(message::file_empty()));
+            }
+            choice = Some(message::file_choice(&file, &found));
+            lock(&self.inner).picked = Some(file);
+            Ok(None)
+        })?;
+        Ok(choice)
+    }
+
+    /// 확인한 백업 파일의 내용으로 지금 정리한 내용을 모두 바꾼다. `seen`은 화면이 보여 준
+    /// `FileChoice`의 지문이다.
+    pub fn load_backup_file(&self, seen: &str) -> Result<(), &'static str> {
+        self.work(Job::LoadFile, || {
+            self.may_load()?;
+            let (copy, file) = {
+                let mut inner = lock(&self.inner);
+                (inner.copy.clone(), inner.picked.take())
+            };
+            let file = file.ok_or_else(|| Failure::Told(message::file_changed()))?;
+            let result = self
+                .with_writer(|conn| {
+                    // 번호와 목록이 함께 바뀌도록 `settle`처럼 다른 연결을 기다리게 한다.
+                    let _editor = lock(&self.editor);
+                    let _reader = lock(&self.reader);
+                    let changes = conn.total_changes();
+                    let result = catch_unwind(AssertUnwindSafe(|| {
+                        let loaded = backup::import(conn, &file, seen, &copy);
+                        if matches!(loaded, Ok(true)) {
+                            // 하루 백업에는 바꾸기 전의 것이 있어 잃은 것으로 보인다. `import`가
+                            // 지금 것과 하루 백업에만 있던 것을 따로 남겼으므로 새 내용으로 바꾼다. 실패하면 아래에서 알린다.
+                            let _ = backup::replace(conn, &copy);
+                        }
+                        loaded
+                    }));
+                    // 바꾸기 전에 실패했으면 번호가 그대로라 쓰던 글을 저장할 수 있게 둔다.
+                    if conn.total_changes() != changes {
+                        self.numbers_changed(matches!(result, Ok(Ok(true))));
+                    }
+                    Ok(result)
+                })
+                .map_err(|e| self.failure(&e, message::file_not_loaded))?;
+            let result = match result {
+                Ok(Err(e)) => Ok(Err(self.failure(&e, message::file_not_loaded))),
+                Ok(Ok(loaded)) => Ok(Ok(loaded)),
+                Err(panic) => Err(panic),
+            };
+            if let Ok(Err(blocked @ Failure::Blocked(_))) = result {
+                return Err(blocked);
+            }
+            self.catch_up(&copy, message::file_not_loaded)?;
+            match result.unwrap_or_else(|panic| resume_unwind(panic))? {
+                true => Ok(Some(message::file_loaded())),
+                false => Err(Failure::Told(message::file_changed())),
+            }
+        })
+    }
+
+    /// 백업이 멈춰 있으면 불러오지 않는다. 사본에만 남은 것을 덮어쓰게 된다.
+    fn may_load(&self) -> Result<(), Failure> {
+        match lock(&self.inner).edit_blocked() {
+            Some(reason) => Err(Failure::Told(Told::failed(reason))),
+            None => Ok(()),
+        }
     }
 
     /// 하루에 한 번 백업하고 결과를 남긴다. DB를 계속 쓸 수 없으면 전체 화면 안내를 낸다.
@@ -3964,6 +4087,121 @@ mod tests {
         );
         assert_eq!(state.label_file(id, 0, " "), Ok(message::LABEL_REMOVED));
         assert_eq!(state.file_details(id, 0).unwrap().file.label, None);
+    }
+
+    /// 옛 PC에서 저장한 파일을 새 PC에서 불러오고, 다른 위치에 있는 원본과 다시 잇는다.
+    #[test]
+    fn backup_file_moves_everything_to_another_pc() {
+        let (old, usb) = (Data::new(), tempfile::tempdir().unwrap());
+        let state = old.start();
+        let folder = old.files("문서", &["a.txt"]);
+        add(&state, &folder).unwrap();
+        let id = state.search("a.txt", 9).unwrap().files[0].id;
+        state.add_tag(id, 0, "계약").unwrap();
+        state.save_backup_file(|| Ok(None)).unwrap();
+        assert_eq!(told(&state), None);
+        state
+            .save_backup_file(|| Ok(Some(usb.path().into())))
+            .unwrap();
+        assert!(!told(&state).unwrap().failed);
+        let file = fs::read_dir(usb.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+
+        let new = Data::new();
+        let state = new.start();
+        let here = new.files("새 문서", &["b.txt"]);
+        add(&state, &here).unwrap();
+        let other = state.search("b.txt", 9).unwrap().files[0].id;
+        state.save_memo(other, 0, "", "새 PC의 메모").unwrap();
+        // 고르기만 해서는 바뀌지 않고, 고르지 않으면 묻지 않는다.
+        assert_eq!(state.pick_backup_file(|| Ok(None)), Ok(None));
+        let pick = || {
+            state
+                .pick_backup_file(|| Ok(Some(file.clone())))
+                .unwrap()
+                .unwrap()
+        };
+        let choice = pick();
+        assert_eq!(state.search("새 PC", 9).unwrap().files.len(), 1);
+        state.load_backup_file("다른 지문").unwrap();
+        assert_eq!(told(&state), Some(message::file_changed()));
+        assert_eq!(state.status().epoch, 0);
+        // 고른 뒤에 없어진 파일이면 바뀐 것이 없으므로 쓰던 글을 저장할 수 있다.
+        let gone = usb.path().join("gone.db");
+        let stamp = pick().stamp;
+        move_file(&file, &gone);
+        state.load_backup_file(&stamp).unwrap();
+        assert!(told(&state).unwrap().failed);
+        assert_eq!(state.status().epoch, 0);
+        move_file(&gone, &file);
+        // 한 번 거절한 파일은 다시 골라야 한다.
+        state.load_backup_file(&choice.stamp).unwrap();
+        assert_eq!(told(&state), Some(message::file_changed()));
+
+        state.load_backup_file(&pick().stamp).unwrap();
+        assert_eq!(told(&state), Some(message::file_loaded()));
+        assert_eq!(state.status().epoch, 1);
+        assert_eq!(notice(&state), None);
+        assert_eq!(state.status().edit_blocked, None);
+        assert_eq!(folder_paths(&state), [folder.to_string_lossy()]);
+        assert!(state.search("새 PC", 9).unwrap().files.is_empty());
+        assert_eq!(
+            state.save_memo(other, 0, "", "x"),
+            Err(message::LIST_CHANGED.into())
+        );
+
+        // 다른 위치의 원본은 옛 폴더의 등록을 해제하고 새 폴더를 추가하면 이을 수 있다.
+        let moved = new.files("옮긴 문서", &["a.txt"]);
+        let root = state.status().folders[0].id;
+        state.remove_folder(root, 1).unwrap();
+        add(&state, &moved).unwrap();
+        assert_eq!(
+            state
+                .moved_files(1, |_| Err(io::ErrorKind::NotFound.into()))
+                .unwrap()
+                .files
+                .len(),
+            1
+        );
+        drop(state);
+        // 다시 켜도 잃은 것으로 보지 않는다.
+        let state = new.start();
+        assert_eq!(notice(&state), None);
+        // 바꾸기 전의 것으로도 되돌아갈 수 있다.
+        let before = new.db().with_file_name("meta-before-import.db");
+        let choice = state
+            .pick_backup_file(|| Ok(Some(before)))
+            .unwrap()
+            .unwrap();
+        state.load_backup_file(&choice.stamp).unwrap();
+        assert_eq!(state.search("새 PC", 9).unwrap().files.len(), 1);
+    }
+
+    /// 백업이 멈춰 있으면 사본에만 남은 것이 있으므로 불러오지 않는다.
+    #[test]
+    fn backup_file_is_not_loaded_while_the_backup_waits() {
+        let lost = Lost::new();
+        let state = lost.start();
+        let asked = std::cell::Cell::new(false);
+        let answer = state.pick_backup_file(|| {
+            asked.set(true);
+            Ok(None)
+        });
+        assert_eq!((answer, asked.get()), (Ok(None), false));
+        assert_eq!(told(&state).unwrap().text, message::EDIT_UNDECIDED);
+        state.load_backup_file("").unwrap();
+        assert_eq!(told(&state).unwrap().text, message::EDIT_UNDECIDED);
+        // 불러올 수 없는 파일은 이유를 알린다. 지금 DB의 문제로 보지 않는다.
+        restore(&state).unwrap();
+        for file in [lost.data.db(), lost.data.db().with_file_name("없음.db")] {
+            assert_eq!(state.pick_backup_file(|| Ok(Some(file))), Ok(None));
+            assert!(told(&state).unwrap().failed);
+            assert_eq!(state.status().phase, "ready");
+        }
     }
 
     /// 옮긴 파일을 알리기만 하고, 고른 것만 잇는다. 이은 뒤에는 화면이 다시 읽는다.

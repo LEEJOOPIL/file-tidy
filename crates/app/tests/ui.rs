@@ -62,7 +62,7 @@ fn no_remote_address() {
 
 /// 화면에서 값을 받는 명령과, 화면이 넘기는 모양, 명령이 받는 값. 경로는 어디에도 없다.
 /// 파일을 여는 명령은 확인 여부도 그대로 적어, 묻지 않고 확인했다고 하는 것이 드러나게 한다.
-const WITH_VALUES: [(&str, &[&str], &[&str]); 33] = [
+const WITH_VALUES: [(&str, &[&str], &[&str]); 34] = [
     // 채널로는 끌고 있는 자리와 한 번만 쓰는 번호만 받는다.
     (
         "watch_drops",
@@ -200,6 +200,7 @@ const WITH_VALUES: [(&str, &[&str], &[&str]); 33] = [
     ),
     ("restore_backup", &["{ seen }"], &["seen: String"]),
     ("replace_backup", &["{ seen }"], &["seen: String"]),
+    ("load_backup_file", &["{ seen }"], &["seen: String"]),
     (
         "search",
         &["{ query, tags, limit }"],
@@ -918,6 +919,15 @@ fn renaming_a_file_tells_the_original_stays() {
     );
     // 붙인 이름을 보이는 동안에도 원래 이름을 알 수 있다.
     assert!(body_of("function showFile(").contains("원래 이름: "));
+}
+
+/// 백업 파일은 확인 창에서 고른 뒤에만 불러온다.
+#[test]
+fn backup_file_is_loaded_only_after_confirming() {
+    assert_eq!(APP_JS.matches(r#"invoke("load_backup_file""#).count(), 1);
+    let (before, _) = APP_JS.split_once(r#"invoke("load_backup_file""#).unwrap();
+    let (_, handler) = before.rsplit_once("onPress(").unwrap();
+    assert!(handler.starts_with(r#"byId("load-confirm")"#), "{handler}");
 }
 
 /// 옮긴 파일은 단추를 눌렀을 때만 잇고, 합쳐지는 것은 그 단추에서만 합친다.

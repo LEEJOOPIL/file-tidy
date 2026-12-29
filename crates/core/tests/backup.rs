@@ -9,7 +9,7 @@ use std::{
 use file_tidy_core::{
     Error,
     annotate::{add_tag, remove_tag, set_label, set_memo},
-    backup::{Outcome, compare, daily, replace, restorable, restore},
+    backup::{Outcome, compare, daily, export, import, inspect, replace, restorable, restore},
     db::{self, SCHEMA_VERSION},
     organize::{Item, copy_items, move_items, remove_file},
     reconnect::{link, refuse},
@@ -45,6 +45,11 @@ struct Fixture {
 }
 
 impl Fixture {
+    fn import(&mut self, file: &Path, seen: &str) -> file_tidy_core::Result<bool> {
+        let copy = self.copy();
+        import(&mut self.conn, file, seen, &copy)
+    }
+
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let conn = db::open(&dir.path().join("meta.db")).unwrap();
@@ -1436,6 +1441,185 @@ fn many_labels_do_not_hide_lost_tags() {
     assert_eq!(f.daily(), Outcome::Made);
     f.conn.execute_batch("DELETE FROM file_tags").unwrap();
     assert_eq!(f.daily(), Outcome::Kept { lost: 1, total: 6 });
+}
+
+/// 폴더에 든 파일의 이름들.
+fn names(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// 저장한 파일은 이미 있는 파일을 덮지 않고, 내용이 같으면 하나 더 만들지 않는다.
+#[test]
+fn exported_file_never_replaces_another() {
+    let mut f = Fixture::new();
+    let a = f.file("a");
+    f.tag(a, "태그");
+    let usb = tempfile::tempdir().unwrap();
+    let today = file_tidy_core::backup::today(&f.conn).unwrap();
+    let name = |end: &str| format!("file-tidy-백업-{today}{end}.db");
+    put(&usb.path().join(name("")), b"other");
+    let saved = export(&f.conn, usb.path()).unwrap();
+    assert_eq!(saved, usb.path().join(name("-2")));
+    assert_eq!(export(&f.conn, usb.path()).unwrap(), saved);
+    assert_eq!(bytes(&usb.path().join(name(""))), b"other");
+    set_memo(&f.conn, a, "", "메모").unwrap();
+    let next = export(&f.conn, usb.path()).unwrap();
+    assert_eq!(names(usb.path()), [name("-2"), name("-3"), name("")]);
+    assert_eq!(inspect(&f.conn, &saved).unwrap().saved, 1);
+    let found = inspect(&f.conn, &next).unwrap();
+    assert_eq!((found.saved, found.now, found.day), (2, 2, Some(today)));
+    // 저장할 곳이 없으면 지금 DB의 손상으로 보지 않는다.
+    let failed = export(&f.conn, &usb.path().join("없는 폴더")).unwrap_err();
+    assert!(!failed.is_damaged_db(), "{failed:?}");
+}
+
+/// 불러오면 파일의 내용으로 모두 바뀌고, 바뀌기 전의 것은 따로 남아 다시 불러올 수 있다.
+#[test]
+fn imported_file_replaces_everything_and_keeps_what_was_there() {
+    let mut old = Fixture::new();
+    let a = old.file("a");
+    old.tag(a, "옛 PC");
+    set_label(&mut old.conn, a, "이름").unwrap();
+    let usb = tempfile::tempdir().unwrap();
+    let file = export(&old.conn, usb.path()).unwrap();
+    let (content, listed) = (bytes(&file), names(usb.path()));
+
+    let mut new = Fixture::new();
+    let stamp = inspect(&new.conn, &file).unwrap().stamp;
+    assert!(new.import(&file, &stamp).unwrap());
+    assert_eq!(dump(&new.conn), dump(&old.conn));
+    let before = new.dir.path().join("meta-before-import.db");
+    // 정리한 것이 없었으면 남길 것도 없다.
+    assert!(!before.exists());
+
+    let b = new.file("b");
+    set_memo(&new.conn, b, "", "새 메모").unwrap();
+    let changed = dump(&new.conn);
+    assert!(new.import(&file, &stamp).unwrap());
+    assert_eq!(dump(&new.conn), dump(&old.conn));
+    assert!(before.exists());
+    assert!(!new.dir.path().join("meta-import.tmp").exists());
+    // 고른 파일은 읽기만 한다.
+    assert_eq!((bytes(&file), names(usb.path())), (content, listed));
+
+    let stamp = inspect(&new.conn, &before).unwrap().stamp;
+    assert!(new.import(&before, &stamp).unwrap());
+    assert_eq!(dump(&new.conn), changed);
+    // 남겨 둔 것은 덮지 않고 하나 더 남긴다.
+    assert!(new.dir.path().join("meta-before-import-2.db").exists());
+}
+
+/// 확인한 뒤에 바뀐 파일, 손상된 파일, 다른 파일로는 아무것도 바꾸지 않는다.
+#[test]
+fn unusable_files_are_not_imported() {
+    let mut f = Fixture::new();
+    let a = f.file("a");
+    f.tag(a, "태그");
+    let usb = tempfile::tempdir().unwrap();
+    let file = export(&f.conn, usb.path()).unwrap();
+    let stamp = inspect(&f.conn, &file).unwrap().stamp;
+    set_memo(&f.conn, a, "", "메모").unwrap();
+    let before = dump(&f.conn);
+    assert!(!f.import(&file, "0").unwrap());
+
+    let broken = usb.path().join("broken.db");
+    let mut content = bytes(&file);
+    let half = content.len() / 2;
+    content[half..].fill(0xff);
+    put(&broken, &content);
+    let foreign = usb.path().join("foreign.db");
+    let conn = Connection::open(&foreign).unwrap();
+    conn.execute_batch("CREATE TABLE t (x); PRAGMA user_version = 1")
+        .unwrap();
+    conn.close().unwrap();
+    let newer = usb.path().join("newer.db");
+    put(&newer, &bytes(&file));
+    let conn = Connection::open(&newer).unwrap();
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+        .unwrap();
+    conn.close().unwrap();
+    let text = usb.path().join("text.db");
+    put(&text, &[b'x'; 4096]);
+    let gone = usb.path().join("gone.db");
+    let live = f.dir.path().join("meta.db");
+    for path in [&broken, &foreign, &newer, &text, &gone, &live] {
+        for e in [
+            inspect(&f.conn, path).unwrap_err(),
+            f.import(path, &stamp).unwrap_err(),
+        ] {
+            assert!(!e.is_damaged_db(), "{path:?} {e:?}");
+        }
+    }
+    assert!(matches!(
+        inspect(&f.conn, &newer),
+        Err(Error::NewerVersion { .. })
+    ));
+    assert_eq!(dump(&f.conn), before);
+    assert_eq!(
+        names(f.dir.path())
+            .iter()
+            .filter(|n| n.contains("import"))
+            .count(),
+        0
+    );
+    // 이전 버전이 만든 사본은 불러온다.
+    let old = usb.path().join("old.db");
+    let conn = Connection::open(&old).unwrap();
+    conn.execute_batch(include_str!("schema_v4.sql")).unwrap();
+    conn.close().unwrap();
+    let found = inspect(&f.conn, &old).unwrap();
+    assert!(f.import(&old, &found.stamp).unwrap());
+    assert_eq!(inspect(&f.conn, &old).unwrap().now, 8);
+}
+
+/// 하루 백업에만 남은 것도 불러오기 전에 따로 남긴다. 지금 것이 하나도 없어도 그렇다.
+#[test]
+fn import_keeps_what_only_the_daily_copy_has() {
+    for all in [true, false] {
+        let mut f = Fixture::new();
+        let (a, b) = (f.file("a"), f.file("b"));
+        let usb = tempfile::tempdir().unwrap();
+        set_memo(&f.conn, b, "", "옛 메모").unwrap();
+        let file = export(&f.conn, usb.path()).unwrap();
+        f.tag(a, "태그");
+        assert_eq!(f.daily(), Outcome::Made);
+        let kept = dump(&f.conn);
+        remove_tag(&mut f.conn, a, "태그").unwrap();
+        if all {
+            set_memo(&f.conn, b, "옛 메모", "").unwrap();
+        }
+        let stamp = inspect(&f.conn, &file).unwrap().stamp;
+        assert!(f.import(&file, &stamp).unwrap());
+        replace(&f.conn, &f.copy()).unwrap();
+        // 다시 불러오면 지우기 전의 것이 모두 돌아온다.
+        let backup = f.dir.path().join("meta-before-import-backup.db");
+        let stamp = inspect(&f.conn, &backup).unwrap().stamp;
+        assert!(f.import(&backup, &stamp).unwrap());
+        assert_eq!(dump(&f.conn), kept);
+    }
+}
+
+/// 지금 것을 남기지 못하면 바꾸지 않는다.
+#[test]
+fn nothing_is_replaced_when_the_current_content_cannot_be_kept() {
+    let mut f = Fixture::new();
+    let a = f.file("a");
+    f.tag(a, "태그");
+    let usb = tempfile::tempdir().unwrap();
+    let file = export(&f.conn, usb.path()).unwrap();
+    let stamp = inspect(&f.conn, &file).unwrap().stamp;
+    set_memo(&f.conn, a, "", "메모").unwrap();
+    let before = dump(&f.conn);
+    // 임시 파일의 자리에 폴더가 있으면 쓸 수 없다.
+    let blocked = f.dir.path().join("meta-before-import.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    f.import(&file, &stamp).unwrap_err();
+    assert_eq!(dump(&f.conn), before);
 }
 
 /// 버전 4의 사본에는 붙인 이름이 없고, 나머지는 모두 되살아난다.

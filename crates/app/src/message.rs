@@ -8,7 +8,7 @@ use std::{
 
 use file_tidy_core::{
     Error,
-    backup::{Comparison, Outcome},
+    backup::{Comparison, Contents, Outcome},
     organize::{Counts, FolderSize, Placed},
     reconnect::Match,
 };
@@ -30,6 +30,10 @@ pub const RESTORING: &str =
     "백업에서 되살리는 중입니다… 취소할 수 없습니다. 끝날 때까지 기다려 주세요.";
 pub const REPLACING: &str =
     "지금 상태를 백업으로 저장하는 중입니다… 취소할 수 없습니다. 끝날 때까지 기다려 주세요.";
+pub const SAVING_FILE: &str = "백업 파일을 저장하는 중입니다…";
+pub const CHECKING_FILE: &str = "백업 파일을 확인하는 중입니다…";
+pub const LOADING_FILE: &str =
+    "백업 파일을 불러오는 중입니다… 취소할 수 없습니다. 끝날 때까지 기다려 주세요.";
 /// 훑은 것을 목록에 반영하는 동안에는 취소되지 않는다. 그때인지 화면은 알 수 없다.
 pub const CANCELLING: &str = "취소하는 중입니다. 느린 드라이브에서는 시간이 걸릴 수 있습니다. 이미 목록에 반영하고 있으면 취소되지 않고 업데이트를 마칩니다.";
 pub const REMOVE_DETAIL: &str = "원본 파일은 지워지지 않고 태그와 메모도 남습니다. [내 정리]의 폴더에 넣은 파일은 거기에 그대로 있습니다. 같은 위치에서 다시 추가하면 이어서 쓸 수 있습니다.";
@@ -147,7 +151,7 @@ pub struct Told {
 }
 
 impl Told {
-    fn done(text: &str) -> Self {
+    fn done(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
             path: None,
@@ -155,7 +159,7 @@ impl Told {
         }
     }
 
-    fn failed(text: impl Into<String>) -> Self {
+    pub fn failed(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
             path: None,
@@ -512,6 +516,100 @@ pub fn replace_failed(error: &Error) -> Told {
     Told::failed(format!(
         "지금 상태를 백업으로 저장하는 작업을 끝까지 마치지 못했습니다. 지금 목록은 그대로입니다. ({})",
         reason(error)
+    ))
+}
+
+/// 불러오기 전에 확인할 내용.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct FileChoice {
+    lines: Vec<String>,
+    /// 불러올 때 그대로 돌려받는다.
+    pub stamp: String,
+}
+
+/// 백업 파일을 저장하거나 고르는 창을 열지 못했을 때.
+pub fn file_dialog_failed(error: &io::Error) -> Told {
+    Told::failed(match error.kind() {
+        ErrorKind::Unsupported => "백업 파일은 Windows에서만 저장하고 불러올 수 있습니다.".into(),
+        _ => format!("선택 창을 열지 못했습니다.{}", code_text(error)),
+    })
+}
+
+pub fn file_saved(file: &Path) -> Told {
+    Told::done(format!(
+        "백업 파일을 저장했습니다. 원본 파일은 들어 있지 않습니다. 저장한 곳: \u{2068}{}\u{2069}",
+        file.to_string_lossy()
+    ))
+}
+
+pub fn file_not_saved(error: &Error) -> Told {
+    Told::failed(format!(
+        "백업 파일을 저장하지 못했습니다. 다른 폴더를 골라 다시 해 주세요. 정리한 내용은 그대로입니다. ({})",
+        match error {
+            Error::DamagedBackup => "저장한 파일을 다시 읽어 확인하지 못했습니다.".into(),
+            _ if sqlite_code(error) == Some(READ_ONLY) => "고른 폴더에 쓸 수 없습니다.".into(),
+            _ => reason(error),
+        }
+    ))
+}
+
+pub fn file_choice(file: &Path, found: &Contents) -> FileChoice {
+    let name = format!(
+        "\u{2068}{}\u{2069}",
+        file.file_name().unwrap_or_default().to_string_lossy()
+    );
+    let (saved, now) = (number(found.saved as u64), number(found.now as u64));
+    let made = match &found.day {
+        Some(day) => format!("{day}에 만든 {name}"),
+        None => name,
+    };
+    let mut lines = vec![format!(
+        "{made} 파일입니다. 정리한 내용({TIDIED})이 {saved}개 들어 있습니다."
+    )];
+    lines.push(match found.now {
+        0 => "지금은 정리한 내용이 없으므로 사라지는 것은 없습니다.".into(),
+        _ => format!(
+            "불러오면 지금 정리한 내용 {now}개는 이 파일의 내용으로 바뀝니다. 합쳐지지 않습니다. 지금 내용은 데이터 폴더에 meta-before-import.db로 먼저 저장하므로(이미 있으면 이름 뒤에 번호가 붙습니다), 나중에 그 파일을 불러와 되돌릴 수 있습니다."
+        ),
+    });
+    lines.push(
+        "등록한 폴더와 파일 목록도 백업 파일의 것으로 바뀝니다. 원본 파일들은 그대로입니다.".into(),
+    );
+    lines.push(CANNOT_STOP.into());
+    FileChoice {
+        lines,
+        stamp: found.stamp.clone(),
+    }
+}
+
+pub fn file_empty() -> Told {
+    Told::failed("이 백업 파일에는 정리한 내용이 없어 불러오지 않았습니다.")
+}
+
+pub fn file_loaded() -> Told {
+    Told::done(
+        "백업 파일을 불러왔습니다. [파일 목록 업데이트]를 눌러 목록을 새로 맞추세요. 원본 파일의 위치가 바뀌었으면 [내 컴퓨터 폴더]에서 옛 폴더의 등록을 해제하고 지금 폴더를 추가하세요. 그러면 같은 파일인지 확인해 이을 수 있습니다.",
+    )
+}
+
+pub fn file_changed() -> Told {
+    Told::failed("그사이 백업 파일이 바뀌어 아무것도 하지 않았습니다. 다시 골라 주세요.")
+}
+
+/// 백업 파일을 확인하거나 불러오지 못했을 때.
+pub fn file_not_loaded(error: &Error) -> Told {
+    let why = match error {
+        Error::NewerVersion { .. } => {
+            "더 새로운 버전의 앱에서 만든 백업 파일입니다. 이 PC에도 새 버전을 설치한 뒤 다시 해 주세요.".into()
+        }
+        Error::BackupIsDatabase => "앱이 지금 쓰고 있는 파일입니다. 다른 파일을 골라 주세요.".into(),
+        Error::DamagedBackup | Error::ForeignDatabase | Error::NotADatabase | Error::NoBackup => {
+            "이 앱의 백업 파일이 아니거나, 손상되었거나, 다른 프로그램이 잠근 파일입니다. 다른 백업 파일을 골라 주세요.".into()
+        }
+        _ => format!("잠시 뒤에 다시 해 주세요. ({})", reason(error)),
+    };
+    Told::failed(format!(
+        "백업 파일을 불러오지 못했습니다. 지금 정리한 내용은 그대로입니다. {why}"
     ))
 }
 

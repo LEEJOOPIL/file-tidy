@@ -8,8 +8,8 @@ use std::{
     collections::HashSet,
     fs,
     hash::{DefaultHasher, Hash, Hasher},
-    io::ErrorKind,
-    path::Path,
+    io::{self, ErrorKind},
+    path::{Path, PathBuf},
     thread,
     time::Duration,
 };
@@ -113,47 +113,48 @@ pub(crate) fn before_upgrade(db: &Path, version: i64) -> Result<()> {
     // 쓰기 잠금을 잡은 연결은 백업의 원본이 될 수 없어 읽는 연결을 따로 연다. -wal까지 읽는다.
     let (from, _) = db::connect(db, OpenFlags::empty()).map_err(failed)?;
     let stamp = check_usable(&from)?;
-    keep_old(&from, db, version, stamp).map_err(failed)
+    keep(&from, &beside(db, &format!("-v{version}")), stamp).map_err(failed)?;
+    Ok(())
 }
 
-// 앱의 데이터 폴더에 이 함수가 만드는 임시 파일만 옮기고 지운다. 사용자 파일이 아니므로 허용한다.
-#[allow(clippy::disallowed_methods)]
-fn keep_old(from: &Connection, db: &Path, version: i64, stamp: u64) -> Result<()> {
-    let beside = |suffix: &str| {
-        let mut name = db.file_stem().unwrap_or_default().to_owned();
-        name.push(format!("-v{version}{suffix}"));
+/// `meta.db` 옆에 두는 파일의 이름을 끝에 붙을 것을 받아 짓는다. `kind`가 `-v1`이고 끝이 `.db`면
+/// `meta-v1.db`다.
+fn beside(db: &Path, kind: &str) -> impl Fn(&str) -> PathBuf {
+    let mut stem = db.file_stem().unwrap_or_default().to_owned();
+    stem.push(kind);
+    move |suffix| {
+        let mut name = stem.clone();
+        name.push(suffix);
         db.with_file_name(name)
-    };
-    let mut copy = beside(".db");
+    }
+}
+
+/// `check_usable`로 검사한 `from`의 사본을 새 파일로 남기고 그 경로를 돌려준다. `name`은 끝에 붙을
+/// 것을 받아 경로를 짓는다. 이미 있는 파일은 덮거나 지우지 않고, 내용이 같으면 그것으로 충분하다.
+// 이 함수가 만드는 임시 파일의 이름만 바꾼다. 사용자 파일이 아니므로 허용한다.
+#[allow(clippy::disallowed_methods)]
+fn keep(from: &Connection, name: &dyn Fn(&str) -> PathBuf, stamp: u64) -> Result<PathBuf> {
+    let mut copy = name(".db");
     let mut number = 1;
     loop {
         match fs::symlink_metadata(&copy) {
             Err(e) if e.kind() == ErrorKind::NotFound => break,
             Err(e) => return Err(e.into()),
-            Ok(_) if peek(&copy).is_ok_and(|(_, _, saved)| saved == stamp) => return Ok(()),
+            Ok(_) if peek(&copy).is_ok_and(|(_, _, saved)| saved == stamp) => return Ok(copy),
             Ok(_) => number += 1,
         }
-        copy = beside(&format!("-{number}.db"));
+        copy = name(&format!("-{number}.db"));
     }
 
     // 쓰다 만 파일이 사본으로 보이지 않게, 다 쓰고 검사한 다음에 이름을 바꾼다.
-    let temporary = beside(".tmp");
-    let clear = |retry: &mut Retry<'_>| {
-        for suffix in [".tmp", ".tmp-journal", ".tmp-wal", ".tmp-shm"] {
-            retry.run(|| match fs::remove_file(beside(suffix)) {
-                Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
-                _ => Ok(()),
-            })?;
-        }
-        Ok(())
-    };
+    let temporary = name(".tmp");
     // 백신이나 암호화 프로그램은 방금 만든 파일을 잠깐 잡고 있곤 한다.
     let mut pause = || thread::sleep(PAUSE);
     let mut retry = Retry {
         pauses_left: MAX_PAUSES,
         pause: &mut pause,
     };
-    clear(&mut retry)?;
+    clear(name, &mut retry)?;
     let save = |retry: &mut Retry<'_>| {
         let mut to = Connection::open(&temporary)?;
         write(from, &mut to, &today(from)?)?;
@@ -162,14 +163,150 @@ fn keep_old(from: &Connection, db: &Path, version: i64, stamp: u64) -> Result<()
         if peek(&temporary)?.2 != stamp {
             return Err(Error::DamagedBackup);
         }
-        retry.run(|| Ok(fs::rename(&temporary, &copy)?))
+        retry.run(|| {
+            // 쓰는 사이에 다른 프로그램이 같은 이름의 파일을 만들었으면 덮지 않는다.
+            match fs::symlink_metadata(&copy) {
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(fs::rename(&temporary, &copy)?),
+                Err(e) => Err(e.into()),
+                Ok(_) => Err(io::Error::from(ErrorKind::AlreadyExists).into()),
+            }
+        })
     };
     let saved = save(&mut retry);
     if saved.is_err() {
         // 디스크가 가득 찼을 수 있어 자리를 비운다. 지우지 못해도 다음에 다시 지운다.
-        let _: Result<()> = clear(&mut retry);
+        let _ = clear(name, &mut retry);
     }
-    saved
+    saved?;
+    Ok(copy)
+}
+
+/// 쓰다 만 임시 파일을 지운다.
+// `name`은 이 모듈이 만드는 임시 파일의 이름만 짓는다. 사용자 파일이 아니므로 허용한다.
+#[allow(clippy::disallowed_methods)]
+fn clear(name: &dyn Fn(&str) -> PathBuf, retry: &mut Retry<'_>) -> Result<()> {
+    for suffix in [".tmp", ".tmp-journal", ".tmp-wal", ".tmp-shm"] {
+        retry.run(|| match fs::remove_file(name(suffix)) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        })?;
+    }
+    Ok(())
+}
+
+/// 사용자가 고른 `folder`에 지금 내용을 `file-tidy-백업-2026-01-31.db`처럼 날짜를 적은 새 파일로
+/// 저장하고 그 경로를 돌려준다. 이미 있는 파일은 덮지 않고 다음 이름을 쓴다. 지금 DB의 오류와 저장할
+/// 곳의 오류는 `daily`와 똑같이 구별한다.
+pub fn export(conn: &Connection, folder: &Path) -> Result<PathBuf> {
+    let today = today(conn)?;
+    let name = |suffix: &str| folder.join(format!("file-tidy-백업-{today}{suffix}"));
+    keep_now(conn, &name)
+}
+
+/// 지금 DB의 한 시점을 새 파일로 남긴다.
+fn keep_now(conn: &Connection, name: &dyn Fn(&str) -> PathBuf) -> Result<PathBuf> {
+    let from = conn.unchecked_transaction()?;
+    let stamp = check_usable(&from)?;
+    keep(&from, name, stamp).map_err(|e| blame(&from, e))
+}
+
+/// 두 파일을 함께 다루다 난 오류. 지금 DB를 읽지 못하면 그 오류를, 아니면 사본의 오류를 낸다.
+fn blame(conn: &Connection, e: Error) -> Error {
+    match conn
+        .execute_batch("PRAGMA shrink_memory")
+        .map_err(Error::from)
+        .and_then(|()| check_usable(conn))
+    {
+        Ok(_) => blame_copy(e),
+        Err(mine) => mine,
+    }
+}
+
+/// 사용자가 고른 백업 파일에 든 것.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Contents {
+    /// 파일을 만든 날.
+    pub day: Option<String>,
+    pub saved: usize,
+    /// 지금 DB에 있는 항목의 수.
+    pub now: usize,
+    /// 파일의 내용이 그대로인지 `import`가 다시 볼 지문.
+    pub stamp: String,
+}
+
+/// 불러오기 전에 백업 파일을 확인한다. 두 파일을 바꾸지 않고, 파일 옆에 다른 파일도 만들지 않는다.
+pub fn inspect(conn: &Connection, file: &Path) -> Result<Contents> {
+    refuse_same_file(conn, file)?;
+    let (day, saved, stamp) = peek(file).map_err(blame_copy)?;
+    Ok(Contents {
+        day,
+        saved: saved.len(),
+        now: annotations(conn)?.len(),
+        stamp: format!("{stamp:016x}"),
+    })
+}
+
+/// 지금 DB의 내용을 모두 `file`의 것으로 바꾼다. 합치지 않는다. 지금 항목이 하나라도 있으면 먼저 DB
+/// 옆에 `meta-before-import.db`처럼 새 파일로 남긴다. `daily`가 만든 사본 `copy`에 지금은 없는 항목이
+/// 있으면 그것도 `meta-before-import-backup.db`로 남긴다. 불러온 뒤에는 사본을 새 내용으로 바꾸기
+/// 때문이다. 하나라도 남기지 못하면 바꾸지 않는다. `seen`은
+/// `inspect`가 준 지문으로, 그 뒤에 파일이 바뀌었으면 아무것도 하지 않고 `false`를 돌려준다.
+/// `file`은 읽기만 한다. 번호가 모두 바뀌는 것은 `restore`와 같다. 실패하면 지금 DB는 그대로다.
+pub fn import(conn: &mut Connection, file: &Path, seen: &str, copy: &Path) -> Result<bool> {
+    refuse_same_file(conn, file)?;
+    let db = PathBuf::from(conn.path().ok_or(Error::NonUnicodePath)?);
+    let name = beside(&db, "-import");
+    let mut pause = || thread::sleep(PAUSE);
+    let mut retry = Retry {
+        pauses_left: MAX_PAUSES,
+        pause: &mut pause,
+    };
+    clear(&name, &mut retry)?;
+    // 고른 파일은 USB에 있을 수 있다. 도중에 빠지거나 바뀌지 않게 데이터 폴더로 먼저 옮겨 적는다.
+    let temporary = name(".tmp");
+    let done = take_file(conn, file, seen, &temporary).and_then(|same| {
+        if !same {
+            return Ok(false);
+        }
+        if !annotations(conn)?.is_empty() {
+            keep_now(conn, &beside(&db, "-before-import"))?;
+        }
+        match compare(conn, copy) {
+            // 사본이 아직 없다.
+            Err(Error::NoBackup) => {}
+            Ok(found) if found.lost == 0 => {}
+            Ok(_) => keep_copy(copy, &beside(&db, "-before-import-backup")).map_err(blame_copy)?,
+            Err(e) => return Err(e),
+        }
+        take(conn, &temporary, true).map_err(|e| blame(conn, e))?;
+        Ok(true)
+    });
+    // 지우지 못해도 다음에 불러올 때 다시 지운다.
+    let _ = clear(&name, &mut retry);
+    done
+}
+
+fn keep_copy(copy: &Path, name: &dyn Fn(&str) -> PathBuf) -> Result<()> {
+    let from = open_alone(copy)?;
+    let stamp = check_usable(&from)?;
+    keep(&from, name, stamp)?;
+    Ok(())
+}
+
+/// `file`의 내용이 `seen`과 같으면 `temporary`에 옮겨 적는다.
+fn take_file(conn: &Connection, file: &Path, seen: &str, temporary: &Path) -> Result<bool> {
+    let today = today(conn)?;
+    let copied = || {
+        let from = open_alone(file)?;
+        if format!("{:016x}", check_usable(&from)?) != seen {
+            return Ok(false);
+        }
+        let mut to = Connection::open(temporary)?;
+        write(&from, &mut to, &today)?;
+        to.close().map_err(|(_, e)| e)?;
+        Ok(format!("{:016x}", peek(temporary)?.2) == seen)
+    };
+    copied().map_err(blame_copy)
 }
 
 /// 다른 프로그램이 잡고 있는 파일에 잠깐씩 쉬며 다시 해 본다. 쉬는 횟수는 모든 일이 나누어 쓴다.
@@ -237,6 +374,15 @@ pub fn restorable(copy: &Path) -> Result<usize> {
 /// 사본을 만든 날과 사본의 항목, `check_usable`의 지문. 사본 파일만 읽고, 옆에 다른
 /// 파일도 만들지 않는다.
 fn peek(copy: &Path) -> Result<(Option<String>, Vec<Annotation>, u64)> {
+    let from = open_alone(copy)?;
+    let stamp = check_usable(&from)?;
+    // 손상된 표시는 `daily`가 읽지 못해 사용자에게 묻지 못한다.
+    kept(&from)?;
+    Ok((day(&from)?, annotations(&from)?, stamp))
+}
+
+/// 사본 파일만 읽는 연결. 옆에 다른 파일을 만들지 않는다.
+fn open_alone(copy: &Path) -> Result<Connection> {
     if !db::has_content(copy)? {
         return Err(Error::NoBackup);
     }
@@ -255,10 +401,7 @@ fn peek(copy: &Path) -> Result<(Option<String>, Vec<Annotation>, u64)> {
     if version == 0 {
         return Err(Error::NoBackup);
     }
-    let stamp = check_usable(&from)?;
-    // 손상된 표시는 `daily`가 읽지 못해 사용자에게 묻지 못한다.
-    kept(&from)?;
-    Ok((day(&from)?, annotations(&from)?, stamp))
+    Ok(from)
 }
 
 fn has_content_beside(copy: &Path, suffix: &str) -> Result<bool> {
@@ -331,6 +474,11 @@ pub fn replace(conn: &Connection, copy: &Path) -> Result<()> {
 /// 등록해야 한다. 파일 번호도 바뀌므로 화면은 목록을 다시 읽어야 한다. 이전 번호로 태그나
 /// 메모를 저장하면 다른 파일에 붙을 수 있다. 실패하면 지금 DB는 그대로다.
 pub fn restore(conn: &mut Connection, copy: &Path) -> Result<()> {
+    take(conn, copy, false)
+}
+
+/// 지금 DB를 사본의 내용으로 바꾼다. `over`가 아니면 항목이 하나라도 있을 때 거부한다.
+fn take(conn: &mut Connection, copy: &Path, over: bool) -> Result<()> {
     refuse_same_file(conn, copy)?;
     let path = copy.to_str().ok_or(Error::NonUnicodePath)?;
     if !db::has_content(copy)? {
@@ -346,7 +494,7 @@ pub fn restore(conn: &mut Connection, copy: &Path) -> Result<()> {
     drop(from);
 
     conn.execute("ATTACH ?1 AS copy", [path])?;
-    let moved = move_rows(conn, copy_layout);
+    let moved = move_rows(conn, copy_layout, over);
     if moved.is_ok() {
         // 표시를 지우지 못해도 복구는 끝났다. 다음 `daily`가 한 번 더 물을 뿐이다.
         let _ = conn.execute_batch("DROP TABLE IF EXISTS copy.kept");
@@ -357,10 +505,10 @@ pub fn restore(conn: &mut Connection, copy: &Path) -> Result<()> {
     Ok(detached?)
 }
 
-fn move_rows(conn: &mut Connection, copy_layout: Layout) -> Result<()> {
+fn move_rows(conn: &mut Connection, copy_layout: Layout, over: bool) -> Result<()> {
     // 확인한 뒤에 다른 연결이 태그를 달지 못하게 쓰기 잠금부터 잡는다.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if !annotations(&tx)?.is_empty() {
+    if !over && !annotations(&tx)?.is_empty() {
         return Err(Error::HasAnnotations);
     }
     // 참조하는 표를 먼저 비우고 나중에 채운다.
@@ -776,7 +924,7 @@ fn check_content(conn: &Connection) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, io};
+    use std::cell::Cell;
 
     use super::*;
 
