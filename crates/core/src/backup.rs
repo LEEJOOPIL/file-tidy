@@ -69,7 +69,7 @@ pub fn daily(conn: &Connection, copy: &Path) -> Result<Outcome> {
             return Ok(kept);
         }
         let saved = annotations(&to).map_err(blame_copy)?;
-        let losses = losses(&saved, &annotations(&from)?);
+        let losses = losses(&saved, &annotations(&from)?, &left_places(&from)?);
         // 잃은 것은 되도록 빨리 알려야 하므로 오늘 만든 사본이어도 먼저 비교한다.
         if losses.iter().any(|&(lost, total)| lost * 2 > total) {
             let (lost, total) = (losses.iter().map(|l| l.0).sum(), saved.len());
@@ -215,7 +215,10 @@ pub fn compare(conn: &Connection, copy: &Path) -> Result<Comparison> {
     let now = annotations(conn)?;
     Ok(Comparison {
         saved: saved.len(),
-        lost: losses(&saved, &now).iter().map(|l| l.0).sum(),
+        lost: losses(&saved, &now, &left_places(conn)?)
+            .iter()
+            .map(|l| l.0)
+            .sum(),
         now: now.len(),
         stamp: format!(
             "{} {before:016x} {after:016x}",
@@ -362,7 +365,8 @@ fn move_rows(conn: &mut Connection, copy_layout: Layout) -> Result<()> {
     }
     // 참조하는 표를 먼저 비우고 나중에 채운다.
     tx.execute_batch(
-        "DELETE FROM main.folder_notes;
+        "DELETE FROM main.not_same;
+         DELETE FROM main.folder_notes;
          DELETE FROM main.notes;
          DELETE FROM main.folder_files;
          DELETE FROM main.folders;
@@ -378,7 +382,9 @@ fn move_rows(conn: &mut Connection, copy_layout: Layout) -> Result<()> {
     let places = match copy_layout {
         Layout::NoFolders => None,
         Layout::OneFolderPerNote => Some("SELECT folder_id, id FROM copy.notes"),
-        Layout::NotePlaces => Some("SELECT folder_id, note_id FROM copy.folder_notes"),
+        Layout::NotePlaces | Layout::Refusals => {
+            Some("SELECT folder_id, note_id FROM copy.folder_notes")
+        }
     };
     if let Some(places) = places {
         tx.execute_batch(&format!(
@@ -388,6 +394,9 @@ fn move_rows(conn: &mut Connection, copy_layout: Layout) -> Result<()> {
              SELECT id, uid, title, body FROM copy.notes;
              INSERT INTO main.folder_notes (folder_id, note_id) {places};"
         ))?;
+    }
+    if copy_layout == Layout::Refusals {
+        tx.execute_batch("INSERT INTO main.not_same SELECT * FROM copy.not_same")?;
     }
     tx.commit()?;
     Ok(())
@@ -427,8 +436,10 @@ pub fn today(conn: &Connection) -> Result<String> {
     Ok(conn.query_row("SELECT date('now', 'localtime')", [], |r| r.get(0))?)
 }
 
-/// 항목 하나. 폴더와 노트는 파일과 상관없으므로 `path_key`가 비고 `file`이 없다.
+/// 항목 하나. 폴더와 노트는 파일과 상관없으므로 `path_key`가 비고 `row`와 `file`이 없다.
 struct Annotation {
+    /// 파일 행의 번호.
+    row: Option<i64>,
     path_key: String,
     /// 드라이브 번호와 파일 ID.
     file: Option<(i64, Vec<u8>)>,
@@ -467,8 +478,10 @@ enum Layout {
     NoFolders,
     /// 버전 2. 노트마다 폴더가 하나다.
     OneFolderPerNote,
-    /// 버전 3부터. 노트가 있는 자리를 `folder_notes`에 적는다.
+    /// 버전 3. 노트가 있는 자리를 `folder_notes`에 적는다.
     NotePlaces,
+    /// 버전 4부터. 다른 파일이라고 답한 짝을 `not_same`에 적는다.
+    Refusals,
 }
 
 /// 버전에 맞는 표가 없으면 폴더가 없다고 보지 않고 손상으로 다룬다. 손상되어 음수가 된 버전은
@@ -477,11 +490,15 @@ fn layout(conn: &Connection) -> Result<Layout> {
     let layout = match conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
         1 => return Ok(Layout::NoFolders),
         2 => Layout::OneFolderPerNote,
-        _ => Layout::NotePlaces,
+        3 => Layout::NotePlaces,
+        _ => Layout::Refusals,
     };
     let mut tables = vec!["folders", "folder_files", "notes"];
-    if layout == Layout::NotePlaces {
+    if layout != Layout::OneFolderPerNote {
         tables.push("folder_notes");
+    }
+    if layout == Layout::Refusals {
+        tables.push("not_same");
     }
     for table in tables {
         if !has_table(conn, table)? {
@@ -493,13 +510,14 @@ fn layout(conn: &Connection) -> Result<Layout> {
 
 fn annotations(conn: &Connection) -> Result<Vec<Annotation>> {
     let mut stmt = conn.prepare(
-        "SELECT f.path_key, f.volume_serial, f.file_id, t.name_key
+        "SELECT f.path_key, f.volume_serial, f.file_id, t.name_key, f.id
          FROM file_tags ft JOIN files f ON f.id = ft.file_id JOIN tags t ON t.id = ft.tag_id
-         UNION ALL SELECT path_key, volume_serial, file_id, NULL FROM files WHERE memo <> ''",
+         UNION ALL SELECT path_key, volume_serial, file_id, NULL, id FROM files WHERE memo <> ''",
     )?;
     let on_file = |r: &Row<'_>, item| {
         let (volume, id): (Option<_>, Option<_>) = (r.get(1)?, r.get(2)?);
         Ok(Annotation {
+            row: Some(r.get(4)?),
             path_key: r.get(0)?,
             file: volume.zip(id),
             item,
@@ -515,7 +533,7 @@ fn annotations(conn: &Connection) -> Result<Vec<Annotation>> {
     }
 
     let mut stmt = conn.prepare(
-        "SELECT path_key, volume_serial, file_id FROM files
+        "SELECT path_key, volume_serial, file_id, NULL, id FROM files
          WHERE id IN (SELECT file_id FROM folder_files)",
     )?;
     for row in stmt.query_map([], |r| on_file(r, Item::InFolder))? {
@@ -526,6 +544,7 @@ fn annotations(conn: &Connection) -> Result<Vec<Annotation>> {
     let rows = stmt.query_map([], |r| {
         let (kind, uid): (String, _) = (r.get(0)?, r.get(1)?);
         Ok(Annotation {
+            row: None,
             path_key: String::new(),
             file: None,
             item: if kind == "folder" {
@@ -541,19 +560,35 @@ fn annotations(conn: &Connection) -> Result<Vec<Annotation>> {
     Ok(found)
 }
 
+/// 사라졌고 항목도 하나 없는 파일의 경로. 파일을 새 위치로 이으면 옛 위치가 이렇게 남는다.
+fn left_places(conn: &Connection) -> Result<HashSet<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT path_key FROM files WHERE missing = 1 AND memo = ''
+         AND id NOT IN (SELECT file_id FROM file_tags)
+         AND id NOT IN (SELECT file_id FROM folder_files)",
+    )?;
+    let paths = stmt.query_map([], |r| r.get(0))?;
+    Ok(paths.collect::<rusqlite::Result<_>>()?)
+}
+
 /// `Item::group`마다, `saved` 중에서 같은 파일의 같은 항목이 `now`에 없는 것의 수와 전체 수.
-/// DB를 새로 만들면 같은 번호가 다른 파일에 붙으므로 행 번호로 비교하지 않는다.
-fn losses(saved: &[Annotation], now: &[Annotation]) -> [(usize, usize); 3] {
+/// DB를 새로 만들면 같은 번호가 다른 파일에 붙으므로 행 번호만으로는 비교하지 않는다.
+/// `reconnect::link`로 이은 파일은 번호가 그대로이고 떠난 자리가 `left`에 남아 있어, 둘이 모두
+/// 맞으면 잃은 것이 아니다.
+fn losses(saved: &[Annotation], now: &[Annotation], left: &HashSet<String>) -> [(usize, usize); 3] {
     let paths: HashSet<_> = now.iter().map(|a| (&a.path_key, &a.item)).collect();
     let files: HashSet<_> = now
         .iter()
         .filter_map(|a| Some((a.file.as_ref()?, &a.item)))
         .collect();
+    let rows: HashSet<_> = now.iter().filter_map(|a| Some((a.row?, &a.item))).collect();
     let mut losses = [(0, 0); 3];
     for a in saved {
+        let relinked = |row| left.contains(&a.path_key) && rows.contains(&(row, &a.item));
         let same_file = |file| files.contains(&(file, &a.item));
-        let remains =
-            paths.contains(&(&a.path_key, &a.item)) || a.file.as_ref().is_some_and(same_file);
+        let remains = paths.contains(&(&a.path_key, &a.item))
+            || a.file.as_ref().is_some_and(same_file)
+            || a.row.is_some_and(relinked);
         let (lost, total) = &mut losses[a.item.group()];
         *lost += usize::from(!remains);
         *total += 1;
@@ -654,7 +689,7 @@ fn check_usable(conn: &Connection) -> Result<u64> {
         Layout::OneFolderPerNote => {
             queries.push("SELECT id, uid, folder_id, title, body FROM notes");
         }
-        Layout::NotePlaces => {
+        Layout::NotePlaces | Layout::Refusals => {
             // 자리가 없는 노트는 어느 폴더에서도 보이지 않으므로, 없는 폴더를 가리키는 노트처럼
             // 다룬다.
             let homeless = "SELECT EXISTS (SELECT 1 FROM notes
@@ -667,6 +702,9 @@ fn check_usable(conn: &Connection) -> Result<u64> {
                 "SELECT folder_id, note_id FROM folder_notes",
             ]);
         }
+    }
+    if layout == Layout::Refusals {
+        queries.push("SELECT old_id, new_id FROM not_same");
     }
     for sql in queries {
         sql.hash(&mut stamp);

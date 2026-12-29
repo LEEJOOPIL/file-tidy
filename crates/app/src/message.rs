@@ -10,6 +10,7 @@ use file_tidy_core::{
     Error,
     backup::{Comparison, Outcome},
     organize::{Counts, FolderSize, Placed},
+    reconnect::Match,
 };
 use serde::Serialize;
 
@@ -851,6 +852,36 @@ pub fn nothing_done(moving: bool, items: usize, reason: String) -> String {
         (_, false) => format!("아무것도 복사하지 않았습니다. {reason}"),
     }
 }
+
+/// 옮겼거나 이름을 바꾼 것 같은 파일의 수. `shown`개만 목록에 있다. 없으면 알리지 않는다.
+pub fn moved_files(total: usize, shown: usize) -> Option<String> {
+    let first = match total > shown {
+        true => format!(" 먼저 {}개를 보여 줍니다.", number(shown as u64)),
+        false => String::new(),
+    };
+    let total = (total > 0).then(|| number(total as u64))?;
+    Some(format!(
+        "옮겼거나 이름을 바꾼 것 같은 파일이 {total}개 있습니다.{first}"
+    ))
+}
+
+/// 사라진 파일의 후보가 무엇이 같은지.
+pub fn matched(kind: Match) -> &'static str {
+    match kind {
+        Match::Same => "이름, 크기, 수정한 날짜가 같습니다.",
+        Match::Renamed => "이름은 다르지만 크기와 수정한 날짜가 같습니다.",
+        Match::NameOnly => "확실하지 않습니다. 이름만 같습니다.",
+    }
+}
+
+pub fn relinked(files: usize) -> String {
+    format!(
+        "파일 {}개를 새 위치와 이었습니다. 태그와 메모, 폴더 자리는 그대로입니다.",
+        number(files as u64)
+    )
+}
+
+pub const NOT_SAME: &str = "다른 파일로 기억했습니다. 이 짝은 다시 묻지 않습니다.";
 
 /// 정리용 폴더나 노트를 읽지 못했을 때.
 pub fn tidy_failed(error: &Error) -> Told {

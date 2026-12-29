@@ -12,6 +12,7 @@ use file_tidy_core::{
     backup::{Outcome, compare, daily, replace, restorable, restore},
     db::{self, SCHEMA_VERSION},
     organize::{Item, copy_items, move_items, remove_file},
+    reconnect::{link, refuse},
     text::search_key,
 };
 use rusqlite::{
@@ -897,6 +898,7 @@ fn dump(conn: &Connection) -> Vec<String> {
         "folder_files",
         "notes",
         "folder_notes",
+        "not_same",
     ];
     for table in tables {
         let mut stmt = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
@@ -925,6 +927,8 @@ fn lost_db_is_restored_from_the_copy() {
         .unwrap();
     old.tag(id, "계약");
     old.tag(id, "세금");
+    let other = old.file("다른 파일");
+    refuse(&mut old.conn, id, &[other]).unwrap();
     assert_eq!(old.daily(), Outcome::Made);
     let before = bytes(&old.copy());
 
@@ -938,7 +942,7 @@ fn lost_db_is_restored_from_the_copy() {
                   (SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name)";
     assert_eq!(
         text(&new.conn, tables),
-        "file_tags,files,folder_files,folder_notes,folders,notes,roots,tags"
+        "file_tags,files,folder_files,folder_notes,folders,not_same,notes,roots,tags"
     );
 
     new.tag(id, "복구 뒤");
@@ -1309,6 +1313,81 @@ fn version_2_copy_is_restored() {
     assert_eq!(f.daily(), Outcome::Made);
 }
 
+/// 버전 3의 사본에는 다른 파일이라고 답한 짝이 없고, 나머지는 모두 되살아난다.
+#[test]
+fn version_3_copy_is_compared_and_restored() {
+    let mut f = Fixture::new();
+    f.file("b");
+    let conn = Connection::open(f.copy()).unwrap();
+    conn.execute_batch(include_str!("schema_v3.sql")).unwrap();
+    conn.close().unwrap();
+    assert_eq!(restorable(&f.copy()).unwrap(), 8);
+    let copy = f.copy();
+    restore(&mut f.conn, &copy).unwrap();
+    assert_eq!(f.content(), ["a#계약", "a=메모"]);
+    let places = "SELECT group_concat(folder_id || note_id) FROM
+                  (SELECT * FROM folder_notes ORDER BY folder_id, note_id)";
+    assert_eq!(text(&f.conn, places), "23,27,54,57");
+    assert_eq!(f.compared(), (8, 0, 8));
+    assert_eq!(f.daily(), Outcome::Made);
+    assert_eq!(f.copy_state().0, dump(&f.conn));
+}
+
+/// 사라진 파일을 `to`로 옮겨 이은 상태로 만든다.
+fn relink(f: &mut Fixture, id: i64, to: &str) -> i64 {
+    f.conn
+        .execute("UPDATE files SET missing = 1 WHERE id = ?1", [id])
+        .unwrap();
+    let new = f.file(to);
+    link(&mut f.conn, &[(id, new)], false).unwrap();
+    new
+}
+
+/// 모두 새 위치로 이어도 잃은 것으로 보지 않는다. 두 번 이어도 같다.
+#[test]
+fn linking_everything_is_not_a_loss() {
+    let mut f = Fixture::with_folders();
+    let b: i64 = f
+        .conn
+        .query_row("SELECT max(id) FROM files", [], |r| r.get(0))
+        .unwrap();
+    f.tag(b, "계약");
+    set_memo(&f.conn, b, "", "메모").unwrap();
+    assert_eq!(f.daily(), Outcome::Made);
+    let all = f.compared().0;
+    relink(&mut f, b, "새 폴더");
+    assert_eq!(f.compared(), (all, 0, all));
+    relink(&mut f, b, "또 다른");
+    assert_eq!(f.compared(), (all, 0, all));
+    f.set_day("2000-01-01");
+    assert_eq!(f.daily(), Outcome::Made);
+    assert_eq!(f.compared(), (all, 0, all));
+
+    // 이은 뒤에 정말 잃은 것은 그대로 알아본다.
+    f.conn
+        .execute_batch("DELETE FROM file_tags; UPDATE files SET memo = ''")
+        .unwrap();
+    assert_eq!(
+        f.daily(),
+        Outcome::Kept {
+            lost: 2,
+            total: all
+        }
+    );
+}
+
+/// 새로 만든 DB에서 번호와 태그가 우연히 같은 것은 이은 파일이 아니다.
+#[test]
+fn same_number_without_the_old_place_is_a_loss() {
+    let old = Fixture::with_old_copy();
+    let mut new = Fixture::new();
+    let id = new.file("b");
+    new.tag(id, "계약");
+    set_memo(&new.conn, id, "", "다른 메모").unwrap();
+    let kept = Outcome::Kept { lost: 2, total: 2 };
+    assert_eq!(daily(&new.conn, &old.copy()).unwrap(), kept);
+}
+
 /// 여러 폴더에 있는 노트는 되살려도 여러 폴더에 있는 한 노트다.
 #[test]
 fn note_in_two_folders_is_restored_as_one() {
@@ -1383,7 +1462,13 @@ fn note_without_a_place_is_damage() {
 /// 버전 1과 달리, 새 버전인데 새 표가 없으면 폴더와 노트를 잃은 것이다.
 #[test]
 fn missing_new_table_is_damage() {
-    for table in ["folder_files", "folder_notes", "notes", "folders"] {
+    for table in [
+        "folder_files",
+        "folder_notes",
+        "notes",
+        "folders",
+        "not_same",
+    ] {
         let sql = format!("PRAGMA foreign_keys = OFF; DROP TABLE {table};");
         let f = Fixture::with_folders();
         open_copy(&f.copy()).execute_batch(&sql).unwrap();

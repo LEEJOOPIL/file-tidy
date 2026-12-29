@@ -821,6 +821,7 @@ function allowEdit() {
   }
   showCommands();
   allow(nameConfirm, !saving);
+  allowMoved();
   tellUnsaved();
 }
 
@@ -2174,6 +2175,8 @@ function forgetFolders() {
   listVersion = null;
   setClip(null);
   setText(changed, "");
+  movedTurn += 1;
+  showMoved(null);
   showTree();
   showPlace();
   showItems();
@@ -3811,6 +3814,139 @@ function showTold(told) {
   }
 }
 
+// 옮겼거나 이름을 바꾼 것 같은 파일. 고른 것만 새 위치로 잇는다.
+
+const movedDialog = byId("moved-dialog");
+const movedTitle = byId("moved-title");
+const movedAll = byId("moved-all");
+const MERGE_HELP =
+  "이 파일에도 태그나 메모, 폴더 자리가 있어 모두 합칩니다. 합친 뒤에는 자동으로 나눌 수 없습니다.";
+/** 마지막으로 받은 것. */
+let moved = null;
+let movedTurn = 0;
+
+/** 파일의 이름과 위치. */
+function movedFile(file, label) {
+  const about = [modifiedDay(file.modifiedMs), file.size].filter(Boolean).join(" · ");
+  const place = element("p", `${label}: `);
+  place.append(pathElement(file.folder));
+  const name = document.createElement("p");
+  const strong = document.createElement("strong");
+  strong.append(pathElement(file.name));
+  name.append(strong, ` ${about}`);
+  return [name, place];
+}
+
+function candidateRow(old, { file, why, merges }) {
+  const row = document.createElement("li");
+  const button = element("button", merges ? "같은 파일이니 합치기" : "같은 파일입니다");
+  button.type = "button";
+  const help = element("p", why);
+  if (merges) {
+    help.append(` ${MERGE_HELP}`);
+  }
+  help.id = `moved-why-${old.id}-${file.id}`;
+  button.setAttribute("aria-describedby", help.id);
+  onPress(button, () => linkMoved([[old.id, file.id]], merges));
+  row.append(...movedFile(file, "새 위치"), help, button);
+  return row;
+}
+
+function movedRow({ file, candidates }) {
+  const old = file.id;
+  const row = document.createElement("li");
+  const list = document.createElement("ul");
+  list.append(...candidates.map((candidate) => candidateRow(file, candidate)));
+  const none = element("button", candidates.length > 1 ? "모두 다른 파일입니다" : "다른 파일입니다");
+  none.type = "button";
+  onPress(none, () => {
+    const ids = candidates.map((candidate) => candidate.file.id);
+    answerMoved(invoke("refuse_files", { old, new: ids, epoch }));
+  });
+  row.append(...movedFile(file, "전에 있던 자리"), list, none);
+  return row;
+}
+
+function linkMoved(pairs, merge) {
+  return answerMoved(invoke("link_files", { pairs, merge, epoch }));
+}
+
+/** 답을 저장하고 남은 것을 다시 보인다. */
+async function answerMoved(request) {
+  setText(byId("moved-told"), "");
+  setText(byId("moved-failed"), "");
+  const told = await change(request, (failure) => setText(byId("moved-failed"), failure));
+  await loadMoved();
+  if (told === null || !movedDialog.open) {
+    return;
+  }
+  if (moved === null) {
+    movedDialog.close();
+    setText(changed, told);
+    focusList();
+  } else {
+    setText(byId("moved-told"), told);
+    // 누른 단추가 사라졌다.
+    movedTitle.focus();
+  }
+}
+
+async function loadMoved() {
+  movedTurn += 1;
+  const turn = movedTurn;
+  let answer = null;
+  try {
+    answer = await invoke("moved_files", { epoch });
+  } catch {
+    // 급한 일이 아니라서 다음에 목록을 읽을 때 다시 묻는다. DB의 문제는 다른 읽기가 알린다.
+  }
+  if (turn === movedTurn) {
+    showMoved(answer?.summary ? answer : null);
+  }
+}
+
+function showMoved(next) {
+  moved = next;
+  const summary = moved?.summary ?? "";
+  if (moved === null && byId("moved").contains(document.activeElement)) {
+    focusList();
+  }
+  byId("moved").hidden = moved === null;
+  setText(byId("moved-text"), summary);
+  setText(byId("moved-summary"), summary);
+  const sure = moved?.sure.length ?? 0;
+  // 하나뿐이면 그 줄의 단추와 같다.
+  movedAll.hidden = sure < 2;
+  movedAll.textContent = `이름, 크기, 날짜가 모두 같은 ${sure}개를 한꺼번에 잇기`;
+  // 같은 것을 다시 그리면 단추에 있던 초점을 잃는다.
+  const list = byId("moved-list");
+  const key = JSON.stringify(moved);
+  if (shown.get(list) !== key) {
+    shown.set(list, key);
+    list.replaceChildren(...(moved?.files ?? []).map(movedRow));
+  }
+  allowMoved();
+}
+
+/** 다른 것을 고칠 수 없는 동안에는 답할 수도 없다. */
+function allowMoved() {
+  for (const button of [movedAll, ...byId("moved-list").querySelectorAll("button")]) {
+    allow(button, canChange());
+  }
+  if (moved !== null && latest.editBlocked) {
+    setText(byId("moved-failed"), latest.editBlocked);
+  }
+}
+
+onPress(movedAll, () => linkMoved(moved.sure, false));
+onPress(byId("moved-open"), () => {
+  setText(byId("moved-told"), "");
+  setText(byId("moved-failed"), "");
+  allowMoved();
+  movedDialog.showModal();
+});
+onPress(byId("moved-close"), () => movedDialog.close());
+
 /** 화면이 가진 폴더와 파일의 번호를 받은 때. */
 let epoch = null;
 /** 마지막으로 받은 상태. */
@@ -3887,6 +4023,7 @@ function show(status) {
     searchNow();
     loadTags();
     loadFolders();
+    loadMoved();
     const item = reading ?? opened;
     if (item && item.epoch === epoch) {
       openDetails(item);

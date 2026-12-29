@@ -13,7 +13,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior, config::Db
 use crate::{Error, Result, backup};
 
 /// 이 프로그램이 다루는 스키마 버전(`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// 다른 프로그램의 DB와 구별하는 표시(`PRAGMA application_id`). 값은 "FTDY".
 const APPLICATION_ID: i64 = 0x4654_4459;
@@ -92,6 +92,15 @@ INSERT INTO folder_notes (folder_id, note_id) SELECT folder_id, id FROM notes;
 ALTER TABLE notes DROP COLUMN folder_id;
 ";
 
+// `reconnect`가 물었을 때 사용자가 다른 파일이라고 답한 짝. 다시 묻지 않으려고 적는다.
+const SCHEMA_V4: &str = "
+CREATE TABLE not_same (
+    old_id INTEGER NOT NULL REFERENCES files (id),
+    new_id INTEGER NOT NULL REFERENCES files (id),
+    PRIMARY KEY (old_id, new_id)
+) STRICT, WITHOUT ROWID;
+";
+
 /// DB를 열고, 없으면 만든다. 이전 버전이면 같은 폴더에 사본을 남긴 다음 새 구조로 바꾼다. 더 새로운 버전이거나 이 프로그램의 DB가 아니면
 /// 파일을 바꾸지 않고 오류를 낸다.
 pub fn open(path: &Path) -> Result<Connection> {
@@ -140,8 +149,11 @@ pub fn open(path: &Path) -> Result<Connection> {
     if (0..2).contains(&version) {
         tx.execute_batch(SCHEMA_V2)?;
     }
-    if (0..SCHEMA_VERSION).contains(&version) {
+    if (0..3).contains(&version) {
         tx.execute_batch(SCHEMA_V3)?;
+    }
+    if (0..SCHEMA_VERSION).contains(&version) {
+        tx.execute_batch(SCHEMA_V4)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     tx.commit()?;

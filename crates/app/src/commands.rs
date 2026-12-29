@@ -17,8 +17,8 @@ use crate::{
     message::{self, Choice},
     native, open,
     state::{
-        AppState, ComputerContents, Details, Found, NoteText, SavedNote, ScanReport, Status, Tag,
-        TidyContents, TidyFolders, TidyItem,
+        AppState, ComputerContents, Details, Found, MovedFiles, NoteText, SavedNote, ScanReport,
+        Status, Tag, TidyContents, TidyFolders, TidyItem,
     },
 };
 
@@ -160,6 +160,35 @@ pub async fn computer_contents(
         state.computer_contents(root, inside, depth, epoch)
     })
     .await
+}
+
+#[tauri::command]
+pub async fn moved_files(app: AppHandle, epoch: u64) -> Result<MovedFiles, String> {
+    wait_for(app, move |state| state.moved_files(epoch, online_only)).await
+}
+
+#[tauri::command]
+pub async fn link_files(
+    app: AppHandle,
+    pairs: Vec<[i64; 2]>,
+    merge: bool,
+    epoch: u64,
+) -> Result<String, String> {
+    wait_for(app, move |state| {
+        let pairs: Vec<_> = pairs.into_iter().map(|[old, new]| (old, new)).collect();
+        state.link_files(&pairs, merge, epoch)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn refuse_files(
+    app: AppHandle,
+    old: i64,
+    new: Vec<i64>,
+    epoch: u64,
+) -> Result<&'static str, String> {
+    wait_for(app, move |state| state.refuse_files(old, &new, epoch)).await
 }
 
 #[tauri::command]
