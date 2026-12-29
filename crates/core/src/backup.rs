@@ -8,7 +8,7 @@ use std::{
     collections::HashSet,
     fs,
     hash::{DefaultHasher, Hash, Hasher},
-    io::ErrorKind,
+    io::{self, ErrorKind},
     path::{Path, PathBuf},
     thread,
     time::Duration,
@@ -163,7 +163,14 @@ fn keep(from: &Connection, name: &dyn Fn(&str) -> PathBuf, stamp: u64) -> Result
         if peek(&temporary)?.2 != stamp {
             return Err(Error::DamagedBackup);
         }
-        retry.run(|| Ok(fs::rename(&temporary, &copy)?))
+        retry.run(|| {
+            // 쓰는 사이에 다른 프로그램이 같은 이름의 파일을 만들었으면 덮지 않는다.
+            match fs::symlink_metadata(&copy) {
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(fs::rename(&temporary, &copy)?),
+                Err(e) => Err(e.into()),
+                Ok(_) => Err(io::Error::from(ErrorKind::AlreadyExists).into()),
+            }
+        })
     };
     let saved = save(&mut retry);
     if saved.is_err() {
@@ -240,10 +247,12 @@ pub fn inspect(conn: &Connection, file: &Path) -> Result<Contents> {
 }
 
 /// 지금 DB의 내용을 모두 `file`의 것으로 바꾼다. 합치지 않는다. 지금 항목이 하나라도 있으면 먼저 DB
-/// 옆에 `meta-before-import.db`처럼 새 파일로 남기고, 남기지 못하면 바꾸지 않는다. `seen`은
+/// 옆에 `meta-before-import.db`처럼 새 파일로 남긴다. `daily`가 만든 사본 `copy`에 지금은 없는 항목이
+/// 있으면 그것도 `meta-before-import-backup.db`로 남긴다. 불러온 뒤에는 사본을 새 내용으로 바꾸기
+/// 때문이다. 하나라도 남기지 못하면 바꾸지 않는다. `seen`은
 /// `inspect`가 준 지문으로, 그 뒤에 파일이 바뀌었으면 아무것도 하지 않고 `false`를 돌려준다.
 /// `file`은 읽기만 한다. 번호가 모두 바뀌는 것은 `restore`와 같다. 실패하면 지금 DB는 그대로다.
-pub fn import(conn: &mut Connection, file: &Path, seen: &str) -> Result<bool> {
+pub fn import(conn: &mut Connection, file: &Path, seen: &str, copy: &Path) -> Result<bool> {
     refuse_same_file(conn, file)?;
     let db = PathBuf::from(conn.path().ok_or(Error::NonUnicodePath)?);
     let name = beside(&db, "-import");
@@ -262,12 +271,26 @@ pub fn import(conn: &mut Connection, file: &Path, seen: &str) -> Result<bool> {
         if !annotations(conn)?.is_empty() {
             keep_now(conn, &beside(&db, "-before-import"))?;
         }
+        match compare(conn, copy) {
+            // 사본이 아직 없다.
+            Err(Error::NoBackup) => {}
+            Ok(found) if found.lost == 0 => {}
+            Ok(_) => keep_copy(copy, &beside(&db, "-before-import-backup")).map_err(blame_copy)?,
+            Err(e) => return Err(e),
+        }
         take(conn, &temporary, true).map_err(|e| blame(conn, e))?;
         Ok(true)
     });
     // 지우지 못해도 다음에 불러올 때 다시 지운다.
     let _ = clear(&name, &mut retry);
     done
+}
+
+fn keep_copy(copy: &Path, name: &dyn Fn(&str) -> PathBuf) -> Result<()> {
+    let from = open_alone(copy)?;
+    let stamp = check_usable(&from)?;
+    keep(&from, name, stamp)?;
+    Ok(())
 }
 
 /// `file`의 내용이 `seen`과 같으면 `temporary`에 옮겨 적는다.
@@ -901,7 +924,7 @@ fn check_content(conn: &Connection) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, io};
+    use std::cell::Cell;
 
     use super::*;
 

@@ -569,7 +569,7 @@ pub fn file_choice(file: &Path, found: &Contents) -> FileChoice {
     lines.push(match found.now {
         0 => "지금은 정리한 내용이 없으므로 사라지는 것은 없습니다.".into(),
         _ => format!(
-            "불러오면 지금 정리한 내용 {now}개는 이 파일의 내용으로 바뀝니다. 합쳐지지 않습니다. 지금 내용은 데이터 폴더에 meta-before-import로 시작하는 파일로 먼저 저장하므로, 나중에 그 파일을 불러와 되돌릴 수 있습니다."
+            "불러오면 지금 정리한 내용 {now}개는 이 파일의 내용으로 바뀝니다. 합쳐지지 않습니다. 지금 내용은 데이터 폴더에 meta-before-import.db로 먼저 저장하므로(이미 있으면 이름 뒤에 번호가 붙습니다), 나중에 그 파일을 불러와 되돌릴 수 있습니다."
         ),
     });
     lines.push(

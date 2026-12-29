@@ -45,6 +45,11 @@ struct Fixture {
 }
 
 impl Fixture {
+    fn import(&mut self, file: &Path, seen: &str) -> file_tidy_core::Result<bool> {
+        let copy = self.copy();
+        import(&mut self.conn, file, seen, &copy)
+    }
+
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let conn = db::open(&dir.path().join("meta.db")).unwrap();
@@ -1486,7 +1491,7 @@ fn imported_file_replaces_everything_and_keeps_what_was_there() {
 
     let mut new = Fixture::new();
     let stamp = inspect(&new.conn, &file).unwrap().stamp;
-    assert!(import(&mut new.conn, &file, &stamp).unwrap());
+    assert!(new.import(&file, &stamp).unwrap());
     assert_eq!(dump(&new.conn), dump(&old.conn));
     let before = new.dir.path().join("meta-before-import.db");
     // 정리한 것이 없었으면 남길 것도 없다.
@@ -1495,7 +1500,7 @@ fn imported_file_replaces_everything_and_keeps_what_was_there() {
     let b = new.file("b");
     set_memo(&new.conn, b, "", "새 메모").unwrap();
     let changed = dump(&new.conn);
-    assert!(import(&mut new.conn, &file, &stamp).unwrap());
+    assert!(new.import(&file, &stamp).unwrap());
     assert_eq!(dump(&new.conn), dump(&old.conn));
     assert!(before.exists());
     assert!(!new.dir.path().join("meta-import.tmp").exists());
@@ -1503,7 +1508,7 @@ fn imported_file_replaces_everything_and_keeps_what_was_there() {
     assert_eq!((bytes(&file), names(usb.path())), (content, listed));
 
     let stamp = inspect(&new.conn, &before).unwrap().stamp;
-    assert!(import(&mut new.conn, &before, &stamp).unwrap());
+    assert!(new.import(&before, &stamp).unwrap());
     assert_eq!(dump(&new.conn), changed);
     // 남겨 둔 것은 덮지 않고 하나 더 남긴다.
     assert!(new.dir.path().join("meta-before-import-2.db").exists());
@@ -1520,7 +1525,7 @@ fn unusable_files_are_not_imported() {
     let stamp = inspect(&f.conn, &file).unwrap().stamp;
     set_memo(&f.conn, a, "", "메모").unwrap();
     let before = dump(&f.conn);
-    assert!(!import(&mut f.conn, &file, "0").unwrap());
+    assert!(!f.import(&file, "0").unwrap());
 
     let broken = usb.path().join("broken.db");
     let mut content = bytes(&file);
@@ -1545,7 +1550,7 @@ fn unusable_files_are_not_imported() {
     for path in [&broken, &foreign, &newer, &text, &gone, &live] {
         for e in [
             inspect(&f.conn, path).unwrap_err(),
-            import(&mut f.conn, path, &stamp).unwrap_err(),
+            f.import(path, &stamp).unwrap_err(),
         ] {
             assert!(!e.is_damaged_db(), "{path:?} {e:?}");
         }
@@ -1568,8 +1573,35 @@ fn unusable_files_are_not_imported() {
     conn.execute_batch(include_str!("schema_v4.sql")).unwrap();
     conn.close().unwrap();
     let found = inspect(&f.conn, &old).unwrap();
-    assert!(import(&mut f.conn, &old, &found.stamp).unwrap());
+    assert!(f.import(&old, &found.stamp).unwrap());
     assert_eq!(inspect(&f.conn, &old).unwrap().now, 8);
+}
+
+/// 하루 백업에만 남은 것도 불러오기 전에 따로 남긴다. 지금 것이 하나도 없어도 그렇다.
+#[test]
+fn import_keeps_what_only_the_daily_copy_has() {
+    for all in [true, false] {
+        let mut f = Fixture::new();
+        let (a, b) = (f.file("a"), f.file("b"));
+        let usb = tempfile::tempdir().unwrap();
+        set_memo(&f.conn, b, "", "옛 메모").unwrap();
+        let file = export(&f.conn, usb.path()).unwrap();
+        f.tag(a, "태그");
+        assert_eq!(f.daily(), Outcome::Made);
+        let kept = dump(&f.conn);
+        remove_tag(&mut f.conn, a, "태그").unwrap();
+        if all {
+            set_memo(&f.conn, b, "옛 메모", "").unwrap();
+        }
+        let stamp = inspect(&f.conn, &file).unwrap().stamp;
+        assert!(f.import(&file, &stamp).unwrap());
+        replace(&f.conn, &f.copy()).unwrap();
+        // 다시 불러오면 지우기 전의 것이 모두 돌아온다.
+        let backup = f.dir.path().join("meta-before-import-backup.db");
+        let stamp = inspect(&f.conn, &backup).unwrap().stamp;
+        assert!(f.import(&backup, &stamp).unwrap());
+        assert_eq!(dump(&f.conn), kept);
+    }
 }
 
 /// 지금 것을 남기지 못하면 바꾸지 않는다.
@@ -1586,7 +1618,7 @@ fn nothing_is_replaced_when_the_current_content_cannot_be_kept() {
     // 임시 파일의 자리에 폴더가 있으면 쓸 수 없다.
     let blocked = f.dir.path().join("meta-before-import.tmp");
     std::fs::create_dir(&blocked).unwrap();
-    import(&mut f.conn, &file, &stamp).unwrap_err();
+    f.import(&file, &stamp).unwrap_err();
     assert_eq!(dump(&f.conn), before);
 }
 

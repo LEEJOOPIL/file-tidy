@@ -1105,16 +1105,18 @@ impl AppState {
                     // 번호와 목록이 함께 바뀌도록 `settle`처럼 다른 연결을 기다리게 한다.
                     let _editor = lock(&self.editor);
                     let _reader = lock(&self.reader);
+                    let changes = conn.total_changes();
                     let result = catch_unwind(AssertUnwindSafe(|| {
-                        let loaded = backup::import(conn, &file, seen);
+                        let loaded = backup::import(conn, &file, seen, &copy);
                         if matches!(loaded, Ok(true)) {
-                            // 하루 백업에는 바꾸기 전의 것이 있어 잃은 것으로 보인다. 그것은
-                            // 따로 남겼으므로 새 내용으로 바꾼다. 실패하면 아래에서 알린다.
+                            // 하루 백업에는 바꾸기 전의 것이 있어 잃은 것으로 보인다. `import`가
+                            // 지금 것과 하루 백업에만 있던 것을 따로 남겼으므로 새 내용으로 바꾼다. 실패하면 아래에서 알린다.
                             let _ = backup::replace(conn, &copy);
                         }
                         loaded
                     }));
-                    if !matches!(result, Ok(Ok(false))) {
+                    // 바꾸기 전에 실패했으면 번호가 그대로라 쓰던 글을 저장할 수 있게 둔다.
+                    if conn.total_changes() != changes {
                         self.numbers_changed(matches!(result, Ok(Ok(true))));
                     }
                     Ok(result)
@@ -4128,6 +4130,14 @@ mod tests {
         state.load_backup_file("다른 지문").unwrap();
         assert_eq!(told(&state), Some(message::file_changed()));
         assert_eq!(state.status().epoch, 0);
+        // 고른 뒤에 없어진 파일이면 바뀐 것이 없으므로 쓰던 글을 저장할 수 있다.
+        let gone = usb.path().join("gone.db");
+        let stamp = pick().stamp;
+        move_file(&file, &gone);
+        state.load_backup_file(&stamp).unwrap();
+        assert!(told(&state).unwrap().failed);
+        assert_eq!(state.status().epoch, 0);
+        move_file(&gone, &file);
         // 한 번 거절한 파일은 다시 골라야 한다.
         state.load_backup_file(&choice.stamp).unwrap();
         assert_eq!(told(&state), Some(message::file_changed()));
