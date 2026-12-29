@@ -162,6 +162,7 @@ impl Fixture {
             "folder_files",
             "notes",
             "folder_notes",
+            "file_labels",
         ];
         let mut rows = Vec::new();
         for table in tables {

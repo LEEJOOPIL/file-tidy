@@ -78,6 +78,7 @@ fn new_db_has_schema_and_settings() {
         .collect::<Result<_, _>>()
         .unwrap();
     let expected = [
+        "file_labels",
         "file_tags",
         "files",
         "folder_files",
@@ -218,6 +219,32 @@ fn version_3_db_gets_only_the_new_table() {
     let copy = path.with_file_name("메타 100%25#-v3.db");
     let conn = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     assert_eq!(pragma(&conn, "user_version"), "3");
+    assert_eq!(lines(&conn, NOTES), before.2);
+}
+
+#[test]
+fn version_4_db_gets_only_the_new_table() {
+    let (dir, path) = temp_db();
+    let conn = Connection::open(&path).unwrap();
+    let sql = include_str!("schema_v4.sql").replace("\r\n", "\n");
+    conn.execute_batch(&sql).unwrap();
+    const NOTES: &str = "SELECT concat_ws('|', id, hex(uid), title, body) FROM notes
+        UNION ALL SELECT concat_ws('|', folder_id, note_id) FROM folder_notes";
+    let before = (annotated(&conn), lines(&conn, FOLDERS), lines(&conn, NOTES));
+    conn.close().unwrap();
+    for _ in 0..2 {
+        let conn = db::open(&path).unwrap();
+        assert_eq!(pragma(&conn, "user_version"), SCHEMA_VERSION.to_string());
+        let after = (annotated(&conn), lines(&conn, FOLDERS), lines(&conn, NOTES));
+        assert_eq!(after, before);
+        assert!(lines(&conn, "SELECT name FROM file_labels").is_empty());
+        conn.close().unwrap();
+    }
+    // 버전 4 프로그램이 열 수 있는 사본이 하나 남는다.
+    assert_eq!(file_names(&dir).len(), 2);
+    let copy = path.with_file_name("메타 100%25#-v4.db");
+    let conn = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_eq!(pragma(&conn, "user_version"), "4");
     assert_eq!(lines(&conn, NOTES), before.2);
 }
 

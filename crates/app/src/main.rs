@@ -45,6 +45,7 @@ fn main() -> tauri::Result<()> {
             commands::save_memo,
             commands::set_unsaved,
             commands::all_tags,
+            commands::label_file,
             commands::tidy_folders,
             commands::tidy_contents,
             commands::computer_contents,

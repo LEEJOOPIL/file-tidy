@@ -778,10 +778,9 @@ function canCut(list) {
   return canPick() && list.length > 0 && list[0].within !== undefined;
 }
 
-/** 원본 파일의 이름은 바꾸지 않는다. */
+/** 컴퓨터 폴더의 이름은 바꾸지 않는다. */
 function canRename(list) {
-  const isOurs = list[0]?.kind === "folder" || list[0]?.kind === "note";
-  return canChange() && !strandedReason() && list.length === 1 && isOurs;
+  return canChange() && !strandedReason() && list.length === 1 && list[0].kind !== "place";
 }
 
 function canDelete(list) {
@@ -930,6 +929,9 @@ function showFile({ tags, memo }, isNew) {
     memoOld = memo;
     memoClean = memoBox.value;
   }
+  const original = byId("details-original");
+  original.replaceChildren("원래 이름: ", pathElement(opened.name));
+  original.hidden = !opened.label;
   byId("details-folder").replaceChildren(pathElement(opened.folder));
   for (const [button, action] of [[openThis, "open"], [showThis, "show"]]) {
     button.dataset.key = fileKey(action, opened);
@@ -1306,10 +1308,14 @@ function endOf(name) {
 }
 
 /**
- * 화면에 보일 이름. 아는 확장자는 [유형]에 나오므로 뺀다. 모르는 것은 확장자가 아니라 이름의
+ * 화면에 보일 이름. 파일에 붙인 이름이 있으면 그것이다. 아는 확장자는 [유형]에 나오므로 뺀다. 모르는 것은 확장자가 아니라 이름의
  * 일부일 수 있어 그대로 둔다. 열거나 이을 파일을 묻는 창에는 이름 전체를 보인다.
  */
 function shownName(item) {
+  return item.label ?? withoutEnd(item);
+}
+
+function withoutEnd(item) {
   const end = item.kind === undefined ? endOf(item.name) : "";
   return TYPES.has(end.toLowerCase()) ? item.name.slice(0, -end.length - 1) : item.name;
 }
@@ -2330,6 +2336,39 @@ function createNote() {
   });
 }
 
+/** 파일은 앱에서만 보이는 이름을 붙인다. */
+function renameFile(item) {
+  const { id, epoch } = item;
+  const original = withoutEnd(item);
+  askName({
+    heading: "앱에서 보이는 이름 바꾸기",
+    about: [
+      "이 앱에서만 바뀌고, 원본 파일의 이름은 바뀌지 않습니다. 비워 두면 원래 이름으로 돌아갑니다. 원래 이름: ",
+      pathElement(item.name),
+    ],
+    label: "보이는 이름",
+    confirm: "바꾸기",
+    value: shownName(item),
+    run: (typed) => {
+      // 원래 이름 그대로면 붙이지 않아, 원본의 이름이 바뀌면 따라 바뀐다.
+      const name = typed.trim() === original ? "" : typed;
+      return invoke("label_file", { id, epoch, name });
+    },
+    then: (told, name) => {
+      setText(changed, told);
+      const label = name === "" || name === original ? null : name;
+      const relabel = (other) => (itemKey(other) === itemKey(item) ? { ...other, label } : other);
+      if (clip !== null) {
+        setClip({ ...clip, items: clip.items.map(relabel) });
+      }
+      // 저장하는 사이에 다른 항목을 골랐으면 그것이 열리게 둔다.
+      if (isOpened(item) && (reading === null || isOpened(reading))) {
+        openDetails(opened);
+      }
+    },
+  });
+}
+
 /** 노트의 이름은 제목이므로 제목 칸에서 바꾼다. */
 function rename(item) {
   if (item.kind === "note") {
@@ -2337,6 +2376,10 @@ function rename(item) {
       noteTitle.focus();
       noteTitle.select();
     });
+    return;
+  }
+  if (item.kind === undefined) {
+    renameFile(item);
     return;
   }
   const { id, epoch } = item;
@@ -2664,7 +2707,7 @@ function purposeOf(list) {
 function setClip(next) {
   clip = next;
   const key = JSON.stringify(
-    clip && [clip.items[0].name, clip.items.length, purposeOf(clip.items), clip.cut],
+    clip && [shownName(clip.items[0]), clip.items.length, purposeOf(clip.items), clip.cut],
   );
   if (shown.get(clipText) !== key) {
     shown.set(clipText, key);
@@ -3834,7 +3877,7 @@ const movedDialog = byId("moved-dialog");
 const movedTitle = byId("moved-title");
 const movedAll = byId("moved-all");
 const MERGE_HELP =
-  "이 파일에도 태그나 메모, 폴더 자리가 있어 모두 합칩니다. 합친 뒤에는 자동으로 나눌 수 없습니다.";
+  "이 파일에도 태그나 메모, 앱에서 붙인 이름, 폴더 자리가 있어 모두 합칩니다. 두 파일에 모두 이름을 붙였으면 이 파일의 이름은 메모에 적어 둡니다. 합친 뒤에는 자동으로 나눌 수 없습니다.";
 /** 마지막으로 받은 것. */
 let moved = null;
 let movedTurn = 0;

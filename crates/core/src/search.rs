@@ -11,6 +11,8 @@ use crate::{Error, Result, text::search_key};
 pub struct FileRow {
     pub id: i64,
     pub name: String,
+    /// 사용자가 붙인, 앱에서만 보이는 이름.
+    pub label: Option<String>,
     pub path: String,
     pub size: i64,
     /// 유닉스 시각(밀리초).
@@ -27,6 +29,14 @@ pub struct Found {
     pub files: Vec<FileRow>,
 }
 
+/// 파일 `f`에서 `file_row`가 읽는 열.
+pub(crate) const COLUMNS: &str = "f.id, f.name, f.path, f.size, f.modified_ms, f.missing,
+    (SELECT name FROM file_labels WHERE file_id = f.id)";
+
+/// 파일 `f`를 화면에 보이는 이름으로 늘어놓을 때의 키.
+pub(crate) const SHOWN_KEY: &str =
+    "ifnull((SELECT name_key FROM file_labels WHERE file_id = f.id), f.name_key)";
+
 /// 화면에 보이는 파일 `f`의 조건. 등록된 폴더의 파일이거나 정리용 폴더에 든 파일이다.
 /// 파일마다 하위 쿼리를 돌리지 않도록 `IN`으로 쓴다.
 pub(crate) const VISIBLE: &str = "(f.root_id IN (SELECT id FROM roots WHERE active = 1)
@@ -35,7 +45,7 @@ pub(crate) const VISIBLE: &str = "(f.root_id IN (SELECT id FROM roots WHERE acti
 /// 등록된 폴더와 정리용 폴더에서 파일을 찾는다. 사라진 파일을 맨 뒤에 두고 이름 순서로
 /// `limit`개까지 돌려준다.
 ///
-/// `query`를 공백으로 나눈 단어가 모두 경로(이름 포함), 태그, 메모 중 어딘가에 들어 있어야
+/// `query`를 공백으로 나눈 단어가 모두 경로(이름 포함), 앱에서 붙인 이름, 태그, 메모 중 어딘가에 들어 있어야
 /// 한다. 단어마다 다른 곳에 있어도 된다. 단어가 없으면 모든 파일이 맞는다.
 /// `tags`는 이름 전체가 같은 태그가 모두 달린 파일만 남긴다. 없는 태그면 결과도 없다.
 pub fn search(conn: &Connection, query: &str, tags: &[String], limit: usize) -> Result<Found> {
@@ -63,7 +73,8 @@ pub fn search(conn: &Connection, query: &str, tags: &[String], limit: usize) -> 
     }
 
     let mut stmt = tx.prepare(&format!(
-        "SELECT f.id, f.missing, f.name_key, f.path_key, f.memo FROM files f WHERE {VISIBLE}"
+        "SELECT f.id, f.missing, f.name_key, f.path_key, f.memo, l.name_key
+         FROM files f LEFT JOIN file_labels l ON l.file_id = f.id WHERE {VISIBLE}"
     ))?;
     let mut rows = stmt.query([])?;
     let mut total = 0;
@@ -76,10 +87,17 @@ pub fn search(conn: &Connection, query: &str, tags: &[String], limit: usize) -> 
         }
         let text = |i| -> rusqlite::Result<&str> { Ok(row.get_ref(i)?.as_str()?) };
         let path = text(3)?;
+        let label = row
+            .get_ref(5)?
+            .as_str_or_null()
+            .map_err(rusqlite::Error::from)?;
         // 메모의 검색 키는 DB에 없다. 만드는 데 오래 걸리므로 필요할 때 한 번만 만든다.
         let mut memo = None;
         for (word, tagged) in &words {
-            if path.contains(word) || tagged.contains(&id) {
+            if path.contains(word)
+                || label.is_some_and(|label| label.contains(word))
+                || tagged.contains(&id)
+            {
                 continue;
             }
             if memo.is_none() {
@@ -90,14 +108,17 @@ pub fn search(conn: &Connection, query: &str, tags: &[String], limit: usize) -> 
             }
         }
         total += 1;
-        first.push((row.get(1)?, row.get(2)?, id));
+        first.push((
+            row.get(1)?,
+            label.map_or_else(|| text(2), Ok)?.to_owned(),
+            id,
+        ));
         if first.len() > limit {
             first.pop();
         }
     }
 
-    let mut stmt =
-        tx.prepare("SELECT id, name, path, size, modified_ms, missing FROM files WHERE id = ?1")?;
+    let mut stmt = tx.prepare(&format!("SELECT {COLUMNS} FROM files f WHERE f.id = ?1"))?;
     let mut files = Vec::with_capacity(first.len());
     for (_, _, id) in first.into_sorted_vec() {
         files.push(stmt.query_row([id], file_row)?);
@@ -108,15 +129,12 @@ pub fn search(conn: &Connection, query: &str, tags: &[String], limit: usize) -> 
 /// 번호로 파일 하나를 찾는다. 등록을 뺀 폴더의 파일은 정리용 폴더에 들어 있지 않으면 없는
 /// 번호와 같이 `FileNotFound`다. 마지막으로 훑을 때 사라진 파일은 `missing`을 켜서 돌려준다.
 pub fn file(conn: &Connection, id: i64) -> Result<FileRow> {
-    let sql = format!(
-        "SELECT f.id, f.name, f.path, f.size, f.modified_ms, f.missing
-         FROM files f WHERE f.id = ?1 AND {VISIBLE}"
-    );
+    let sql = format!("SELECT {COLUMNS} FROM files f WHERE f.id = ?1 AND {VISIBLE}");
     let row = conn.query_row(&sql, [id], file_row).optional()?;
     row.ok_or(Error::FileNotFound(id))
 }
 
-/// 열은 `FileRow`의 필드 순서와 같아야 한다.
+/// 맨 앞의 열이 `COLUMNS`여야 한다.
 pub(crate) fn file_row(row: &Row<'_>) -> rusqlite::Result<FileRow> {
     Ok(FileRow {
         id: row.get(0)?,
@@ -125,6 +143,7 @@ pub(crate) fn file_row(row: &Row<'_>) -> rusqlite::Result<FileRow> {
         size: row.get(3)?,
         modified_ms: row.get(4)?,
         missing: row.get(5)?,
+        label: row.get(6)?,
     })
 }
 
