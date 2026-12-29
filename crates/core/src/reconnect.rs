@@ -301,7 +301,11 @@ fn swap_places(conn: &Connection, old: i64, new: i64) -> Result<()> {
                           volume_serial, file_id FROM files WHERE id = ?1";
         conn.query_row(sql, [id], |r| (0..9).map(|i| r.get(i)).collect())
     };
-    let (old_place, new_place) = (place(old)?, place(new)?);
+    let (mut old_place, new_place) = (place(old)?, place(new)?);
+    // 같은 파일의 ID가 떠난 자리에도 남으면, ID가 겹쳐 다음에 옮길 때 따라가지 못한다.
+    if old_place[7..] == new_place[7..] {
+        old_place[7..].fill(Value::Null);
+    }
     // 경로는 겹칠 수 없으므로 하나를 먼저 비켜 둔다.
     conn.execute(
         "UPDATE files SET path = 'moving:' || id WHERE id = ?1",
