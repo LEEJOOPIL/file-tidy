@@ -12,6 +12,7 @@ pub mod db;
 mod error;
 pub mod organize;
 pub mod platform;
+pub mod reconnect;
 pub mod roots;
 pub mod scan;
 pub mod search;

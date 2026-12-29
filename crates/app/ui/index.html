@@ -121,6 +121,10 @@
       <!-- 끌거나 화살표 키를 눌러 옆 칸의 폭을 바꾼다. -->
       <div id="side-edge" class="edge" role="separator" aria-orientation="vertical" aria-label="폴더 칸 너비" aria-controls="side" tabindex="0"></div>
       <div id="middle" hidden>
+        <div id="moved" hidden>
+          <p id="moved-text" role="status"></p>
+          <button id="moved-open" type="button" aria-describedby="moved-text">확인하기</button>
+        </div>
         <section id="listing" aria-label="폴더에 든 것">
           <p id="listing-failed" role="alert"></p>
           <p id="empty" tabindex="-1"></p>
@@ -262,6 +266,17 @@
       <p id="remove-detail"></p>
       <button id="remove-cancel" type="button" autofocus>취소</button>
       <button id="remove-confirm" type="button">등록 해제</button>
+    </dialog>
+    <!-- 내용이 길 수 있어 처음 초점을 제목에 두어 위에서부터 읽게 한다. -->
+    <dialog id="moved-dialog" aria-labelledby="moved-title">
+      <h2 id="moved-title" tabindex="-1" autofocus>같은 파일인가요?</h2>
+      <p>전에 있던 자리에서 사라진 파일과, 같은 파일로 보이는 것입니다. 같은 파일이라고 고르면 태그와 메모, [내 정리]의 자리가 새 위치로 이어집니다. 컴퓨터의 파일은 옮기거나 바꾸지 않습니다.</p>
+      <p id="moved-summary"></p>
+      <p id="moved-told" role="status"></p>
+      <p id="moved-failed" role="alert"></p>
+      <button id="moved-all" type="button"></button>
+      <ul id="moved-list"></ul>
+      <button id="moved-close" type="button">닫기</button>
     </dialog>
     <dialog id="open-dialog" aria-labelledby="open-title" aria-describedby="open-name open-detail">
       <h2 id="open-title">이 파일을 열까요?</h2>

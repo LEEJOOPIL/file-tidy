@@ -62,7 +62,7 @@ fn no_remote_address() {
 
 /// 화면에서 값을 받는 명령과, 화면이 넘기는 모양, 명령이 받는 값. 경로는 어디에도 없다.
 /// 파일을 여는 명령은 확인 여부도 그대로 적어, 묻지 않고 확인했다고 하는 것이 드러나게 한다.
-const WITH_VALUES: [(&str, &[&str], &[&str]); 29] = [
+const WITH_VALUES: [(&str, &[&str], &[&str]); 32] = [
     // 채널로는 끌고 있는 자리와 한 번만 쓰는 번호만 받는다.
     (
         "watch_drops",
@@ -90,6 +90,18 @@ const WITH_VALUES: [(&str, &[&str], &[&str]); 29] = [
             "depth: usize",
             "epoch: u64",
         ],
+    ),
+    // 옛 번호와 새 번호의 짝이다.
+    ("moved_files", &["{ epoch }"], &["epoch: u64"]),
+    (
+        "link_files",
+        &["{ pairs, merge, epoch }"],
+        &["pairs: Vec<[i64; 2]>", "merge: bool", "epoch: u64"],
+    ),
+    (
+        "refuse_files",
+        &["{ old, new: ids, epoch }"],
+        &["old: i64", "new: Vec<i64>", "epoch: u64"],
     ),
     // `parent`가 없으면 맨 위에 만든다.
     (
@@ -875,6 +887,29 @@ fn menu_checks_again_when_pressed() {
     assert_eq!(APP_JS.matches("new CSSStyleSheet(").count(), 3);
     assert_eq!(APP_JS.matches("replaceSync(").count(), 3);
     assert!(APP_JS.contains("replaceSync(`#menu { left: ${left}px; top: ${top}px; }`)"));
+}
+
+/// 옮긴 파일은 단추를 눌렀을 때만 잇고, 합쳐지는 것은 그 단추에서만 합친다.
+#[test]
+fn moved_files_are_linked_only_by_a_button() {
+    let link = body_of("function linkMoved(");
+    assert_eq!(APP_JS.matches(r#"invoke("link_files""#).count(), 1);
+    assert!(link.contains(r#"invoke("link_files""#), "{link}");
+    assert_eq!(APP_JS.matches("linkMoved(").count(), 3);
+    // 쓰던 글이 있으면 보내지 않고, 이은 뒤에는 열어 둔 것의 번호를 바꾼다.
+    let (before, after) = link.split_once(r#"invoke("link_files""#).unwrap();
+    assert!(before.contains("hasUnsaved()"), "{link}");
+    assert!(after.contains("followLinked("), "{link}");
+    // 합치면 나눌 수 없다는 말이 단추와 함께 보인다.
+    let row = body_of("function candidateRow(");
+    assert!(row.contains("if (merges) {"), "{row}");
+    assert!(row.contains("MERGE_HELP"), "{row}");
+    assert!(
+        row.contains("linkMoved([[old.id, file.id]], merges)"),
+        "{row}"
+    );
+    let all = body_of("onPress(movedAll, ");
+    assert!(all.contains("linkMoved(moved.sure, false)"), "{all}");
 }
 
 /// 컴퓨터 폴더는 보기만 한다. 그 안에 만들거나 넣지 못하고, 원본을 옮기거나 지우지 못한다.

@@ -1115,6 +1115,49 @@ dialog button {
   width: min(600px, calc(100% - 32px));
 }
 
+#moved:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin: 8px;
+  padding: 8px 12px;
+  border-left: 4px solid var(--notice-line);
+  background: var(--notice-back);
+}
+
+#moved > * {
+  margin: 0;
+}
+
+#moved-dialog {
+  width: min(640px, calc(100% - 32px));
+}
+
+#moved-list,
+#moved-list ul {
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+#moved-list > li {
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+}
+
+#moved-list p {
+  margin: 2px 0;
+}
+
+#moved-list ul {
+  margin-inline-start: 16px;
+}
+
+#moved-list ul li {
+  margin-top: 10px;
+}
+
 /* 안내가 길어도 아래의 세 칸이 남게 안에서 스크롤한다. */
 #notice:not(:empty) {
   flex: none;

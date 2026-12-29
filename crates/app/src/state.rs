@@ -1,6 +1,7 @@
 //! 앱의 상태와 작업. 창을 쓰지 않아서 폴더만 있으면 테스트할 수 있다.
 
 use std::{
+    collections::HashSet,
     fs, io, mem,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::{Path, PathBuf},
@@ -19,6 +20,7 @@ use file_tidy_core::{
     db,
     organize::{self, Item},
     platform::FileIds,
+    reconnect,
     roots::{self, Root},
     scan::{self, Report},
     search::{self, FileRow},
@@ -234,6 +236,31 @@ struct TidyFolder {
     /// 맨 위 폴더에는 없다.
     parent_id: Option<i64>,
     name: String,
+}
+
+/// 옮겼거나 이름을 바꾼 것 같은 파일. 화면은 사용자가 고른 짝의 번호만 돌려준다.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct MovedFiles {
+    /// 몇 개인지 알리는 문장. 없으면 알릴 것이 없다.
+    summary: Option<String>,
+    files: Vec<MovedFile>,
+    /// 후보가 하나뿐이고 이름, 크기, 날짜가 모두 같은 옛 번호와 새 번호.
+    sure: Vec<(i64, i64)>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct MovedFile {
+    file: FoundFile,
+    candidates: Vec<MovedTo>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct MovedTo {
+    file: FoundFile,
+    /// 무엇이 같은지 알리는 문장.
+    why: &'static str,
+    /// 이으면 이 파일의 태그, 메모, 폴더 자리와 합쳐지는지.
+    merges: bool,
 }
 
 /// 등록한 컴퓨터 폴더나 그 하위 폴더에 바로 든 것.
@@ -555,6 +582,65 @@ impl AppState {
             notes: found.notes.into_iter().map(note).collect(),
             files: found.files.into_iter().map(file).collect(),
         })
+    }
+
+    /// 사라진 파일과 같은 파일로 보이는 것들. 고르기 전에는 아무것도 바꾸지 않는다.
+    /// `online_only`로 등록하지 않은 폴더의 원본이 제자리에 있는지 본다.
+    pub fn moved_files(
+        &self,
+        epoch: u64,
+        online_only: impl Fn(&Path) -> io::Result<bool>,
+    ) -> Result<MovedFiles, String> {
+        let find = |present: &HashSet<i64>| {
+            self.read_tidy(epoch, |conn| reconnect::find(conn, present, PAGE))
+        };
+        let mut found = find(&HashSet::new())?;
+        // 느린 드라이브일 수 있으므로 연결을 놓은 다음에 본다. 다른 오류로는 원본이 없다고
+        // 할 수 없다.
+        let is_present = |path: &str| {
+            !online_only(Path::new(path)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        };
+        let unchecked = found.unchecked.iter();
+        let present: HashSet<i64> = unchecked
+            .filter(|(_, path)| is_present(path))
+            .map(|(id, _)| *id)
+            .collect();
+        if !present.is_empty() {
+            found = find(&present)?;
+        }
+        let candidate = |c: reconnect::Candidate| MovedTo {
+            file: FoundFile::new(c.file, epoch),
+            why: message::matched(c.kind),
+            merges: c.has_items,
+        };
+        let moved = |lost: reconnect::Lost| MovedFile {
+            file: FoundFile::new(lost.file, epoch),
+            candidates: lost.candidates.into_iter().map(candidate).collect(),
+        };
+        Ok(MovedFiles {
+            summary: message::moved_files(found.total, found.lost.len()),
+            files: found.lost.into_iter().map(moved).collect(),
+            sure: found.sure,
+        })
+    }
+
+    /// 사용자가 같은 파일이라고 고른 짝을 잇는다. 하나라도 할 수 없으면 아무것도 잇지 않는다.
+    pub fn link_files(
+        &self,
+        pairs: &[(i64, i64)],
+        merge: bool,
+        epoch: u64,
+    ) -> Result<String, String> {
+        self.edit(epoch, |conn| reconnect::link(conn, pairs, merge))?;
+        // 검색 결과와 열어 둔 파일도 새 위치로 다시 읽게 한다.
+        lock(&self.inner).list_version += 1;
+        Ok(message::relinked(pairs.len()))
+    }
+
+    /// 사용자가 모두 다른 파일이라고 답한 것을 기억한다.
+    pub fn refuse_files(&self, old: i64, new: &[i64], epoch: u64) -> Result<&'static str, String> {
+        self.edit(epoch, |conn| reconnect::refuse(conn, old, new))?;
+        Ok(message::NOT_SAME)
     }
 
     /// 등록한 컴퓨터 폴더나 그 하위 폴더에 든 것. 마지막으로 훑은 목록만 읽고 디스크는 보지 않는다.
@@ -3812,6 +3898,78 @@ mod tests {
         let at = Spot::new((1.0, 1.0), (2, 2), 1.0, false).unwrap();
         state.drops.drop(at, paths.to_vec());
         ticket.load(Relaxed)
+    }
+
+    /// 옮긴 파일을 알리기만 하고, 고른 것만 잇는다. 이은 뒤에는 화면이 다시 읽는다.
+    #[test]
+    fn moved_files_are_linked_only_when_chosen() {
+        let data = Data::new();
+        let state = data.start();
+        let folder = data.files("문서", &["a.txt", "b.txt"]);
+        add(&state, &folder).unwrap();
+        let none = |_: &Path| Err(io::ErrorKind::NotFound.into());
+        let quiet = MovedFiles {
+            summary: None,
+            files: vec![],
+            sure: vec![],
+        };
+        assert_eq!(state.moved_files(0, none).unwrap(), quiet);
+        let id = state.search("a.txt", 9).unwrap().files[0].id;
+        state.add_tag(id, 0, "계약").unwrap();
+        let inner = data.files("문서/안", &[]);
+        move_file(&folder.join("a.txt"), &inner.join("a.txt"));
+        state.start_scan().unwrap();
+
+        let moved = state.moved_files(0, none).unwrap();
+        assert!(moved.summary.as_ref().unwrap().contains("1개"));
+        let new = moved.files[0].candidates[0].file.id;
+        assert_eq!(moved.sure, [(id, new)]);
+        assert!(!moved.files[0].candidates[0].merges);
+        // 묻기만 했으므로 아직 옛 위치의 파일이다.
+        let folder_of = |id| state.file_details(id, 0).unwrap().file.folder;
+        assert!(!folder_of(id).ends_with("안"));
+        assert_eq!(
+            state.link_files(&[(id, new)], false, 1),
+            Err(message::LIST_CHANGED.into())
+        );
+
+        let before = state.status().list_version;
+        let told = state.link_files(&[(id, new)], false, 0).unwrap();
+        assert!(told.contains("1개"), "{told}");
+        assert!(state.status().list_version > before);
+        assert!(folder_of(id).ends_with("안"));
+        assert_eq!(state.file_details(id, 0).unwrap().tags, ["계약"]);
+        assert_eq!(state.moved_files(0, none).unwrap(), quiet);
+        // 이미 이은 짝이다.
+        assert_eq!(
+            state.link_files(&[(id, new)], false, 0),
+            Err(message::LIST_CHANGED.into())
+        );
+    }
+
+    /// 등록을 해제한 폴더의 파일은 원본이 제자리에 있으면 묻지 않고, 아니라고 답하면 잊지 않는다.
+    #[test]
+    fn present_originals_and_refused_files_are_not_asked() {
+        let data = Data::new();
+        let state = data.start();
+        let (old, new) = (data.files("옛", &["a.txt"]), data.files("새", &["a.txt"]));
+        add(&state, &old).unwrap();
+        let id = state.search("a.txt", 9).unwrap().files[0].id;
+        state.add_tag(id, 0, "계약").unwrap();
+        add(&state, &new).unwrap();
+        state
+            .remove_folder(state.status().folders[0].id, 0)
+            .unwrap();
+        for present in [(|_| Ok(false)) as fn(&Path) -> _, |_| {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }] {
+            assert_eq!(state.moved_files(0, present).unwrap().files.len(), 0);
+        }
+        let gone = |_: &Path| Err(io::ErrorKind::NotFound.into());
+        let moved = state.moved_files(0, gone).unwrap();
+        let other = moved.files[0].candidates[0].file.id;
+        assert_eq!(state.refuse_files(id, &[other], 0), Ok(message::NOT_SAME));
+        assert_eq!(state.moved_files(0, gone).unwrap().summary, None);
     }
 
     /// 추가한 폴더를 번호와 단계만으로 둘러보고, 많으면 다 보이지 않았다고 알린다.
