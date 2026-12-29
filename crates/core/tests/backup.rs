@@ -1422,6 +1422,22 @@ fn labels_are_backed_up_like_memos() {
     assert!(matches!(refused, Err(Error::HasAnnotations)));
 }
 
+/// 이름을 많이 붙여 두어도 태그가 모두 사라진 것을 알아챈다.
+#[test]
+fn many_labels_do_not_hide_lost_tags() {
+    let mut f = Fixture::new();
+    for name in ["a", "b", "c", "d", "e"] {
+        let id = f.file(name);
+        set_label(&mut f.conn, id, "이름").unwrap();
+        if name == "a" {
+            add_tag(&mut f.conn, id, "태그").unwrap();
+        }
+    }
+    assert_eq!(f.daily(), Outcome::Made);
+    f.conn.execute_batch("DELETE FROM file_tags").unwrap();
+    assert_eq!(f.daily(), Outcome::Kept { lost: 1, total: 6 });
+}
+
 /// 버전 4의 사본에는 붙인 이름이 없고, 나머지는 모두 되살아난다.
 #[test]
 fn version_4_copy_is_restored() {

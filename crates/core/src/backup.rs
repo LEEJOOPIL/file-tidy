@@ -472,9 +472,10 @@ impl Item {
     /// 모두 잃어도 절반이 안 될 수 있다.
     fn group(&self) -> usize {
         match self {
-            Item::Tag(_) | Item::Memo | Item::Label => 0,
+            Item::Tag(_) | Item::Memo => 0,
             Item::Folder(_) | Item::Note(_) => 1,
             Item::InFolder => 2,
+            Item::Label => 3,
         }
     }
 }
@@ -602,7 +603,7 @@ fn left_places(conn: &Connection) -> Result<HashSet<String>> {
 /// `reconnect::link`로 이은 파일은 번호가 그대로이고 떠난 자리가 `left`에 남아 있어, 둘이 모두
 /// 맞으면 잃은 것이 아니다. 사본을 만든 뒤에 처음 얻은 파일 ID를 따라 옮긴 파일은 사본에 ID가
 /// 없으므로, 번호와 함께 크기와 시각까지 같은지 본다.
-fn losses(saved: &[Annotation], now: &[Annotation], left: &HashSet<String>) -> [(usize, usize); 3] {
+fn losses(saved: &[Annotation], now: &[Annotation], left: &HashSet<String>) -> [(usize, usize); 4] {
     let paths: HashSet<_> = now.iter().map(|a| (&a.path_key, &a.item)).collect();
     let files: HashSet<_> = now
         .iter()
@@ -614,7 +615,7 @@ fn losses(saved: &[Annotation], now: &[Annotation], left: &HashSet<String>) -> [
         .filter(|a| a.file.is_some())
         .map(|a| (a.row, a.info, &a.item))
         .collect();
-    let mut losses = [(0, 0); 3];
+    let mut losses = [(0, 0); 4];
     for a in saved {
         let relinked = |row| left.contains(&a.path_key) && rows.contains(&(row, &a.item));
         let same_file = |file| files.contains(&(file, &a.item));

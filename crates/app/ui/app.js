@@ -2361,7 +2361,8 @@ function renameFile(item) {
       if (clip !== null) {
         setClip({ ...clip, items: clip.items.map(relabel) });
       }
-      if (isOpened(item)) {
+      // 저장하는 사이에 다른 항목을 골랐으면 그것이 열리게 둔다.
+      if (isOpened(item) && (reading === null || isOpened(reading))) {
         openDetails(opened);
       }
     },
@@ -3876,7 +3877,7 @@ const movedDialog = byId("moved-dialog");
 const movedTitle = byId("moved-title");
 const movedAll = byId("moved-all");
 const MERGE_HELP =
-  "이 파일에도 태그나 메모, 폴더 자리가 있어 모두 합칩니다. 합친 뒤에는 자동으로 나눌 수 없습니다.";
+  "이 파일에도 태그나 메모, 앱에서 붙인 이름, 폴더 자리가 있어 모두 합칩니다. 두 파일에 모두 이름을 붙였으면 이 파일의 이름은 메모에 적어 둡니다. 합친 뒤에는 자동으로 나눌 수 없습니다.";
 /** 마지막으로 받은 것. */
 let moved = null;
 let movedTurn = 0;

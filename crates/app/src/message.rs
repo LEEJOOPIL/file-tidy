@@ -15,7 +15,7 @@ use file_tidy_core::{
 use serde::Serialize;
 
 /// '정리한 내용'이라고 부르는 것. 백업에서는 하나씩 센다.
-const TIDIED: &str = "태그, 메모, 폴더, 노트, 폴더에 넣은 파일";
+const TIDIED: &str = "태그, 메모, 앱에서 붙인 이름, 폴더, 노트, 폴더에 넣은 파일";
 
 pub const ALREADY_RUNNING: &str =
     "이 프로그램이 이미 켜져 있습니다. 작업 표시줄에서 창을 선택하세요.";
@@ -59,9 +59,10 @@ const BAD_TAG: &str = "태그를 한 글자 이상 입력하세요. 줄바꿈은
 const EDIT_BUSY: &str = "목록을 고치는 중이거나 다른 프로그램이 쓰고 있어서 저장하지 못했습니다. 잠시 뒤에 다시 해 주세요.";
 const MEMO_CHANGED: &str = "저장된 메모가 그사이 바뀌어 덮어쓰지 않았습니다. 쓴 글을 복사해 둔 뒤 다른 항목을 골랐다가 이 파일을 다시 고르세요.";
 // 정리한 내용을 고칠 수 없는 이유.
-pub const EDIT_CHECKING: &str = "백업을 확인한 뒤에 태그, 메모, 폴더, 노트를 고칠 수 있습니다.";
-pub const EDIT_UNDECIDED: &str = "백업을 어떻게 할지 정한 뒤에 태그, 메모, 폴더, 노트를 고칠 수 있습니다. 위쪽 알림의 [결정하기]를 눌러 주세요.";
-pub const EDIT_NO_BACKUP: &str = "백업하지 못해서 태그, 메모, 폴더, 노트를 고칠 수 없습니다. 위쪽 알림을 확인한 뒤 [다시 백업하기]를 눌러 주세요.";
+pub const EDIT_CHECKING: &str =
+    "백업을 확인한 뒤에 태그, 메모, 이름, 폴더, 노트를 고칠 수 있습니다.";
+pub const EDIT_UNDECIDED: &str = "백업을 어떻게 할지 정한 뒤에 태그, 메모, 이름, 폴더, 노트를 고칠 수 있습니다. 위쪽 알림의 [결정하기]를 눌러 주세요.";
+pub const EDIT_NO_BACKUP: &str = "백업하지 못해서 태그, 메모, 이름, 폴더, 노트를 고칠 수 없습니다. 위쪽 알림을 확인한 뒤 [다시 백업하기]를 눌러 주세요.";
 
 // 정리용 폴더와 노트.
 pub const NAME_TOO_LONG: &str = "이름과 제목은 100자까지 쓸 수 있습니다.";
@@ -491,7 +492,7 @@ pub fn restored() -> Told {
 pub fn restore_failed(error: &Error) -> Told {
     Told::failed(match error {
         Error::HasAnnotations => {
-            "지금 태그, 메모, 폴더, 노트 가운데 하나라도 있어서 되살리지 않았습니다. 지금 있는 것과 백업은 그대로입니다."
+            "지금 태그, 메모, 앱에서 붙인 이름, 폴더, 노트 가운데 하나라도 있어서 되살리지 않았습니다. 지금 있는 것과 백업은 그대로입니다."
                 .into()
         }
         // 되살린 다음의 마무리에서 실패했을 수도 있어, 되살리지 못했다고 하지 않는다.
@@ -1514,7 +1515,10 @@ mod tests {
     #[test]
     fn edit_refusals_name_everything_that_is_blocked() {
         for text in [EDIT_CHECKING, EDIT_UNDECIDED, EDIT_NO_BACKUP] {
-            assert!(text.contains("태그, 메모, 폴더, 노트를 고칠 수"), "{text}");
+            assert!(
+                text.contains("태그, 메모, 이름, 폴더, 노트를 고칠 수"),
+                "{text}"
+            );
         }
         let changed = edit_failed(&Error::MemoChanged).text;
         assert!(changed.contains("덮어쓰지 않았습니다"), "{changed}");
