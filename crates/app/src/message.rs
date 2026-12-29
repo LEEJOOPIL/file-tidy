@@ -66,6 +66,8 @@ pub const EDIT_NO_BACKUP: &str = "백업하지 못해서 태그, 메모, 폴더,
 // 정리용 폴더와 노트.
 pub const NAME_TOO_LONG: &str = "이름과 제목은 100자까지 쓸 수 있습니다.";
 pub const RENAMED: &str = "이름을 바꿨습니다.";
+pub const LABELED: &str = "앱에서 보이는 이름을 바꿨습니다. 원본 파일의 이름은 그대로입니다.";
+pub const LABEL_REMOVED: &str = "원래 이름으로 되돌렸습니다.";
 pub const FOLDER_DELETED: &str = "폴더를 지웠습니다. 원본 파일은 그대로입니다.";
 pub const NOTE_DELETED: &str = "노트를 지웠습니다.";
 /// 다른 폴더에 남은 노트. 지웠다고만 하면 내용까지 없어진 것으로 보인다.

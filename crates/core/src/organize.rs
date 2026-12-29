@@ -19,7 +19,7 @@ use crate::{
     annotate::one_line,
     platform::{find_entry, is_online_only},
     roots,
-    search::{FileRow, file, file_row},
+    search::{COLUMNS, FileRow, SHOWN_KEY, file, file_row},
     text::search_key,
     walk::FileEntry,
 };
@@ -205,11 +205,10 @@ pub fn contents(conn: &Connection, folder_id: i64) -> Result<Contents> {
     // 같은 시점의 DB에서 읽는다. 읽기만 하므로 커밋하지 않는다.
     let tx = conn.unchecked_transaction()?;
     check_folder(&tx, folder_id)?;
-    let mut stmt = tx.prepare(
-        "SELECT f.id, f.name, f.path, f.size, f.modified_ms, f.missing
-         FROM folder_files l JOIN files f ON f.id = l.file_id
-         WHERE l.folder_id = ?1 ORDER BY f.name_key, f.id",
-    )?;
+    let mut stmt = tx.prepare(&format!(
+        "SELECT {COLUMNS} FROM folder_files l JOIN files f ON f.id = l.file_id
+         WHERE l.folder_id = ?1 ORDER BY {SHOWN_KEY}, f.id"
+    ))?;
     let files = stmt.query_map([folder_id], file_row)?;
     let files = files.collect::<rusqlite::Result<_>>()?;
     let mut stmt = tx.prepare(

@@ -13,7 +13,7 @@ use rusqlite::{
 
 use crate::{
     Error, Result,
-    search::{FileRow, file_row},
+    search::{COLUMNS, FileRow, file_row},
 };
 
 /// FAT은 수정 시각을 2초 단위로 저장한다.
@@ -36,7 +36,7 @@ pub enum Match {
 pub struct Candidate {
     pub file: FileRow,
     pub kind: Match,
-    /// 태그나 메모가 있거나 정리용 폴더에 들어 있어, 이으려면 합쳐야 한다.
+    /// 태그나 메모, 앱에서 붙인 이름이 있거나 정리용 폴더에 들어 있어, 이으려면 합쳐야 한다.
     pub has_items: bool,
 }
 
@@ -67,18 +67,20 @@ struct Entry {
     registered: bool,
 }
 
-const ENTRY: &str = "SELECT f.id, f.name, f.path, f.size, f.modified_ms, f.missing, f.name_key,
+/// `COLUMNS` 다음에 읽는 열. `f`는 파일이다.
+const ENTRY: &str = "f.name_key,
         f.memo <> '' OR f.id IN (SELECT file_id FROM file_tags)
-                     OR f.id IN (SELECT file_id FROM folder_files) AS has_items,
+                     OR f.id IN (SELECT file_id FROM folder_files)
+                     OR f.id IN (SELECT file_id FROM file_labels) AS has_items,
         f.root_id IN (SELECT id FROM roots WHERE active = 1) AS registered
     FROM files f";
 
 fn entry(row: &Row<'_>) -> rusqlite::Result<Entry> {
     Ok(Entry {
         file: file_row(row)?,
-        name_key: row.get(6)?,
-        has_items: row.get(7)?,
-        registered: row.get(8)?,
+        name_key: row.get(7)?,
+        has_items: row.get(8)?,
+        registered: row.get(9)?,
     })
 }
 
@@ -120,7 +122,7 @@ pub fn find(conn: &Connection, present: &HashSet<i64>, limit: usize) -> Result<F
     // 같은 시점의 DB에서 읽는다. 읽기만 하므로 커밋하지 않는다.
     let tx = conn.unchecked_transaction()?;
     let sql = format!(
-        "{ENTRY} WHERE has_items AND (f.missing = 1 OR NOT registered) ORDER BY f.name_key, f.id"
+        "SELECT {COLUMNS}, {ENTRY} WHERE has_items AND (f.missing = 1 OR NOT registered) ORDER BY f.name_key, f.id"
     );
     let mut stmt = tx.prepare(&sql)?;
     let lost = stmt.query_map([], entry)?;
@@ -142,10 +144,12 @@ pub fn find(conn: &Connection, present: &HashSet<i64>, limit: usize) -> Result<F
         sizes.entry(old.file.size).or_default();
     }
     let mut found = Vec::new();
-    let mut stmt = tx.prepare(&format!("{ENTRY} WHERE f.missing = 0 AND registered"))?;
+    let mut stmt = tx.prepare(&format!(
+        "SELECT {COLUMNS}, {ENTRY} WHERE f.missing = 0 AND registered"
+    ))?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
-        let same_name = names.get_mut(row.get_ref(6)?.as_str().map_err(rusqlite::Error::from)?);
+        let same_name = names.get_mut(row.get_ref(7)?.as_str().map_err(rusqlite::Error::from)?);
         let same_size = sizes.get_mut(&row.get(3)?);
         if same_name.is_none() && same_size.is_none() {
             continue;
@@ -228,7 +232,7 @@ pub fn link(conn: &mut Connection, pairs: &[(i64, i64)], merge: bool) -> Result<
     for &(old_id, new_id) in pairs {
         let changed = || Error::FileNotFound(old_id);
         let find = |id| {
-            let sql = format!("{ENTRY} WHERE f.id = ?1");
+            let sql = format!("SELECT {COLUMNS}, {ENTRY} WHERE f.id = ?1");
             tx.query_row(&sql, [id], entry).optional()
         };
         let old = find(old_id)?.ok_or_else(changed)?;
@@ -259,8 +263,9 @@ pub fn link(conn: &mut Connection, pairs: &[(i64, i64)], merge: bool) -> Result<
     Ok(())
 }
 
-/// `from`의 태그, 메모, 정리용 폴더의 자리를 `to`에 더하고 `from`에서 비운다. 메모는 두 글을 모두
-/// 적은 그대로 남긴다.
+/// `from`의 태그, 메모, 앱에서 붙인 이름, 정리용 폴더의 자리를 `to`에 더하고 `from`에서 비운다.
+/// 메모는 두 글을 모두 적은 그대로 남긴다. 이름은 하나만 쓸 수 있어 `to`의 것을 쓰고, `from`의
+/// 이름은 메모에 적는다.
 fn move_items(conn: &Connection, from: i64, to: i64) -> Result<()> {
     conn.execute(
         "INSERT INTO file_tags (file_id, tag_id)
@@ -275,14 +280,34 @@ fn move_items(conn: &Connection, from: i64, to: i64) -> Result<()> {
     let memo = |id: i64| -> rusqlite::Result<String> {
         conn.query_row("SELECT memo FROM files WHERE id = ?1", [id], |r| r.get(0))
     };
+    let label = |id: i64| -> rusqlite::Result<Option<String>> {
+        let sql = "SELECT name FROM file_labels WHERE file_id = ?1";
+        conn.query_row(sql, [id], |r| r.get(0)).optional()
+    };
     let (added, kept) = (memo(from)?, memo(to)?);
-    let memo = if added.is_empty() || added == kept {
+    let mut memo = if added.is_empty() || added == kept {
         kept
     } else if kept.is_empty() {
         added
     } else {
         format!("{kept}\n\n[합친 파일의 메모]\n{added}")
     };
+    match (label(from)?, label(to)?) {
+        (Some(_), None) => {
+            conn.execute(
+                "UPDATE file_labels SET file_id = ?2 WHERE file_id = ?1",
+                [from, to],
+            )?;
+        }
+        (Some(added), Some(kept)) if added != kept => {
+            if !memo.is_empty() {
+                memo.push_str("\n\n");
+            }
+            memo.push_str(&format!("[합친 파일에 붙인 이름]\n{added}"));
+        }
+        _ => {}
+    }
+    conn.execute("DELETE FROM file_labels WHERE file_id = ?1", [from])?;
     conn.execute(
         "UPDATE files SET memo = ?2 WHERE id = ?1",
         params![to, memo],

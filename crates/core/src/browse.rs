@@ -10,7 +10,7 @@ use rusqlite::Connection;
 
 use crate::{
     Error, Result, roots,
-    search::{FileRow, file_row},
+    search::{COLUMNS, FileRow, SHOWN_KEY, file_row},
     text::search_key,
 };
 
@@ -49,10 +49,10 @@ pub fn list(conn: &Connection, root_id: i64, inside: Option<Inside>) -> Result<L
     }
     let level = folder.components().count();
 
-    let mut stmt = tx.prepare(
-        "SELECT id, name, path, size, modified_ms, missing FROM files
-         WHERE root_id = ?1 AND missing = 0 ORDER BY name_key, id",
-    )?;
+    let mut stmt = tx.prepare(&format!(
+        "SELECT {COLUMNS} FROM files f
+         WHERE f.root_id = ?1 AND f.missing = 0 ORDER BY {SHOWN_KEY}, f.id"
+    ))?;
     let mut rows = stmt.query([root_id])?;
     let mut files = Vec::new();
     // 대소문자나 정규화 형태만 다른 이름은 한 폴더로 본다.

@@ -202,7 +202,10 @@ struct FoundFile {
     id: i64,
     /// 파일을 열 때 번호와 함께 돌려받는다.
     epoch: u64,
+    /// 원본의 이름.
     name: String,
+    /// 사용자가 붙인, 앱에서만 보이는 이름.
+    label: Option<String>,
     folder: String,
     size: String,
     /// 크기 순서로 늘어놓는 데만 쓴다.
@@ -535,6 +538,16 @@ impl AppState {
             }
         })?;
         Ok(message::SAVED)
+    }
+
+    /// 앱에서만 보이는 이름을 붙인다. 비어 있으면 원래 이름으로 되돌린다. 원본은 바꾸지 않는다.
+    pub fn label_file(&self, id: i64, epoch: u64, name: &str) -> Result<&'static str, String> {
+        check_name(name)?;
+        self.edit(epoch, |conn| annotate::set_label(conn, id, name))?;
+        Ok(match name.trim().is_empty() {
+            true => message::LABEL_REMOVED,
+            false => message::LABELED,
+        })
     }
 
     /// 앱 안의 모든 정리용 폴더.
@@ -1337,6 +1350,7 @@ impl FoundFile {
             modified_ms: file.modified_ms,
             missing: file.missing.then_some(message::FILE_GONE),
             name: file.name,
+            label: file.label,
         }
     }
 }
@@ -3922,6 +3936,36 @@ mod tests {
         assert_eq!(state.moved_files(0, gone).unwrap().summary, None);
     }
 
+    /// 붙인 이름은 앱에만 있고 원본의 이름은 그대로다. 비우면 원래 이름으로 돌아간다.
+    #[test]
+    fn labeled_file_keeps_its_name_on_disk() {
+        let data = Data::new();
+        let state = data.start();
+        let folder = data.files("문서", &["a.txt"]);
+        add(&state, &folder).unwrap();
+        let id = state.search("a.txt", 9).unwrap().files[0].id;
+        assert_eq!(state.label_file(id, 0, " 계약서 "), Ok(message::LABELED));
+        state.start_scan().unwrap();
+        let file = state.file_details(id, 0).unwrap().file;
+        assert_eq!(
+            (file.name.as_str(), file.label.as_deref()),
+            ("a.txt", Some("계약서"))
+        );
+        assert!(folder.join("a.txt").exists());
+        assert_eq!(state.search("계약서", 9).unwrap().files[0].id, id);
+        let long = "가".repeat(MAX_NAME + 1);
+        assert_eq!(
+            state.label_file(id, 0, &long),
+            Err(message::NAME_TOO_LONG.into())
+        );
+        assert_eq!(
+            state.label_file(id, 1, "x"),
+            Err(message::LIST_CHANGED.into())
+        );
+        assert_eq!(state.label_file(id, 0, " "), Ok(message::LABEL_REMOVED));
+        assert_eq!(state.file_details(id, 0).unwrap().file.label, None);
+    }
+
     /// 옮긴 파일을 알리기만 하고, 고른 것만 잇는다. 이은 뒤에는 화면이 다시 읽는다.
     #[test]
     fn moved_files_are_linked_only_when_chosen() {
@@ -4745,6 +4789,7 @@ mod tests {
                     "bytes": 0,
                     "modifiedMs": 5,
                     "missing": null,
+                    "label": null,
                 }],
                 "summary": "파일 1개",
                 "hint": null,

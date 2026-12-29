@@ -136,6 +136,16 @@ pub async fn save_memo(
 }
 
 #[tauri::command]
+pub async fn label_file(
+    app: AppHandle,
+    id: i64,
+    epoch: u64,
+    name: String,
+) -> Result<&'static str, String> {
+    wait_for(app, move |state| state.label_file(id, epoch, &name)).await
+}
+
+#[tauri::command]
 pub async fn tidy_folders(app: AppHandle) -> Result<TidyFolders, String> {
     wait_for(app, AppState::tidy_folders).await
 }

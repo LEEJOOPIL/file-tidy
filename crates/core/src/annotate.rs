@@ -1,4 +1,4 @@
-//! 파일에 다는 태그와 메모. 프로그램의 DB에만 저장하고 사용자 파일은 건드리지 않는다.
+//! 파일에 다는 태그와 메모, 앱에서만 보이는 이름. 프로그램의 DB에만 저장하고 사용자 파일은 건드리지 않는다.
 //! 사라진 파일과 뺀 폴더의 파일도 다시 나타날 수 있으므로 똑같이 다룬다.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -101,6 +101,24 @@ pub fn set_memo(conn: &Connection, file_id: i64, old: &str, new: &str) -> Result
         check_file(conn, file_id)?;
         return Err(Error::MemoChanged);
     }
+    Ok(())
+}
+
+/// 앱에서만 보이는 이름을 붙인다. 앞뒤 공백은 빼고, 비어 있으면 붙인 이름을 없앤다. 원본의 이름은
+/// 바꾸지 않으므로 다른 파일과 같은 이름이어도 된다.
+pub fn set_label(conn: &mut Connection, file_id: i64, name: &str) -> Result<()> {
+    let tx = begin(conn, file_id)?;
+    if name.trim().is_empty() {
+        tx.execute("DELETE FROM file_labels WHERE file_id = ?1", [file_id])?;
+    } else {
+        let name = one_line(name).ok_or(Error::InvalidName)?;
+        tx.execute(
+            "INSERT INTO file_labels (file_id, name, name_key) VALUES (?1, ?2, ?3)
+             ON CONFLICT (file_id) DO UPDATE SET name = excluded.name, name_key = excluded.name_key",
+            (file_id, name, search_key(name)),
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 

@@ -315,6 +315,45 @@ fn repeated_words_change_nothing() {
     assert_eq!(fx.search("", &["급함", "급함"], 100), once);
 }
 
+/// 앱에서 붙인 이름과 원래 이름으로 모두 찾고, 보이는 이름의 순서로 늘어놓는다.
+#[test]
+fn labels_are_searched_and_sorted() {
+    let mut fx = Fixture::new();
+    let (a, b) = (fx.file("/a.hwp"), fx.file("/b.hwp"));
+    let label = |fx: &mut Fixture, id, name| {
+        file_tidy_core::annotate::set_label(&mut fx.conn, id, name).unwrap();
+    };
+    label(&mut fx, a, "  Zoo 계약 ");
+    let ids = |fx: &Fixture, query: &str| -> Vec<i64> {
+        let found = search(&fx.conn, query, &[], 9).unwrap();
+        assert_eq!(found.total, found.files.len());
+        found.files.iter().map(|f| f.id).collect()
+    };
+    assert_eq!(ids(&fx, ""), [b, a]);
+    assert_eq!(ids(&fx, "zoo"), [a]);
+    assert_eq!(ids(&fx, "a.hwp 계약"), [a]);
+    let found = search(&fx.conn, "zoo", &[], 9).unwrap().files.remove(0);
+    assert_eq!(
+        (found.name.as_str(), found.label.as_deref()),
+        ("a.hwp", Some("Zoo 계약"))
+    );
+    // 바꾸면 전에 붙인 이름으로는 찾지 않고, 비우면 원래 이름으로 돌아간다.
+    label(&mut fx, a, "b");
+    assert_eq!(ids(&fx, "zoo"), []);
+    label(&mut fx, a, " ");
+    assert_eq!(ids(&fx, ""), [a, b]);
+    let set =
+        |fx: &mut Fixture, id, name| file_tidy_core::annotate::set_label(&mut fx.conn, id, name);
+    assert!(matches!(
+        set(&mut fx, a, "두\n줄"),
+        Err(file_tidy_core::Error::InvalidName)
+    ));
+    assert!(matches!(
+        set(&mut fx, 99, "이름"),
+        Err(file_tidy_core::Error::FileNotFound(99))
+    ));
+}
+
 #[test]
 fn missing_files_are_marked_and_last() {
     let fx = Fixture::new();
@@ -323,6 +362,7 @@ fn missing_files_are_marked_and_last() {
     let here = fx.file("/자료/나.txt");
     let row = |id, name: &str, missing| FileRow {
         id,
+        label: None,
         name: name.to_owned(),
         path: format!("/자료/{name}"),
         size: 10,

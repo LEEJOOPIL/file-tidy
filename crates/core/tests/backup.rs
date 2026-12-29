@@ -8,7 +8,7 @@ use std::{
 
 use file_tidy_core::{
     Error,
-    annotate::{add_tag, remove_tag, set_memo},
+    annotate::{add_tag, remove_tag, set_label, set_memo},
     backup::{Outcome, compare, daily, replace, restorable, restore},
     db::{self, SCHEMA_VERSION},
     organize::{Item, copy_items, move_items, remove_file},
@@ -899,6 +899,7 @@ fn dump(conn: &Connection) -> Vec<String> {
         "notes",
         "folder_notes",
         "not_same",
+        "file_labels",
     ];
     for table in tables {
         let mut stmt = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
@@ -942,7 +943,7 @@ fn lost_db_is_restored_from_the_copy() {
                   (SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name)";
     assert_eq!(
         text(&new.conn, tables),
-        "file_tags,files,folder_files,folder_notes,folders,not_same,notes,roots,tags"
+        "file_labels,file_tags,files,folder_files,folder_notes,folders,not_same,notes,roots,tags"
     );
 
     new.tag(id, "복구 뒤");
@@ -1399,6 +1400,43 @@ fn file_followed_after_ids_were_turned_on_is_not_lost() {
     }
 }
 
+/// 앱에서 붙인 이름도 항목이다. 되살리면 돌아오고, 잃으면 사본을 덮지 않는다.
+#[test]
+fn labels_are_backed_up_like_memos() {
+    let mut f = Fixture::new();
+    let (a, b) = (f.file("a"), f.file("b"));
+    set_label(&mut f.conn, a, "계약 원본").unwrap();
+    set_label(&mut f.conn, b, "계약 사본").unwrap();
+    assert_eq!(f.daily(), Outcome::Made);
+    let saved = dump(&f.conn);
+    set_label(&mut f.conn, a, "고친 이름").unwrap();
+    assert_eq!(f.compared(), (2, 0, 2));
+    relink(&mut f, a, "c");
+    assert_eq!(f.compared(), (2, 0, 2));
+    f.conn.execute_batch("DELETE FROM file_labels").unwrap();
+    assert_eq!(f.daily(), Outcome::Kept { lost: 2, total: 2 });
+    let copy = f.copy();
+    restore(&mut f.conn, &copy).unwrap();
+    assert_eq!(dump(&f.conn), saved);
+    let refused = restore(&mut f.conn, &copy);
+    assert!(matches!(refused, Err(Error::HasAnnotations)));
+}
+
+/// 버전 4의 사본에는 붙인 이름이 없고, 나머지는 모두 되살아난다.
+#[test]
+fn version_4_copy_is_restored() {
+    let mut f = Fixture::new();
+    let conn = Connection::open(f.copy()).unwrap();
+    conn.execute_batch(include_str!("schema_v4.sql")).unwrap();
+    conn.close().unwrap();
+    assert_eq!(restorable(&f.copy()).unwrap(), 8);
+    let copy = f.copy();
+    restore(&mut f.conn, &copy).unwrap();
+    assert_eq!(f.compared(), (8, 0, 8));
+    assert_eq!(f.daily(), Outcome::Made);
+    assert_eq!(f.copy_state().0, dump(&f.conn));
+}
+
 /// 새로 만든 DB에서 번호와 태그가 우연히 같은 것은 이은 파일이 아니다.
 #[test]
 fn same_number_without_the_old_place_is_a_loss() {
@@ -1491,6 +1529,7 @@ fn missing_new_table_is_damage() {
         "notes",
         "folders",
         "not_same",
+        "file_labels",
     ] {
         let sql = format!("PRAGMA foreign_keys = OFF; DROP TABLE {table};");
         let f = Fixture::with_folders();

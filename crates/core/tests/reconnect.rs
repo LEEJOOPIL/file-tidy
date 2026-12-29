@@ -2,12 +2,13 @@ use std::{collections::HashSet, path::Path};
 
 use file_tidy_core::{
     Connection, Error,
-    annotate::{add_tag, memo, set_memo, tags},
+    annotate::{add_tag, memo, set_label, set_memo, tags},
     db,
     organize::{add_folder, contents},
     platform::FileIds,
     reconnect::{Found, MAX_CANDIDATES, Match, find, link, refuse},
     roots, scan,
+    search::search,
     text::search_key,
 };
 use tempfile::TempDir;
@@ -98,21 +99,27 @@ impl Fixture {
 
     /// 모든 파일과 연결, 답의 값.
     fn dump(&self) -> Vec<String> {
-        ["files", "file_tags", "folder_files", "not_same"]
-            .iter()
-            .flat_map(|table| {
-                let mut stmt = self
-                    .conn
-                    .prepare(&format!("SELECT * FROM {table}"))
-                    .unwrap();
-                let columns = stmt.column_count();
-                let rows = stmt.query_map([], |r| {
-                    let values: Vec<_> = (0..columns).map(|i| r.get_ref_unwrap(i)).collect();
-                    Ok(format!("{table} {values:?}"))
-                });
-                rows.unwrap().map(|r| r.unwrap()).collect::<Vec<_>>()
-            })
-            .collect()
+        [
+            "files",
+            "file_tags",
+            "folder_files",
+            "not_same",
+            "file_labels",
+        ]
+        .iter()
+        .flat_map(|table| {
+            let mut stmt = self
+                .conn
+                .prepare(&format!("SELECT * FROM {table}"))
+                .unwrap();
+            let columns = stmt.column_count();
+            let rows = stmt.query_map([], |r| {
+                let values: Vec<_> = (0..columns).map(|i| r.get_ref_unwrap(i)).collect();
+                Ok(format!("{table} {values:?}"))
+            });
+            rows.unwrap().map(|r| r.unwrap()).collect::<Vec<_>>()
+        })
+        .collect()
     }
 }
 
@@ -349,6 +356,38 @@ fn merging_keeps_everything_from_both() {
         }
         assert!(tags(&f.conn, new).unwrap().is_empty());
         assert_eq!(memo(&f.conn, new).unwrap(), "");
+    }
+}
+
+/// 앱에서 붙인 이름만 있어도 이을 수 있고, 둘 다 있으면 새 파일의 이름은 메모에 남는다.
+#[test]
+fn labels_follow_the_file_and_are_not_lost_by_merging() {
+    for (old_label, new_label, label, expected) in [
+        ("옛 이름", "", "옛 이름", ""),
+        ("", "새 이름", "새 이름", "메모"),
+        ("같음", "같음", "같음", ""),
+        (
+            "옛 이름",
+            "새 이름",
+            "옛 이름",
+            "[합친 파일에 붙인 이름]\n새 이름",
+        ),
+    ] {
+        let mut f = Fixture::new();
+        let old = f.row(1, "a/x.txt", (1, 1), true);
+        let new = f.row(2, "b/x.txt", (1, 1), false);
+        set_label(&mut f.conn, old, old_label).unwrap();
+        set_label(&mut f.conn, new, new_label).unwrap();
+        if old_label.is_empty() {
+            set_memo(&f.conn, old, "", "메모").unwrap();
+        }
+        let merges = f.find().lost[0].candidates[0].has_items;
+        assert_eq!(merges, !new_label.is_empty());
+        link(&mut f.conn, &[(old, new)], merges).unwrap();
+        let found = search(&f.conn, "", &[], 9).unwrap().files;
+        assert_eq!(found[0].label.as_deref(), Some(label));
+        assert_eq!((found[0].id, found[1].label.as_ref()), (old, None));
+        assert_eq!(memo(&f.conn, old).unwrap(), expected);
     }
 }
 
