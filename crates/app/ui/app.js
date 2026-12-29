@@ -868,7 +868,7 @@ function leaveThen(action) {
     return;
   }
   leave = action;
-  byId("leave-name").textContent = opened.name;
+  byId("leave-name").textContent = shownName(opened);
   leaveDialog.showModal();
 }
 
@@ -1299,6 +1299,21 @@ const TYPES = new Map(
   ].flatMap(([picture, type, ends]) => ends.split(" ").map((end) => [end, { picture, type }])),
 );
 
+/** 파일 이름의 확장자. 없으면 비어 있다. */
+function endOf(name) {
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? name.slice(dot + 1) : "";
+}
+
+/**
+ * 화면에 보일 이름. 아는 확장자는 [유형]에 나오므로 뺀다. 모르는 것은 확장자가 아니라 이름의
+ * 일부일 수 있어 그대로 둔다. 열거나 이을 파일을 묻는 창에는 이름 전체를 보인다.
+ */
+function shownName(item) {
+  const end = item.kind === undefined ? endOf(item.name) : "";
+  return TYPES.has(end.toLowerCase()) ? item.name.slice(0, -end.length - 1) : item.name;
+}
+
 /** 항목의 그림과 유형. */
 function lookOf(item) {
   if (item.kind === "folder" || item.kind === "place") {
@@ -1307,8 +1322,7 @@ function lookOf(item) {
   if (item.kind === "note") {
     return { picture: "note", type: "노트" };
   }
-  const dot = item.name.lastIndexOf(".");
-  const end = dot > 0 ? item.name.slice(dot + 1) : "";
+  const end = endOf(item.name);
   const known = TYPES.get(end.toLowerCase());
   const type = known?.type || (end === "" ? "파일" : `${end.toUpperCase()} 파일`);
   return { picture: known?.picture ?? "file", type };
@@ -1581,8 +1595,8 @@ function itemRow(item, isFound = false) {
   rowItems.set(row, item);
   const { picture, type } = lookOf(item);
   const isFile = item.kind === undefined;
-  const label = pathElement(item.name);
-  // 길면 끝이 잘려 보인다.
+  const label = pathElement(shownName(item));
+  // 길면 끝이 잘려 보이고, 확장자는 보이지 않는다.
   label.title = item.name;
   const name = cell("th", "rowheader", "name", icon(picture), label);
   name.scope = "row";
@@ -2053,7 +2067,7 @@ function showAside() {
   } else if (isNote) {
     detailsName.replaceChildren("노트");
   } else if (opened || folder) {
-    detailsName.replaceChildren(pathElement((opened ?? folder).name));
+    detailsName.replaceChildren(pathElement(opened ? shownName(opened) : folder.name));
   } else if (isSearching()) {
     detailsName.replaceChildren("찾은 파일");
     nothing = "파일을 고르면 태그와 메모가 여기에 나옵니다.";
@@ -2635,7 +2649,7 @@ function hasFolder(list) {
 
 /** '이름 외 2개'처럼 여러 항목을 짧게 나타낸다. */
 function labelOf(list) {
-  return [pathElement(list[0].name), list.length > 1 ? ` 외 ${list.length - 1}개` : ""];
+  return [pathElement(shownName(list[0])), list.length > 1 ? ` 외 ${list.length - 1}개` : ""];
 }
 
 function purposeOf(list) {
@@ -3318,7 +3332,7 @@ document.addEventListener("contextmenu", (event) => {
     }
     // 쓰던 글을 버릴지 묻고 있으면 답한 뒤에 다시 누르게 한다.
     if (!dialogIsOpen()) {
-      openMenu(list.length === 1 ? list[0].name : `${list.length}개 항목`, itemEntries(list), spot);
+      openMenu(list.length === 1 ? shownName(list[0]) : `${list.length}개 항목`, itemEntries(list), spot);
     }
   } else if (middle.contains(target) && !isSearching() && !target.closest("button")) {
     event.preventDefault();
