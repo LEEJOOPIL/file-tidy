@@ -889,6 +889,19 @@ fn menu_checks_again_when_pressed() {
     assert!(APP_JS.contains("replaceSync(`#menu { left: ${left}px; top: ${top}px; }`)"));
 }
 
+/// 목록에서는 확장자를 숨기되, 전체 이름은 도움말로 보이고 열기 전에 묻는 창에도 나온다.
+#[test]
+fn hidden_extension_is_still_told() {
+    let row = body_of("function itemRow(");
+    assert!(row.contains("pathElement(shownName(item))"), "{row}");
+    assert!(row.contains("label.title = item.name;"), "{row}");
+    assert!(APP_JS.contains(r#"byId("open-name").textContent = asking.file.name;"#));
+    let moved = body_of("function movedFile(");
+    assert!(moved.contains("pathElement(file.name)"), "{moved}");
+    // 모르는 확장자는 이름의 일부일 수 있다.
+    assert!(body_of("function shownName(").contains("TYPES.has("));
+}
+
 /// 옮긴 파일은 단추를 눌렀을 때만 잇고, 합쳐지는 것은 그 단추에서만 합친다.
 #[test]
 fn moved_files_are_linked_only_by_a_button() {
