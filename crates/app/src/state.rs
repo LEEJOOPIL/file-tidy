@@ -1123,7 +1123,7 @@ impl AppState {
             self.cancel.load(Relaxed)
         };
         let report = self
-            .with_writer(|conn| scan::rescan(conn, FileIds::default(), cancelled))
+            .with_writer(|conn| scan::rescan(conn, FileIds::On, cancelled))
             .map_err(|e| self.failure(&e, message::scan_failed))?;
         let mut inner = lock(&self.inner);
         inner.list_version += 1;
@@ -2508,7 +2508,7 @@ mod tests {
                         state.cancel.load(Relaxed)
                     };
                     state
-                        .with_writer(|conn| scan::rescan(conn, FileIds::default(), cancelled))
+                        .with_writer(|conn| scan::rescan(conn, FileIds::On, cancelled))
                         .map_err(|e| state.failure(&e, message::scan_failed))?;
                     Ok(Some(message::scan_done(false)))
                 })
@@ -3900,6 +3900,28 @@ mod tests {
         ticket.load(Relaxed)
     }
 
+    /// 같은 드라이브에서 옮기며 이름까지 바꾼 파일은 파일 ID로 알아보고 묻지 않는다.
+    #[cfg(windows)]
+    #[test]
+    fn file_moved_on_the_same_drive_is_followed_without_asking() {
+        let data = Data::new();
+        let state = data.start();
+        let folder = data.files("문서", &["a.txt", "b.txt"]);
+        add(&state, &folder).unwrap();
+        let id = state.search("a.txt", 9).unwrap().files[0].id;
+        state.add_tag(id, 0, "계약").unwrap();
+        let moved = data.files("문서/안", &[]).join("새 이름.txt");
+        move_file(&folder.join("a.txt"), &moved);
+        put(&moved, b"changed");
+        state.start_scan().unwrap();
+        let details = state.file_details(id, 0).unwrap();
+        assert_eq!(details.file.name, "새 이름.txt");
+        assert!(details.file.folder.ends_with("안") && details.file.missing.is_none());
+        assert_eq!(details.tags, ["계약"]);
+        let gone = |_: &Path| Err(io::ErrorKind::NotFound.into());
+        assert_eq!(state.moved_files(0, gone).unwrap().summary, None);
+    }
+
     /// 옮긴 파일을 알리기만 하고, 고른 것만 잇는다. 이은 뒤에는 화면이 다시 읽는다.
     #[test]
     fn moved_files_are_linked_only_when_chosen() {
@@ -3916,8 +3938,9 @@ mod tests {
         assert_eq!(state.moved_files(0, none).unwrap(), quiet);
         let id = state.search("a.txt", 9).unwrap().files[0].id;
         state.add_tag(id, 0, "계약").unwrap();
-        let inner = data.files("문서/안", &[]);
-        move_file(&folder.join("a.txt"), &inner.join("a.txt"));
+        // 다른 드라이브로 옮긴 것처럼 파일 ID가 다른 파일이 새 자리에 있다.
+        data.files("문서/안", &["a.txt"]);
+        move_file(&folder.join("a.txt"), &data.0.path().join("밖.txt"));
         state.start_scan().unwrap();
 
         let moved = state.moved_files(0, none).unwrap();

@@ -698,6 +698,48 @@ fn id_match_moves_tags_on_rename() {
     assert!(report.unsure.is_empty(), "{report:?}");
 }
 
+/// 드라이브를 통째로 등록하면 휴지통도 훑는다. 버린 파일을 따라가면 옛 자리에 다시 만든 파일에
+/// 태그가 돌아오지 않는다.
+#[test]
+fn file_in_the_recycle_bin_is_not_followed() {
+    let mut fx = Fixture::new();
+    let r = fx.root("r");
+    let trash = ("$Recycle.Bin/S-1/$RAB12.txt", 1);
+    fx.seed(vec![found(&r, &[("a.txt", 1), ("b", 2)])]);
+    fx.apply(vec![found(&r, &[("b", 2), trash])]);
+    let binned = "r/$Recycle.Bin/S-1/$RAB12.txt []";
+    assert_eq!(fx.state(), ["-r/a.txt [r/a.txt]", binned, "r/b [r/b]"]);
+    // 새 버전을 옛 자리에 두거나, 버린 파일을 다른 자리로 되돌리면 이어진다.
+    fx.apply(vec![found(&r, &[("b", 2), trash, ("a.txt", 3)])]);
+    assert_eq!(fx.state(), [binned, "r/a.txt [r/a.txt]", "r/b [r/b]"]);
+}
+
+#[test]
+fn file_restored_from_the_recycle_bin_is_followed() {
+    let mut fx = Fixture::new();
+    let r = fx.root("r");
+    fx.seed(vec![found(&r, &[("a", 1), ("b", 2)])]);
+    fx.apply(vec![found(&r, &[("b", 2), ("$RECYCLE.BIN/S-1/$RAB12", 1)])]);
+    fx.apply(vec![found(&r, &[("b", 2), ("sub/a", 1)])]);
+    let binned = "-r/$RECYCLE.BIN/S-1/$RAB12 []";
+    assert_eq!(fx.state(), [binned, "r/b [r/b]", "r/sub/a [r/a]"]);
+}
+
+/// 등록을 해제한 폴더에서 옮긴 파일을 이은 뒤에도, 다음에 옮기면 ID로 따라간다.
+#[test]
+fn linked_file_with_the_same_id_is_followed_again() {
+    let mut fx = Fixture::new();
+    let (r, s) = (fx.root("r"), fx.root("s"));
+    fx.seed(vec![found(&r, &[("a", 1)]), found(&s, &[("b", 2)])]);
+    file_tidy_core::roots::remove(&fx.conn, r.id).unwrap();
+    fx.apply(vec![found(&s, &[("b", 2), ("a", 1)])]);
+    let (old, new) = (fx.get("r/a", "id"), fx.get("s/a", "id"));
+    file_tidy_core::reconnect::link(&mut fx.conn, &[(old, new)], false).unwrap();
+    let report = fx.apply(vec![found(&s, &[("b", 2), ("새 이름", 1)])]);
+    assert_eq!(fx.state(), ["-r/a []", "s/b [s/b]", "s/새 이름 [r/a]"]);
+    assert!(report.unsure.is_empty(), "{report:?}");
+}
+
 #[test]
 fn id_match_moves_tags_between_roots() {
     let mut fx = Fixture::new();

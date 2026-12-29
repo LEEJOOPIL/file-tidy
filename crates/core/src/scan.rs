@@ -124,7 +124,15 @@ pub fn apply(conn: &mut Connection, scanned: Vec<(Root, Walk)>) -> Result<Report
 /// 드라이브 번호와 그 안의 파일 번호. 드라이브가 다르면 파일 번호가 같아도 다른 파일이다.
 type Id = (i64, [u8; 16]);
 
+/// 파일을 버려도 ID는 그대로다. 휴지통의 파일은 옮긴 파일이 아니므로 모르는 것으로 본다.
 fn id_of(file: &FileEntry) -> Option<Id> {
+    let in_bin = |path: &str| {
+        let mut parts = Path::new(path).components();
+        parts.any(|part| part.as_os_str().eq_ignore_ascii_case("$Recycle.Bin"))
+    };
+    if in_bin(&file.path) {
+        return None;
+    }
     file.file_id.map(|id| (id.volume_serial, id.id))
 }
 

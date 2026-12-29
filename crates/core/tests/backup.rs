@@ -1376,6 +1376,29 @@ fn linking_everything_is_not_a_loss() {
     );
 }
 
+/// 파일 ID를 읽기 전에 만든 사본에는 ID가 없다. 그 뒤 ID를 따라 새 자리로 옮긴 파일은 잃은 것이
+/// 아니다. 행의 번호, 항목, 크기, 시각이 모두 같고 이제 ID가 있을 때만 그렇다.
+#[test]
+fn file_followed_after_ids_were_turned_on_is_not_lost() {
+    let (kept, lost) = (Outcome::AlreadyMade, Outcome::Kept { lost: 2, total: 2 });
+    for (change, expected) in [
+        ("", kept),
+        (", file_id = NULL, volume_serial = NULL", lost),
+        (", size = 2", lost),
+        (", modified_ms = 2", lost),
+    ] {
+        let mut f = Fixture::new();
+        let id = f.file("a");
+        f.tag(id, "계약");
+        set_memo(&f.conn, id, "", "메모").unwrap();
+        assert_eq!(f.daily(), Outcome::Made);
+        f.set_id(id, (1, 7));
+        let sql = format!("UPDATE files SET path = 'b', path_key = 'b'{change}");
+        f.conn.execute_batch(&sql).unwrap();
+        assert_eq!(f.daily(), expected, "{change}");
+    }
+}
+
 /// 새로 만든 DB에서 번호와 태그가 우연히 같은 것은 이은 파일이 아니다.
 #[test]
 fn same_number_without_the_old_place_is_a_loss() {
