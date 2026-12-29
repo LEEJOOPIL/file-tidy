@@ -14,7 +14,7 @@ use tauri::{
 
 use crate::{
     drops::Dragged,
-    message::{self, Choice},
+    message::{self, Choice, FileChoice},
     native, open,
     state::{
         AppState, ComputerContents, Details, Found, MovedFiles, NoteText, SavedNote, ScanReport,
@@ -71,6 +71,31 @@ pub async fn add_folder(app: AppHandle, window: WebviewWindow) -> Result<(), Str
         state.add_folder(|| native::pick_folder(&window))
     })
     .await
+}
+
+#[tauri::command]
+pub async fn save_backup_file(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    wait_for(app, move |state| {
+        state.save_backup_file(|| native::pick_folder(&window))
+    })
+    .await
+}
+
+/// 불러오기 전에 확인할 내용을 돌려준다. 경로는 프로그램만 안다.
+#[tauri::command]
+pub async fn pick_backup_file(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<Option<FileChoice>, String> {
+    wait_for(app, move |state| {
+        state.pick_backup_file(|| native::pick_backup(&window))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn load_backup_file(app: AppHandle, seen: String) -> Result<(), String> {
+    wait_for(app, move |state| state.load_backup_file(&seen)).await
 }
 
 #[tauri::command]

@@ -1,8 +1,8 @@
 //! Windows 함수를 직접 부르는 곳. 앱에서 `unsafe`는 여기에만 둔다.
 
 pub use sys::{
-    confirm, is_dangerous, is_first_instance, open_file, open_folder, pick_folder, show_in_folder,
-    show_message,
+    confirm, is_dangerous, is_first_instance, open_file, open_folder, pick_backup, pick_folder,
+    show_in_folder, show_message,
 };
 
 #[cfg(windows)]
@@ -31,11 +31,11 @@ mod sys {
             },
             UI::{
                 Shell::{
-                    AssocIsDangerous, FOS_DONTADDTORECENT, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
-                    FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
-                    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
-                    SHOpenFolderAndSelectItems, SHParseDisplayName, SIGDN_FILESYSPATH,
-                    ShellExecuteExW,
+                    AssocIsDangerous, Common::COMDLG_FILTERSPEC, FOS_DONTADDTORECENT,
+                    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST,
+                    FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SEE_MASK_FLAG_NO_UI,
+                    SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SHOpenFolderAndSelectItems,
+                    SHParseDisplayName, SIGDN_FILESYSPATH, ShellExecuteExW,
                 },
                 WindowsAndMessaging::{
                     IDNO, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO,
@@ -120,23 +120,41 @@ mod sys {
         Ok(result?)
     }
 
-    /// 정리할 폴더를 사용자가 고르게 한다. 취소하면 `None`이다. 사용자가 닫을 때까지
+    /// 폴더를 사용자가 고르게 한다. 취소하면 `None`이다. 사용자가 닫을 때까지
     /// 기다리므로 화면 스레드에서 부르지 않는다.
     pub fn pick_folder(owner: &WebviewWindow) -> io::Result<Option<PathBuf>> {
         // 창 핸들은 포인터라서 다른 스레드로 넘기려면 수로 바꿔야 한다.
         let owner = owner.hwnd().map_err(io::Error::other)?.0 as isize;
-        with_com(move || ask_folder(HWND(owner as *mut _)))
+        with_com(move || ask(HWND(owner as *mut _), true))
     }
 
-    fn ask_folder(owner: HWND) -> io::Result<Option<PathBuf>> {
+    /// 백업 파일을 사용자가 고르게 한다. 나머지는 `pick_folder`와 같다.
+    pub fn pick_backup(owner: &WebviewWindow) -> io::Result<Option<PathBuf>> {
+        let owner = owner.hwnd().map_err(io::Error::other)?.0 as isize;
+        with_com(move || ask(HWND(owner as *mut _), false))
+    }
+
+    /// 폴더나 백업 파일 하나를 고르는 창.
+    fn ask(owner: HWND, folder: bool) -> io::Result<Option<PathBuf>> {
         // SAFETY: `with_com`이 COM을 켠 스레드다.
         let dialog: IFileOpenDialog =
             unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }?;
+        let kind = if folder {
+            FOS_PICKFOLDERS
+        } else {
+            let types = [COMDLG_FILTERSPEC {
+                pszName: w!("백업 파일"),
+                pszSpec: w!("*.db"),
+            }];
+            // SAFETY: `dialog`는 살아 있는 개체이고, 문자열은 0으로 끝나는 상수다.
+            unsafe { dialog.SetFileTypes(&types) }?;
+            FOS_FILEMUSTEXIST
+        };
         // SAFETY: `dialog`는 살아 있는 개체다.
         unsafe {
             dialog.SetOptions(
                 dialog.GetOptions()?
-                    | FOS_PICKFOLDERS
+                    | kind
                     | FOS_FORCEFILESYSTEM
                     | FOS_PATHMUSTEXIST
                     | FOS_NOCHANGEDIR
@@ -216,6 +234,10 @@ mod sys {
     }
 
     pub fn pick_folder(_owner: &WebviewWindow) -> io::Result<Option<PathBuf>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub fn pick_backup(_owner: &WebviewWindow) -> io::Result<Option<PathBuf>> {
         Err(io::ErrorKind::Unsupported.into())
     }
 
